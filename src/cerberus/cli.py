@@ -3,12 +3,14 @@
 import argparse
 import json
 import math
+import os
 import shutil
 import sys
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import replace
 from pathlib import Path
+from typing import TextIO
 
 from cerberus import account_commands
 from cerberus.account_commands import (
@@ -32,6 +34,7 @@ from cerberus.pins import pin_question, unpin_question
 from cerberus.sessions import SessionIndex
 from cerberus.store import Store, StoreError
 from cerberus.usage import gather, table
+from cerberus.usage_bars import EMPTY, FULL, LEAST_WIDTH, bars
 
 _FAILED = 1
 _WRONG_USAGE = 2
@@ -150,6 +153,17 @@ def _with_labels_now(accounts: dict[str, Account], store: Store) -> dict[str, Ac
     return {n: replace(a, label=label_now(a, store)) for n, a in accounts.items()}
 
 
+def shows_bars(out: TextIO, width: int) -> bool:
+    """Whether a person sees it there, with room and characters for bars."""
+    if not out.isatty() or width < LEAST_WIDTH:
+        return False
+    try:
+        (FULL + EMPTY).encode(out.encoding or "ascii")
+    except (LookupError, UnicodeEncodeError):
+        return False
+    return True
+
+
 def _usage(args: argparse.Namespace, store: Store) -> int:
     accounts = store.accounts()
     if not accounts and not args.json:
@@ -162,7 +176,11 @@ def _usage(args: argparse.Namespace, store: Store) -> int:
         print(json.dumps(data, indent=2, allow_nan=False))
     else:
         width = shutil.get_terminal_size().columns
-        print(table(accounts.values(), usages, time.time(), width))
+        if shows_bars(sys.stdout, width):
+            color = not os.environ.get("NO_COLOR")
+            print(bars(accounts.values(), usages, time.time(), width, color))
+        else:
+            print(table(accounts.values(), usages, time.time(), width))
     return 0
 
 

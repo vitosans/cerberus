@@ -42,7 +42,7 @@ def pad(text: str, width: int) -> str:
     return text + " " * (width - text_width(text))
 
 
-def _percent(left: float) -> str:
+def percent_text(left: float) -> str:
     """Rounded down, and never to 0% while something is left."""
     return "<1%" if 0 < left < 1 else f"{math.floor(round(left, 6))}%"
 
@@ -56,12 +56,13 @@ def _short(name: str) -> str:
     return re.sub(r"\bweekly$", "week", name.replace(" and ", "/"))
 
 
-def _reset(window: Window) -> str:
+def reset_words(window: Window) -> str:
+    """Empty if it does not say."""
     if window.resets_at is not None:
         when = reset_text(window.resets_at)
     else:
         when = window.resets and _ZONE.sub("", window.resets)
-    return f", resets {when}" if when else ""
+    return f"resets {when}" if when else ""
 
 
 def _numbers(usage: Usage, reset: bool, short: bool) -> list[str]:
@@ -69,9 +70,9 @@ def _numbers(usage: Usage, reset: bool, short: bool) -> list[str]:
     numbers = []
     for window in sorted(usage.windows, key=lambda window: window.percent_left):
         name = _short(window.name) if short else window.name
-        text = f"{name} {_percent(window.percent_left)} left"
-        if reset and not numbers:
-            text += _reset(window)
+        text = f"{name} {percent_text(window.percent_left)} left"
+        if reset and not numbers and (words := reset_words(window)):
+            text += f", {words}"
         numbers.append(text)
     if usage.credits is not None:
         amount = "unlimited" if usage.credits == math.inf else f"{usage.credits:.2f}"
@@ -79,7 +80,7 @@ def _numbers(usage: Usage, reset: bool, short: bool) -> list[str]:
     return [clean(number) for number in numbers]
 
 
-def _notes(usage: Usage, now: float) -> list[str]:
+def notes_on(usage: Usage, now: float) -> list[str]:
     """What comes before the numbers: why they are old, and how old."""
     notes = [] if usage.error is None else [f"unknown: {usage.error}"]
     if not usage.windows and usage.credits is None:
@@ -142,7 +143,7 @@ def _squeeze(
 
 def limits_line(name: str, label: str, usage: Usage, now: float, width: int) -> str:
     """Drops the reset, then shortens names, then omits the roomiest limits."""
-    notes = _notes(usage, now)
+    notes = notes_on(usage, now)
     for reset, short in ((True, False), (False, False), (False, True)):
         parts = [*notes, *_numbers(usage, reset, short)]
         line = _compose(name, label, parts, more=False)
