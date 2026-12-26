@@ -923,6 +923,25 @@ def test_the_line_can_stop_anywhere_and_be_run_again(
         assert_separate(healthy, before)
 
 
+@pytest.mark.parametrize("home", ["odd me@home.example $&dir"], indirect=True)
+@pytest.mark.parametrize(
+    "items", [("projects",), ("plugins",), ("projects", "plugins")]
+)
+def test_a_repair_that_stopped_before_its_last_step(healthy, shell, items):
+    for item in items:
+        folder = healthy.work.home / item
+        folder.rename(folder.with_name(f"{item}.cerberus-again"))
+    before = transcripts(healthy.home)
+    found = check(healthy, "history and plugins")
+    assert found.status == "warn"
+    for item in items:
+        assert f"~/.claude-work/{item}.cerberus-again" in found.detail
+    line = found.detail.split("with Claude closed: ")[1]
+    for _ in range(2):
+        assert shell("bash", line) == 0
+        assert_separate(healthy, before)
+
+
 def test_a_personal_folder_that_links_to_the_work_one(healthy):
     healthy.projects.rename(healthy.home / "moved")
     healthy.projects.symlink_to(healthy.work_projects)
@@ -1325,6 +1344,10 @@ def block_links(world):
     (world.work.home / "rules").mkdir()
 
 
+def stop_repair(world):
+    world.work_projects.rename(world.work.home / "projects.cerberus-again")
+
+
 STATES = {
     "healthy": lambda world: None,
     "broken": break_everything,
@@ -1339,6 +1362,7 @@ STATES = {
     "damaged manifest": damage_manifest,
     "blocked links": block_links,
     "history again": lambda world: world.share_again(("projects",), "new link"),
+    "repair stopped": stop_repair,
     "plugins again": lambda world: world.share_again(("plugins",), "new link"),
 }
 
@@ -1361,7 +1385,7 @@ def test_every_printed_command_can_be_pasted(healthy, state, capsys):
         lexer.whitespace_split = True
         parts = set(lexer)
         assert not {"|", "||", "&", "<", ">", "(", ")"} & parts
-        assert "&&" in parts or not JOINTS & parts
+        assert {"&&", "if"} & parts or not JOINTS & parts
         words = shlex.split(command)
         for word in words:
             if str(healthy.home.name) in word and not word.startswith("s#"):

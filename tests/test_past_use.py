@@ -1,18 +1,23 @@
 """Whose content a session is, once another login took over the account."""
 
 import json
+import os
 import time
 from itertools import permutations
 
 import pytest
 from fakes import fake_tool, not_root, write_records
+from migration import no_claude
 
 from cerberus import account_commands, launch
 from cerberus.adapters.claude import ClaudeAdapter, project_dir_name
 from cerberus.cli import main
+from cerberus.migrate_plan import make_plan
 from cerberus.models import Account, Label, Tool
 from cerberus.sessions import SessionIndex
 from cerberus.store import StoreError
+
+__all__ = ["no_claude"]  # a fixture
 
 LOGINS = {Label.PERSONAL: "pppppppp-home", Label.WORK: "wwwwwwww-work"}
 OTHER = {Label.PERSONAL: Label.WORK, Label.WORK: Label.PERSONAL}
@@ -404,6 +409,125 @@ def test_a_copied_folder_does_not_claim_the_sessions_of_the_first(claude):
     assert claude.label("past") is Label.WORK
 
 
+class Shared:
+    """~/.claude, and ~/.claude-work made from it, before Cerberus knew either.
+
+    "resumed" is a personal session that went on with the work login.
+    """
+
+    def __init__(self, claude, how, owned):
+        self.claude, self.how = claude, how
+        self.work = claude.home / ".claude-work"
+        sign_in(claude.folder, LOGINS[Label.PERSONAL])
+        sign_in(self.work, LOGINS[Label.WORK])
+        for name in ("resumed", "plain"):
+            claude.session(name, LOGINS[Label.PERSONAL] if owned else None)
+        for name in ("projects", "plugins"):
+            (claude.folder / name).mkdir(exist_ok=True)
+            (self.work / name).symlink_to(claude.folder / name)
+        history = claude.folder / "history.jsonl"
+        if how == "link":
+            (self.work / history.name).symlink_to(history)
+        else:
+            (self.work / history.name).write_bytes(history.read_bytes())
+        claude.prompt("resumed", self.work)
+        claude.session("later", LOGINS[Label.PERSONAL] if owned else None)
+        claude.session("job", LOGINS[Label.WORK] if owned else None, self.work)
+
+    def add(self, name):
+        work = name == "work"
+        label = Label.WORK if work else Label.PERSONAL
+        folder = self.work if work else self.claude.folder
+        assert self.claude.command("add", name, label, folder) == 0
+
+    def assert_nothing_opens_unasked(self, no_claude):
+        claude, store = self.claude, self.claude.store
+        for name in ("resumed", "job"):
+            assert claude.label(name) is not Label.PERSONAL
+            path = next(claude.folder.glob(f"projects/*/{name}.jsonl"))
+            os.utime(path, (time.time() + 60,) * 2)
+            claude.questions.clear()
+            assert main(["continue", "personal"]) == 1
+            assert len(claude.questions) == 1 and claude.starts == []
+            os.utime(path, (1, 1))
+        personal, work = (store.accounts()[name] for name in ("personal", "work"))
+        plan = make_plan(SessionIndex(store), personal, work)
+        listed = (*plan.copy, *plan.ask, *plan.from_work, *plan.unknown)
+        assert {"resumed", "job"} <= {session.id for session in listed}
+
+
+SHARED = pytest.mark.parametrize("how", ["copy", "link"])
+OWNED = pytest.mark.parametrize("owned", [True, False])
+
+
+@SHARED
+@OWNED
+@pytest.mark.parametrize("order", [("personal", "work"), ("work", "personal")])
+def test_a_shared_history_keeps_what_was_done_at_work(
+    claude, no_claude, how, owned, order
+):
+    shared = Shared(claude, how, owned)
+    for name in order:
+        shared.add(name)
+    assert claude.label("resumed") is Label.WORK
+    assert claude.label("job") is Label.WORK
+    shared.assert_nothing_opens_unasked(no_claude)
+    if how == "copy" and (owned or order[0] == "work"):
+        # Prompted on personal only, and after the copy was made.
+        assert claude.label("later") is Label.PERSONAL
+    if how == "copy" and order[0] == "personal" and owned:
+        assert claude.label("plain") is Label.PERSONAL
+
+
+@SHARED
+@OWNED
+@pytest.mark.parametrize("first", ["personal", "work"])
+def test_a_history_shared_with_an_account_that_has_gone_does_too(
+    claude, no_claude, how, owned, first
+):
+    shared = Shared(claude, how, owned)
+    shared.add(first)
+    assert claude.command("remove", first) == 0
+    before = {name: claude.label(name) for name in ("resumed", "plain", "job")}
+    shared.add("work" if first == "personal" else "personal")
+    for name, label in before.items():
+        if label is not Label.PERSONAL:
+            assert claude.label(name) is not Label.PERSONAL
+    if before["plain"] is Label.PERSONAL:
+        assert claude.label("plain") is not Label.WORK
+    shared.add(first)
+    shared.assert_nothing_opens_unasked(no_claude)
+
+
+def test_a_copy_does_not_claim_what_went_on_before_the_first_was_removed(claude):
+    claude.add("personal", Label.PERSONAL)
+    work = claude.home / ".claude-work"
+    sign_in(work, LOGINS[Label.WORK])
+    claude.session("plain", LOGINS[Label.PERSONAL])
+    claude.prompt("plain", work, time.time() - 60)  # as if copied then
+    claude.session("job", folder=work)
+    claude.command("remove", "personal")
+    claude.add("work", Label.WORK, work)
+    assert claude.label("plain") is Label.UNKNOWN
+    assert claude.label("job") is Label.WORK
+
+
+def test_a_prompt_that_was_not_shared_counts_even_if_others_are_later(claude):
+    """The copy was brought up to date from the first with a merge."""
+    claude.add("personal", Label.PERSONAL)
+    work = claude.home / ".claude-work"
+    sign_in(work, LOGINS[Label.WORK])
+    now = time.time()
+    claude.session("resumed", LOGINS[Label.PERSONAL], when=now - 30)
+    claude.session("last", LOGINS[Label.PERSONAL], when=now - 10)
+    claude.prompt("resumed", work, now - 30)
+    claude.prompt("resumed", work, now - 20)
+    claude.prompt("last", work, now - 10)
+    claude.add("work", Label.WORK, work)
+    assert claude.label("resumed") is Label.WORK
+    assert claude.label("last") is Label.PERSONAL
+
+
 def test_accounts_that_share_one_history_both_count_after_a_switch(claude):
     work = claude.home / ".claude-work"
     claude.add("personal", Label.PERSONAL)
@@ -462,8 +586,11 @@ def test_an_unreadable_history_is_not_added(claude, store, capsys):
 def test_a_damaged_record_is_reported(store, content):
     store.state_folder.mkdir(parents=True)
     (store.state_folder / "past-uses.json").write_text(content)
-    with pytest.raises(StoreError, match=r"past-uses\.json"):
+    with pytest.raises(StoreError, match=r"past-uses\.json") as error:
         store.past_uses()
+    text = str(error.value)
+    assert "whose past sessions are" in text
+    assert "Do not delete it" in text and "backup" in text
     assert len(store.problems()) == 1
 
 

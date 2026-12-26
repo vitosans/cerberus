@@ -210,6 +210,11 @@ def _history(account: Account) -> History:
         ) from error
 
 
+def _history_file(folder: Path | str) -> str:
+    """The file itself, as two folders can lead to one."""
+    return os.path.realpath(Path(folder) / "history.jsonl")
+
+
 def _histories(accounts: Iterable[Account]) -> dict[Account, History]:
     """Of the Claude accounts. Those that cannot be read are left out."""
     found = {}
@@ -392,7 +397,14 @@ class Store:
         return [found.name for found in owned]
 
     def _read_past_uses(self) -> dict:
-        return _read(self._past_uses_file, {"uses": []}, _valid_past_uses)
+        try:
+            return _read(self._past_uses_file, {"uses": []}, _valid_past_uses)
+        except StoreError as error:
+            raise StoreError(
+                f"{error}. It says whose past sessions are, where another login or "
+                "none has taken over. Do not delete it: work sessions could then "
+                "count as personal. Correct it, or put it back from a backup"
+            ) from error
 
     def past_uses(self) -> Sequence[PastUse]:
         """What logins that have gone were prompted in. Parsed once per version."""
@@ -437,9 +449,16 @@ class Store:
     ) -> list[PastUse]:
         if account.tool is not Tool.CLAUDE or not os.path.isdir(account.home):
             return []
-        history = _history(account)
-        others = _histories(a for a in accounts if a.name != account.name)
-        return past_use.arriving(account, history, self.past_uses(), others, now)
+        history, uses = _history(account), self.past_uses()
+        own = _history_file(account.home)
+        others = _histories(
+            other
+            for other in accounts
+            if other.name != account.name and _history_file(other.home) != own
+        )
+        folders = {use.folder for use in uses} - {str(account.home)}
+        linked = {folder for folder in folders if _history_file(folder) == own}
+        return past_use.arriving(account, history, uses, others, linked, now)
 
     def remove_account(self, name: str, *, without_history: bool = False) -> None:
         """Its pins stay, so that no other account is used in those folders.

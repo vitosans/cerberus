@@ -24,7 +24,7 @@ class PastUse:
     identity: str | None  # None if that login is not known
     label: Label
     until: int
-    prompts: dict[str, float | None]  # the last one in each session
+    prompts: dict[str, float | None]  # when the last one in each session was
 
 
 def now_ms() -> int:
@@ -81,19 +81,21 @@ def labels_in(
 ) -> tuple[Label, ...]:
     """What the history in the folder says of a session that it names.
 
-    label is the present one of the account, and only for prompts that are not
-    from a past use. A prompt that does not say when it was may be from either.
+    label is the present one of the account, and only for prompts after the last
+    one of a past use. That is per session: another one can have gone on longer in
+    the folder that this one was copied from. A prompt that does not say when it
+    was may be from either.
     """
-    past = [
-        use.until
+    ended = [
+        use.until if use.prompts[session_id] is None else use.prompts[session_id]
         for use in uses
         if use.folder == folder
         and session_id in use.prompts
         and use.prompts[session_id] in (None, *times)
     ]
-    if not past:
+    if not ended:
         return (label,)
-    later = any(when is not None and when >= max(past) for when in times)
+    later = any(when is not None and when > max(ended) for when in times)
     found = (label,) if later else ()
     return (*found, Label.UNKNOWN) if None in times else found
 
@@ -129,6 +131,17 @@ def _brought(use: PastUse, folder: str, history: History) -> PastUse:
     return replace(use, folder=folder, prompts=prompts)
 
 
+def _doubtful(use: PastUse, folder: str, history: History) -> PastUse:
+    """Sessions of a past use that this history names only from before its last
+    prompt, which is all that is known of it. They can be from a copy, or not."""
+    prompts = {}
+    for session_id, last in use.prompts.items():
+        newest = _last(history.get(session_id, ()))
+        if None not in (last, newest) and newest < last:
+            prompts[session_id] = newest
+    return PastUse(folder, None, Label.UNKNOWN, use.until, prompts)
+
+
 def _in_both(theirs: History, history: History) -> History:
     both = {
         name: times & history.get(name, frozenset()) for name, times in theirs.items()
@@ -141,6 +154,7 @@ def arriving(
     history: History,
     uses: Collection[PastUse],
     others: Mapping[Account, History],
+    linked: Collection[str],
     now: int,
 ) -> list[PastUse]:
     """What to keep when an account is added over a folder that was used before.
@@ -149,18 +163,32 @@ def arriving(
     whether they are from a past use, or are those of others, the accounts there
     are. What was prompted since a past use, while no account had the folder, is
     nobody's, even if the login is the same again: another can have been there.
+
+    linked are the folders whose history is this very file. A past use there does
+    not tell whose prompts it had, so those are nobody's too.
     """
     folder = str(account.home)
-    known = [use for use in uses if use.folder != folder]
-    for other, theirs in others.items():
-        known += leaving(other, _in_both(theirs, history), uses, now)
-    brought = [_brought(use, folder, history) for use in known]
-    brought = [use for use in brought if use.prompts and use not in uses]
-    here = [*(use for use in uses if use.folder == folder), *brought]
-    if not here:
-        return []
+    copied = [
+        _brought(use, folder, history)
+        for other, theirs in others.items()
+        for use in leaving(other, _in_both(theirs, history), uses, now)
+    ]
+    brought = [_brought(use, folder, history) for use in uses if use.folder != folder]
+    brought += [
+        replace(_brought(use, folder, history), identity=None, label=Label.UNKNOWN)
+        for use in uses
+        if use.folder in linked
+    ]
+    doubtful = [_doubtful(use, folder, history) for use in uses if use.folder != folder]
+    found = [
+        use for use in (*copied, *brought, *doubtful) if use.prompts and use not in uses
+    ]
+    if not any(use.folder == folder for use in uses) and not any(
+        use.prompts for use in brought
+    ):
+        return found  # no login that has gone was ever here
     nobody = replace(account, identity=None, label=Label.UNKNOWN)
-    return [*brought, *leaving(nobody, history, here, now)]
+    return [*found, *leaving(nobody, history, [*uses, *found], now)]
 
 
 def departs(old: Account, new: Account) -> bool:

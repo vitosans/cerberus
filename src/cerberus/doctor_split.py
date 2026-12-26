@@ -49,6 +49,12 @@ def _new_folder(link: Path) -> Path:
     return link.with_name(f"{link.name}.cerberus-again")
 
 
+def _finishing(link: Path) -> str:
+    """The last step of _replacing. Harmless once it is done."""
+    old, new = shlex.quote(str(link)), shlex.quote(str(_new_folder(link)))
+    return f"if test ! -e {old}; then mv {new} {old}; fi"
+
+
 def _replacing(link: Path, kept: Path, prepare: list[str]) -> str:
     """A line that puts the new folder where the link is.
 
@@ -57,13 +63,10 @@ def _replacing(link: Path, kept: Path, prepare: list[str]) -> str:
     after a stop is done by the next run. The link goes to where the migration
     keeps it.
     """
-    old, new = shlex.quote(str(link)), shlex.quote(str(_new_folder(link)))
+    old = shlex.quote(str(link))
     away = f"rm {old}" if kept.is_symlink() else f"mv {old} {shlex.quote(str(kept))}"
     steps = " && ".join([*prepare, away])
-    return (
-        f"if test -L {old}; then {steps}; fi && "
-        f"if test ! -e {old}; then mv {new} {old}; fi"
-    )
+    return f"if test -L {old}; then {steps}; fi && {_finishing(link)}"
 
 
 def _as_undoable(manifest: Manifest, item: str) -> list[str]:
@@ -161,7 +164,17 @@ def _leads_to_work(items: Sequence[str], personal: Account) -> Check:
     return Check(_SPLIT, "warn", detail)
 
 
+def _is_unfinished(folder: Path) -> bool:
+    """Whether only the last step of _replacing is left."""
+    return not os.path.lexists(folder) and is_folder(_new_folder(folder))
+
+
 def _not_a_folder(folder: Path) -> str:
+    if _is_unfinished(folder):
+        return (
+            f"{short(folder)} is missing, as a repair stopped before its last step. "
+            f"Its new copy is {short(_new_folder(folder))}"
+        )
     if not os.path.lexists(folder):
         return f"there is no such folder any more: {short(folder)}"
     if folder.is_symlink():
@@ -182,8 +195,11 @@ def _separated(
     if base and (linked := shared_again(base)):
         return _leads_to_work(linked, personal)
     if gone := [i for i in done if not is_folder(account.home / i)]:
-        problems = "; ".join(_not_a_folder(account.home / item) for item in gone)
-        return Check(_SPLIT, "warn", f"were separated, but {problems}")
+        folders = [account.home / item for item in gone]
+        detail = f"were separated, but {'; '.join(map(_not_a_folder, folders))}"
+        if lines := [_finishing(each) for each in folders if _is_unfinished(each)]:
+            detail += f". To finish it, with Claude closed: {' && '.join(lines)}"
+        return Check(_SPLIT, "warn", detail)
     if set(done) != set(ITEMS):
         return Check(_SPLIT, "warn", state_text(store))
     return Check(_SPLIT, "ok", f"separate from {personal.name}")
