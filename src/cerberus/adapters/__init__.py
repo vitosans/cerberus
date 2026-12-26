@@ -1,11 +1,12 @@
 """One adapter per tool, looked up by tool."""
 
 from cerberus.adapters.base import Adapter, build_env
+from cerberus.adapters.claude import ClaudeAdapter
 from cerberus.models import Tool
 
 __all__ = ["ADAPTERS", "Adapter", "NoAdapter", "adapter_for", "build_env"]
 
-ADAPTERS: dict[Tool, Adapter] = {}
+ADAPTERS: dict[Tool, Adapter] = {Tool.CLAUDE: ClaudeAdapter()}
 
 
 class NoAdapter(Exception):

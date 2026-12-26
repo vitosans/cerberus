@@ -1,0 +1,373 @@
+import builtins
+import io
+import json
+import os
+import shutil
+import subprocess
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+from fakes import fake_tool
+
+from cerberus.adapters import adapter_for, build_env, claude
+from cerberus.adapters.claude import (
+    BRIEF_MARKER,
+    ClaudeAdapter,
+    project_dir_name,
+    prompt_history_ids,
+    running,
+    state_file,
+)
+from cerberus.models import Account, Label, Tool
+
+DATA = Path(__file__).parent / "data" / "claude"
+
+
+@pytest.fixture
+def adapter():
+    return ClaudeAdapter()
+
+
+@pytest.fixture
+def personal(home):
+    return Account("claude", Tool.CLAUDE, Label.PERSONAL, home / ".claude")
+
+
+def _write(path: Path, *records) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lines = [r if isinstance(r, str) else json.dumps(r) for r in records]
+    path.write_text("".join(f"{line}\n" for line in lines), encoding="utf-8")
+    return path
+
+
+def _user(content, **extra):
+    return {"type": "user", "message": {"role": "user", "content": content}, **extra}
+
+
+def test_is_registered():
+    assert isinstance(adapter_for(Tool.CLAUDE), ClaudeAdapter)
+
+
+def test_personal_leaves_config_dir_unset(adapter, personal, home):
+    env, removed = build_env(adapter, personal, {"CLAUDE_CONFIG_DIR": "/x", "A": "1"})
+
+    assert env == {"A": "1"}
+    assert removed == ("CLAUDE_CONFIG_DIR",)
+    assert state_file(personal) == home / ".claude.json"
+
+
+def test_work_sets_config_dir(adapter, account, home):
+    assert adapter.env(account) == {"CLAUDE_CONFIG_DIR": str(home / ".claude-work")}
+    assert state_file(account) == home / ".claude-work" / ".claude.json"
+
+
+def test_scrubs_every_login_override(adapter):
+    assert set(adapter.scrub) == {
+        "CLAUDE_CONFIG_DIR",
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "ANTHROPIC_BASE_URL",
+        "ANTHROPIC_PROFILE",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "CLAUDE_CODE_USE_BEDROCK",
+        "CLAUDE_CODE_USE_VERTEX",
+        "CLAUDE_CODE_USE_FOUNDRY",
+        "CLAUDECODE",
+        "CLAUDE_CODE_SESSION_ID",
+        "CLAUDE_CODE_CHILD_SESSION",
+        "CLAUDE_CODE_ENTRYPOINT",
+    }
+
+
+def test_login_and_resume_args(adapter, account):
+    assert adapter.binary == "claude"
+    assert adapter.tool is Tool.CLAUDE
+    assert adapter.login_args() == ("auth", "login")
+    assert adapter.resume_args("abc") == ("--resume", "abc")
+    with pytest.raises(NotImplementedError):
+        adapter.usage(account)
+
+
+def test_identity_is_read_again_on_every_call(adapter, account):
+    path = state_file(account)
+    _write(path, {"oauthAccount": {"accountUuid": "acct-a"}})
+    assert adapter.identity(account) == "acct-a"
+
+    _write(path, {"oauthAccount": {"accountUuid": "acct-b"}})
+    assert adapter.identity(account) == "acct-b"
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        None,
+        "{",
+        "[]",
+        "{}",
+        '{"oauthAccount": 3}',
+        '{"oauthAccount": {}}',
+        '{"oauthAccount": {"accountUuid": 5}}',
+        '{"oauthAccount": {"accountUuid": ""}}',
+    ],
+)
+def test_identity_is_none_without_an_account_id(adapter, account, content):
+    if content is not None:
+        _write(state_file(account), content)
+
+    assert adapter.identity(account) is None
+
+
+@pytest.mark.parametrize(("code", "expected"), [(0, True), (1, False)])
+def test_signed_in_follows_auth_status(
+    adapter, account, home, monkeypatch, code, expected
+):
+    fake_tool(home, "claude", f"sys.exit({code})")
+    monkeypatch.setenv("PATH", str(home / "bin"))
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "invented")
+
+    assert adapter.signed_in(account) is expected
+
+    call = json.loads((home / "claude.json").read_text())
+    assert call["args"] == ["auth", "status"]
+    assert call["env"]["CLAUDE_CONFIG_DIR"] == str(account.home)
+    assert "ANTHROPIC_API_KEY" not in call["env"]
+
+
+def test_signed_in_is_false_without_the_program(adapter, account, home, monkeypatch):
+    monkeypatch.setenv("PATH", str(home / "nowhere"))
+
+    assert adapter.signed_in(account) is False
+
+
+def test_signed_in_is_false_on_timeout(adapter, account, monkeypatch):
+    seen = {}
+
+    def slow(argv, **kwargs):
+        seen.update(kwargs)
+        raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+
+    monkeypatch.setattr(claude.subprocess, "run", slow)
+
+    assert adapter.signed_in(account) is False
+    assert seen["timeout"] == 10
+
+
+def test_project_dir_name():
+    assert project_dir_name(Path("/a/b_c.d")) == "-a-b-c-d"
+
+
+def test_sessions_of_one_folder_or_all(adapter, account):
+    projects = account.home / "projects"
+    one = _write(projects / "-a-b" / "s1.jsonl", _user("hi"))
+    two = _write(projects / "-c" / "s2.jsonl", _user("hi"))
+    _write(projects / "-a-b" / "s1" / "deeper.jsonl", _user("hi"))
+    _write(projects / "-a-b" / "notes.txt", "x")
+
+    assert list(adapter.sessions(account, Path("/a/b"))) == [one]
+    assert sorted(adapter.sessions(account, None)) == [one, two]
+    assert list(adapter.sessions(account, Path("/missing"))) == []
+    assert list(adapter.sessions(replace(account, home=Path("/no")), None)) == []
+
+
+def test_reads_owners_title_cwd(adapter, tmp_path):
+    path = Path(shutil.copy(DATA / "two_owners.jsonl", tmp_path / "abc.jsonl"))
+    os.utime(path, (1000, 2000))
+
+    session = adapter.read_session(path)
+
+    assert session.id == "abc"
+    assert session.tool is Tool.CLAUDE
+    assert session.path == path
+    assert session.cwd == Path("/invented/repo")
+    assert session.owners == ("acct-b", "acct-a")
+    assert session.title == "Parser fix"
+    assert session.updated == 2000
+    assert session.size == path.stat().st_size
+    assert session.marker is None
+
+
+def test_skips_unknown_and_truncated_records(adapter):
+    session = adapter.read_session(DATA / "truncated.jsonl")
+
+    assert session.title == "Hello there"
+    assert session.cwd == Path("/invented/repo")
+    assert session.owners == ()
+
+
+def test_skips_bytes_that_are_not_text_and_deep_nesting(adapter, tmp_path):
+    path = tmp_path / "s.jsonl"
+    deep = b'{"type":"user","x":' + b"[" * 100_000 + b"]" * 100_000 + b"}\n"
+    path.write_bytes(
+        b'{"type":"user","x":"\xff"}\n' + deep + json.dumps(_user("ok")).encode()
+    )
+
+    assert adapter.read_session(path).title == "ok"
+
+
+def test_no_user_messages_returns_none(adapter):
+    assert adapter.read_session(DATA / "no_user_text.jsonl") is None
+
+
+def test_unreadable_file_returns_none(adapter, tmp_path):
+    assert adapter.read_session(tmp_path / "gone.jsonl") is None
+    assert adapter.read_session(tmp_path) is None
+
+
+def test_title_falls_back_to_first_user_text(adapter, tmp_path):
+    path = _write(tmp_path / "s.jsonl", _user("word\n" * 40), _user("second"))
+
+    title = adapter.read_session(path).title
+
+    assert title == ("word " * 16)
+    assert len(title) == 80
+
+
+def test_injected_block_does_not_hide_the_prompt(adapter, tmp_path):
+    blocks = [
+        {"type": "text", "text": "<ide_opened_file>x</ide_opened_file>"},
+        {"type": "text", "text": "Real question"},
+    ]
+    path = _write(tmp_path / "s.jsonl", _user(blocks))
+
+    assert adapter.read_session(path).title == "Real question"
+
+
+def test_marked_message_is_a_user_message(adapter):
+    session = adapter.read_session(DATA / "marked.jsonl")
+
+    assert session.marker is Label.WORK
+    assert session.title == "Continue the refactor of the store"
+
+
+@pytest.mark.parametrize("label", ["work", "personal", "unknown"])
+def test_marker_labels(adapter, tmp_path, label):
+    marker = f"<!-- cerberus-brief id=x-1 label={label} -->"
+    path = _write(tmp_path / "s.jsonl", _user(f"  {marker}\nGo on"))
+
+    assert BRIEF_MARKER.search(marker)
+    assert adapter.read_session(path).marker is Label(label)
+
+
+def test_marker_only_in_first_user_message(adapter):
+    session = adapter.read_session(DATA / "late_marker.jsonl")
+
+    assert session.marker is None
+    assert session.title == "Start here"
+
+
+def test_irrelevant_lines_are_not_parsed(adapter, tmp_path, monkeypatch):
+    assistant = {"type": "assistant", "userType": "external", "cwd": "/invented"}
+    path = _write(
+        tmp_path / "s.jsonl",
+        {"type": "progress", "data": "before"},
+        _user("first", cwd="/invented"),
+        assistant,
+        _user("later", cwd="/invented"),
+        {"type": "progress", "data": 'quoted "session-owner" text'},
+        {"type": "session-owner", "accountUuid": "acct-a"},
+        {"type": "ai-title", "aiTitle": "Done"},
+    )
+    parsed = []
+    real = json.loads
+
+    def counting(line, *args, **kwargs):
+        parsed.append(line)
+        return real(line, *args, **kwargs)
+
+    monkeypatch.setattr(claude.json, "loads", counting)
+
+    session = adapter.read_session(path)
+
+    assert len(parsed) == 3
+    assert (session.title, session.owners) == ("Done", ("acct-a",))
+
+
+def test_finds_cwd_after_the_first_user_text(adapter, tmp_path):
+    path = _write(
+        tmp_path / "s.jsonl",
+        _user("first"),
+        {"type": "assistant", "cwd": "/invented/late"},
+    )
+
+    assert adapter.read_session(path).cwd == Path("/invented/late")
+
+
+def test_prompt_history_ids(account):
+    assert prompt_history_ids(account) == frozenset()
+
+    _write(
+        account.home / "history.jsonl",
+        {"display": "a", "sessionId": "s1"},
+        {"display": "b", "sessionId": "s2"},
+        {"display": "c", "sessionId": "s1"},
+        {"display": "d", "sessionId": 4},
+        {"display": "e"},
+        '["sessionId"]',
+        '{"sessionId": "cut',
+    )
+
+    assert prompt_history_ids(account) == {"s1", "s2"}
+
+
+def test_unreadable_prompt_history_is_not_taken_as_empty(account):
+    (account.home / "history.jsonl").mkdir(parents=True)
+
+    with pytest.raises(OSError):
+        prompt_history_ids(account)
+
+
+def test_running_ignores_dead_pids(account):
+    done = subprocess.Popen(["/bin/true"])
+    done.wait()
+    sessions = account.home / "sessions"
+    _write(sessions / f"{os.getpid()}.json", {"procStart": "invented"})
+    _write(sessions / f"{done.pid}.json", {})
+    _write(sessions / f"{os.getppid()}.key", "x")
+    for name in ("0.json", "-1.json", "notes.json", f"{10**30}.json"):
+        _write(sessions / name, {})
+
+    assert running(account) == [os.getpid()]
+
+
+def test_running_counts_a_process_of_another_user(account, monkeypatch):
+    def denied(pid, signal):
+        raise PermissionError
+
+    _write(account.home / "sessions" / "123.json", {})
+    monkeypatch.setattr(claude.os, "kill", denied)
+
+    assert running(account) == [123]
+
+
+def test_running_without_a_sessions_folder(account):
+    assert running(account) == []
+
+
+def test_never_opens_credentials(adapter, account, home, monkeypatch):
+    credentials = _write(account.home / ".credentials.json", "{}")
+    credentials.chmod(0)
+    session = _write(account.home / "projects" / "-a" / "s.jsonl", _user("hi"))
+    _write(account.home / "history.jsonl", {"sessionId": "s"})
+    _write(account.home / "sessions" / f"{os.getpid()}.json", {})
+    _write(state_file(account), {"oauthAccount": {"accountUuid": "acct-a"}})
+    fake_tool(home, "claude")
+    monkeypatch.setenv("PATH", str(home / "bin"))
+    opened = []
+    real = io.open
+
+    def recording(file, *args, **kwargs):
+        opened.append(str(file))
+        return real(file, *args, **kwargs)
+
+    monkeypatch.setattr(io, "open", recording)
+    monkeypatch.setattr(builtins, "open", recording)
+
+    assert adapter.identity(account) == "acct-a"
+    assert adapter.signed_in(account)
+    assert list(adapter.sessions(account, None)) == [session]
+    assert adapter.read_session(session).title == "hi"
+    assert prompt_history_ids(account) == {"s"}
+    assert running(account) == [os.getpid()]
+    assert opened
+    assert str(credentials) not in opened

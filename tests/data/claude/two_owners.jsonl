@@ -1,0 +1,9 @@
+{"type":"session-owner","accountUuid":"acct-b"}
+{"type":"user","isMeta":true,"cwd":"/invented/repo","message":{"role":"user","content":"meta note"}}
+{"type":"user","message":{"role":"user","content":"<command-name>/clear</command-name>"}}
+{"type":"user","cwd":"/invented/other","message":{"role":"user","content":[{"type":"text","text":"Fix the   parser"},{"type":"text","text":"please"}]}}
+{"type":"ai-title","aiTitle":"First title"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Done."}]}}
+{"type":"session-owner","accountUuid":"acct-a"}
+{"type":"ai-title","aiTitle":"Parser fix"}
+{"type":"session-owner","accountUuid":"acct-b"}

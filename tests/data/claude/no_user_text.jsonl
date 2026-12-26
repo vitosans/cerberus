@@ -1,0 +1,8 @@
+{"type":"session-owner","accountUuid":"acct-a"}
+{"type":"ai-title","aiTitle":"Nothing asked"}
+{"type":"user","isMeta":true,"message":{"role":"user","content":"meta"}}
+{"type":"user","isSidechain":true,"message":{"role":"user","content":"subagent prompt"}}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"output","text":"output"}]}}
+{"type":"user","message":{"role":"user","content":"  <system-reminder>injected</system-reminder>"}}
+{"type":"user","message":{"role":"user","content":"   "}}
+{"type":"assistant","message":{"role":"assistant","content":"Hi"}}

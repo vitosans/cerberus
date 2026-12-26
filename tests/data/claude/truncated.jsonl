@@ -1,0 +1,11 @@
+{"type":"something-new","payload":{"user":1}}
+not json at all "user"
+["user","cwd"]
+{"type":"session-owner","accountUuid":42}
+{"type":"session-owner"}
+{"type":"ai-title","aiTitle":["wrong"]}
+{"type":"user","cwd":7,"message":"wrong"}
+{"type":"user","message":{"content":17}}
+{"type":"user","message":{"content":[null,"x",{"type":"text","text":5}]}}
+{"type":"user","cwd":"/invented/repo","message":{"role":"user","content":"Hello there"}}
+{"type":"user","message":{"role":"user","content":"cut off
