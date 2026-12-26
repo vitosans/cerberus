@@ -94,24 +94,37 @@ def test_identity_is_read_again_on_every_call(adapter, account):
     assert adapter.identity(account) == "acct-b"
 
 
+@pytest.mark.parametrize("content", [None, "{}", '{"other": 1}'])
+def test_identity_is_none_when_signed_out(adapter, account, content):
+    if content is not None:
+        _write(state_file(account), content)
+
+    assert adapter.identity(account) is None
+
+
 @pytest.mark.parametrize(
     "content",
     [
-        None,
+        "",
         "{",
         "[]",
-        "{}",
+        '{"oauthAccount": null}',
         '{"oauthAccount": 3}',
         '{"oauthAccount": {}}',
         '{"oauthAccount": {"accountUuid": 5}}',
         '{"oauthAccount": {"accountUuid": ""}}',
     ],
 )
-def test_identity_is_none_without_an_account_id(adapter, account, content):
-    if content is not None:
-        _write(state_file(account), content)
+def test_identity_that_cannot_be_told_is_empty(adapter, account, content):
+    _write(state_file(account), content)
 
-    assert adapter.identity(account) is None
+    assert adapter.identity(account) == ""
+
+
+def test_identity_is_empty_if_the_state_file_is_unreadable(adapter, account):
+    state_file(account).mkdir(parents=True)
+
+    assert adapter.identity(account) == ""
 
 
 @pytest.mark.parametrize(("code", "expected"), [(0, True), (1, False)])

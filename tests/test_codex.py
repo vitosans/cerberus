@@ -9,6 +9,7 @@ from fakes import codex_meta, codex_user, fake_tool, not_root, write_records
 from cerberus.adapters import adapter_for, base, build_env
 from cerberus.adapters.codex import CodexAdapter
 from cerberus.models import Account, Label, Tool
+from cerberus.policy import account_label
 
 WORK = "<!-- cerberus-brief id=b1 label=work -->"
 PERSONAL = "<!-- cerberus-brief id=b2 label=personal -->"
@@ -347,7 +348,7 @@ def test_unlistable_folder_is_not_taken_as_empty(adapter, codex, locked, folder)
 
     with pytest.raises(OSError):
         list(adapter.sessions(codex, None))
-    assert adapter.identity(codex) is None
+    assert adapter.identity(codex) == ""
 
 
 def test_files_that_vanish_are_passed_over(adapter, codex, home):
@@ -385,13 +386,30 @@ def test_identity_never_falls_back_to_an_older_session(adapter, codex, records):
     _created(codex, "2026-12-24T10-00-00", codex_meta(owner="old"))
     _created(codex, "2026-12-25T10-00-00", *records)
 
-    assert adapter.identity(codex) is None
+    assert adapter.identity(codex) == ""
 
 
-def test_identity_is_none_if_the_newest_session_is_unreadable(adapter, codex, home):
+def test_identity_is_unidentified_if_the_newest_session_is_unreadable(
+    adapter, codex, home
+):
     _created(codex, "2026-12-24T10-00-00", codex_meta(owner="old"))
     newest = _created(codex, "2026-12-25T10-00-00")
     newest.unlink()
     newest.symlink_to(home / "nowhere")
 
+    assert adapter.identity(codex) == ""
+
+
+def test_empty_sessions_folder_names_no_login(adapter, codex):
+    (codex.home / "sessions" / "2026" / "12" / "25").mkdir(parents=True)
+
     assert adapter.identity(codex) is None
+
+
+def test_damaged_newest_session_leaves_the_account_unknown(adapter, codex):
+    _created(codex, "2026-12-24T10-00-00", codex_meta(owner="acct-w"))
+    _created(codex, "2026-12-25T10-00-00", '{"type":"session_meta","payload":{"id')
+    known = {"acct-w": Label.WORK}.__getitem__
+
+    assert codex.identity is None
+    assert account_label(codex, adapter.identity(codex), known) is Label.UNKNOWN

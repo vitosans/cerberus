@@ -32,6 +32,12 @@ def _check_name(name: str) -> None:
         )
 
 
+def _check_identity(identity: str | None) -> None:
+    """Refuse "", which stands for a login that could not be read."""
+    if identity == "":
+        raise StoreError("the login's identity could not be read, so nothing is saved")
+
+
 def _private_folder(folder: Path) -> None:
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     folder.chmod(0o700)
@@ -51,6 +57,7 @@ def _valid_entry(name: str, raw: object) -> bool:
         and all(isinstance(arg, str) for arg in extra_args)
         and "identity" in raw
         and isinstance(raw["identity"], str | None)
+        and raw["identity"] != ""
     )
 
 
@@ -269,6 +276,7 @@ class Store:
         return Label(labels.get(identity, Label.UNKNOWN))
 
     def set_identity_label(self, tool: Tool, identity: str, label: Label) -> None:
+        _check_identity(identity)
         with self._locked():
             data = self._read_identities()
             known = data["labels"].get(tool.value, {})
@@ -279,10 +287,13 @@ class Store:
         return _read(self._consents_file, {"consents": []}, _valid_consents)
 
     def has_consent(self, session_id: str, account: Account) -> bool:
+        if account.identity == "":
+            return False
         key = _consent_key(session_id, account)
         return key in self._read_consents()["consents"]
 
     def add_consent(self, session_id: str, account: Account) -> None:
+        _check_identity(account.identity)
         key = _consent_key(session_id, account)
         with self._locked():
             data = self._read_consents()

@@ -199,7 +199,14 @@ class Adapter(Protocol):
         """Variables to set for this account."""
         ...
 
-    def identity(self, account: Account) -> str | None: ...
+    def identity(self, account: Account) -> str | None:
+        """ID of the login the account uses now.
+
+        None if there is nothing to read: nobody has signed in, or the tool
+        never says. "" if there should be an ID but it cannot be read, so that
+        damage is not taken for a tool without IDs.
+        """
+        ...
 
     def signed_in(self, account: Account) -> bool: ...
 

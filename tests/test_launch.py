@@ -440,3 +440,20 @@ def test_yes_to_pin_and_crossing_logs_once_and_starts(
     assert (code, len(exec_.calls), len(ask.calls)) == (0, 1, 1)
     assert len(crossings(home)) == 1
     assert store.has_consent(session.id, account)
+
+
+@pytest.mark.parametrize("recorded", [None, "id-1"])
+def test_yes_for_an_unidentified_login_is_not_remembered(
+    account, store, folder, session, adapter, home, recorded
+):
+    account = replace(account, identity=recorded)
+    adapter.identities[account.name] = ""
+    crossing = {"resume": session, "content": Label.WORK, "answer": True}
+
+    for times in (1, 2):
+        code, exec_, ask = run(account, store, folder, **crossing)
+
+        assert (code, len(exec_.calls), len(ask.calls)) == (0, 1, 1)
+        assert len(crossings(home)) == times
+    assert crossings(home)[0]["destination"] == "unknown"
+    assert not (home / ".local/state/cerberus/consents.json").exists()

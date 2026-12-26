@@ -325,6 +325,15 @@ def test_file_that_could_not_be_opened_is_read_next_time(
     assert _only(index, accounts[name]).path == path
 
 
+def _label_the_empty_id(home, label):
+    """Put a label for "" in the store's file, which the store itself refuses."""
+    file = home / ".local/state/cerberus/identities.json"
+    data = json.loads(file.read_text())
+    for labels in data["labels"].values():
+        labels[""] = label.value
+    file.write_text(json.dumps(data))
+
+
 def _owner(value):
     return {"type": "session-owner", "accountUuid": value}
 
@@ -334,9 +343,9 @@ def _owner(value):
 )
 @pytest.mark.parametrize("damaged", [_owner(None), '{"type":"session-owner","acc'])
 def test_claude_owner_record_naming_nobody_is_unknown(
-    index, accounts, repo, store, owner, expected, damaged
+    index, accounts, repo, home, owner, expected, damaged
 ):
-    store.set_identity_label(Tool.CLAUDE, "", Label.PERSONAL)
+    _label_the_empty_id(home, Label.PERSONAL)
     folder = accounts["personal"].home / "projects" / project_dir_name(repo)
     message = {"type": "user", "message": {"content": "Hi"}}
     write_records(folder / "s1.jsonl", message, _owner(owner), damaged)
@@ -354,8 +363,8 @@ def test_claude_owner_record_naming_nobody_is_unknown(
         (codex_meta(owner="acct-p"), '{"type":"session_meta","payload":{"id":"c'),
     ],
 )
-def test_codex_owner_record_naming_nobody_is_unknown(index, accounts, store, metas):
-    store.set_identity_label(Tool.CODEX, "", Label.PERSONAL)
+def test_codex_owner_record_naming_nobody_is_unknown(index, accounts, home, metas):
+    _label_the_empty_id(home, Label.PERSONAL)
     folder = accounts["codex"].home / "sessions/2026/12/25"
     write_records(folder / "s.jsonl", *metas, codex_user("Hi"))
     session = _only(index, accounts["codex"])

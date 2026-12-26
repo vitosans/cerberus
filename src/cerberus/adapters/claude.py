@@ -186,12 +186,17 @@ class ClaudeAdapter:
     def identity(self, account: Account) -> str | None:
         try:
             state = parse_record(state_file(account).read_bytes())
+        except FileNotFoundError:
+            return None
         except OSError:
-            return None
-        oauth = state.get("oauthAccount") if state else None
-        if not isinstance(oauth, dict):
-            return None
-        return text_value(oauth.get("accountUuid"))
+            return ""
+        if state is None:
+            return ""
+        if "oauthAccount" not in state:
+            return None  # signed out
+        oauth = state["oauthAccount"]
+        found = oauth.get("accountUuid") if isinstance(oauth, dict) else None
+        return text_value(found) or ""
 
     def signed_in(self, account: Account) -> bool:
         return succeeds(self, account, ("auth", "status"))

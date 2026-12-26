@@ -114,15 +114,17 @@ class CodexAdapter:
     def identity(self, account: Account) -> str | None:
         """Who made the session created last: no other file may be read.
 
-        Its modification time is no guide, as resuming keeps the creator. None
+        Its modification time is no guide, as resuming keeps the creator. ""
         if that session does not say, since an older one may name someone else.
         """
         try:
             newest = max(self.sessions(account, None), key=_created, default=None)
-            meta = _first_meta(newest) if newest else {}
+            if newest is None:
+                return None
+            meta = _first_meta(newest)
         except OSError:
-            return None
-        return text_value(meta.get("creator_account_id"))
+            return ""
+        return text_value(meta.get("creator_account_id")) or ""
 
     def signed_in(self, account: Account) -> bool:
         return succeeds(self, account, ("login", "status"))

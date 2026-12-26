@@ -122,7 +122,11 @@ def _pin_line(account: Account, pin: _Pin) -> str:
 def _record_crossing(
     store: Store, account: Account, content: Label, resume: Session | None
 ) -> None:
-    """Log a confirmed crossing and, for a session, remember the yes."""
+    """Log a confirmed crossing and, for a session, remember the yes.
+
+    A yes is not remembered for a login that could not be read, as it could be
+    anyone's.
+    """
     session = {"session": resume.id} if resume else {}
     store.log_crossing(
         source=content.value,
@@ -131,7 +135,7 @@ def _record_crossing(
         tool=account.tool.value,
         **session,
     )
-    if resume:
+    if resume and account.identity != "":
         store.add_consent(resume.id, account)
 
 

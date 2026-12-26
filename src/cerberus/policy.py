@@ -33,9 +33,12 @@ def account_label(
 ) -> Label:
     """Label of whoever is logged in to the account now.
 
-    current_identity is None when it cannot be read. That matches a recorded
-    identity only for tools that never had one.
+    current_identity is "" when there should be one but it cannot be read, which
+    never matches anything. It is None when there is none to read. That matches
+    a recorded identity only for accounts that never had one.
     """
+    if current_identity == "":
+        return Label.UNKNOWN
     if current_identity == account.identity:
         return account.label
     if current_identity is None:

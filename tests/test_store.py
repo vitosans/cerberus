@@ -247,6 +247,7 @@ _USES = {
         (_ACCOUNTS, _bad_entry(extra_args="--x")),
         (_ACCOUNTS, _bad_entry(extra_args=[3])),
         (_ACCOUNTS, _bad_entry(identity=3)),
+        (_ACCOUNTS, _bad_entry(identity="")),
     ],
 )
 def test_wrong_value_type_is_reported_and_kept(store, home, file, values):
@@ -271,6 +272,7 @@ def test_wrong_value_type_is_reported_and_kept(store, home, file, values):
         {"extra_args": "--x"},
         {"extra_args": (3,)},
         {"identity": 3},
+        {"identity": ""},
     ],
 )
 def test_save_rejects_invalid_account(store, account, home, changes):
@@ -280,3 +282,32 @@ def test_save_rejects_invalid_account(store, account, home, changes):
     with pytest.raises(StoreError, match="claude-work"):
         store.save_account(replace(account, **changes))
     assert f.read_bytes() == before
+
+
+def test_unidentified_login_gets_no_label(store, home):
+    store.set_identity_label(Tool.CODEX, "id-1", Label.WORK)
+    file = home / ".local/state/cerberus/identities.json"
+    before = file.read_bytes()
+
+    with pytest.raises(StoreError, match="identity"):
+        store.set_identity_label(Tool.CODEX, "", Label.WORK)
+    assert file.read_bytes() == before
+
+
+def test_unidentified_login_gets_no_consent(store, home, account):
+    unidentified = replace(account, identity="")
+    store.add_consent("s1", account)
+    file = home / _CONSENTS
+    before = file.read_bytes()
+
+    with pytest.raises(StoreError, match="identity"):
+        store.add_consent("s1", unidentified)
+    assert file.read_bytes() == before
+
+
+def test_stored_consent_of_an_unidentified_login_does_not_count(store, home, account):
+    store.add_consent("s1", account)
+    file = home / _CONSENTS
+    file.write_text(file.read_text().replace('"id-1"', '""'))
+
+    assert not store.has_consent("s1", replace(account, identity=""))

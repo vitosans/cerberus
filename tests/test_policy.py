@@ -118,3 +118,11 @@ def known(identity):
 def test_account_label(account, recorded, current, expected):
     stored = replace(account, identity=recorded)
     assert account_label(stored, current, known) is expected
+
+
+@pytest.mark.parametrize("label", [W, P])
+@pytest.mark.parametrize("recorded", [None, "", "id-1"])
+def test_unidentified_login_is_unknown(account, recorded, label):
+    recorded_account = replace(account, identity=recorded, label=label)
+
+    assert account_label(recorded_account, "", lambda _: label) is U
