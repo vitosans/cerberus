@@ -18,6 +18,8 @@ _FILE_HASH, _LINK_HASH = "file:", "link:"
 
 # Called with what is being done before each file. It may raise to stop there.
 Tick = Callable[[str], None]
+# Called with each change to a file of Claude's, in words, once it is made.
+Report = Callable[[str], None]
 
 
 class MigrationError(Exception):
@@ -45,6 +47,32 @@ Tree = dict[str, Entry]
 
 def no_tick(stage: str) -> None:
     """For callers that show no progress."""
+
+
+def no_report(change: str) -> None:
+    """For callers that show no changes."""
+
+
+def short(path: Path | str) -> str:
+    """The path as people write it, with ~ for the home folder."""
+    home = str(Path.home())
+    text = str(path)
+    return f"~{text[len(home) :]}" if text.startswith(f"{home}/") else text
+
+
+def free_name(path: Path) -> Path:
+    """The path itself, or with a number after it if that is taken."""
+    candidate, number = path, 2
+    while os.path.lexists(candidate):
+        candidate = path.with_name(f"{path.name}-{number}")
+        number += 1
+    return candidate
+
+
+def require_folder(folder: Path) -> None:
+    """A link would make what is done to the copy happen to the original."""
+    if folder.is_symlink() or not folder.is_dir():
+        raise MigrationError(f"{folder} is not a real folder, so it is not used")
 
 
 def inside(root: Path, relative: str) -> Path:
@@ -100,11 +128,14 @@ def hash_bytes(content: bytes) -> str:
     return _FILE_HASH + hashlib.sha256(content).hexdigest()
 
 
-def hash_file(path: Path) -> str:
+def hash_file(path: Path, length: int | None = None) -> str:
+    """Of the whole file, or of its first length bytes."""
     digest = hashlib.sha256()
     with open(path, "rb", opener=_no_follow) as file:
-        while chunk := file.read(_CHUNK):
+        left = os.fstat(file.fileno()).st_size if length is None else length
+        while chunk := file.read(min(_CHUNK, left)):
             digest.update(chunk)
+            left -= len(chunk)
     return _FILE_HASH + digest.hexdigest()
 
 
@@ -164,6 +195,7 @@ def copy_tree(
     New folders are private. Special files are left out. The caller still has
     to check the copies, with differences.
     """
+    require_folder(source)
     hashes = {}
     ordered = sorted(tree, key=lambda relative: Path(relative).parts)
     for relative in ordered:
@@ -186,6 +218,20 @@ def copy_tree(
             os.utime(folder, ns=(times.st_atime_ns, times.st_mtime_ns))
             sync_folder(folder)
     return hashes
+
+
+def copy_path(
+    source: Path,
+    target: Path,
+    tree: Tree,
+    tick: Tick = no_tick,
+    link_target: Callable[[str], str] = _same_target,
+) -> dict[str, str]:
+    """copy_tree, for a single file too."""
+    if tree[""].kind is Kind.FILE:
+        tick("Copying")
+        return {"": copy_file(source, target, tree[""])}
+    return copy_tree(source, target, tree, tick, link_target)
 
 
 def differences(

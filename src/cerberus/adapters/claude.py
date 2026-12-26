@@ -32,6 +32,7 @@ from cerberus.adapters.query import (
 from cerberus.models import Account, Session, Tool, Usage, Window
 
 _PROC = Path("/proc")
+_UNTYPED = "(no typed message)"
 _USAGE_ARGS = (
     "-p",
     "/usage",
@@ -247,12 +248,14 @@ class _ClaudeTranscript(Transcript):
 def untyped_session(path: Path) -> Session:
     """A session file as read_session gives it, but even if nobody typed in it.
 
-    It can still name its owner. Raises OSError if unreadable.
+    It can still name its owner. The title says that nobody typed. Raises
+    OSError if unreadable.
     """
     transcript = _ClaudeTranscript()
     transcript.read(path)
     if transcript.first.text is None:
-        transcript.first.text = "(no typed message)"
+        transcript.first.text = _UNTYPED
+        transcript.title = f"{_UNTYPED} {transcript.title}".rstrip()
     return transcript.session(Tool.CLAUDE, path, path.stem)
 
 

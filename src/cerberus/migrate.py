@@ -1,43 +1,55 @@
 """Giving the work Claude account its own history and plugins.
 
 The copies are made and checked beside the live folders first. Only then are
-the two symlinks renamed and the copies renamed into place, and the manifest
-always says enough to finish or undo that. Callers hold `exclusive`.
+the symlinks renamed and the copies renamed into place, and the manifest always
+says enough to finish or undo that. Callers hold `exclusive`, and have shown
+every change to the user and asked first.
 """
 
 import os
 import shutil
 from collections.abc import Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 
-from cerberus.migrate_archive import archive
+from cerberus.migrate_archive import archive, transcript_changed
 from cerberus.migrate_checks import refuse_while_claude_runs
 from cerberus.migrate_files import (
     MigrationError,
+    Report,
     Tick,
-    copy_tree,
+    copy_path,
     differences,
     discard,
     make_folder,
     move,
+    no_report,
     no_tick,
+    short,
     sync_folder,
+)
+from cerberus.migrate_places import (
+    Place,
+    found_path,
+    link_path,
+    staging_path,
+    started,
+    unexpected,
+    where,
 )
 from cerberus.migrate_plan import (
     Plan,
     check_links,
-    companion,
     make_plan,
     refuse_if_changed,
     tree_size,
 )
 from cerberus.migrate_registry import (
     change_registries,
-    personal_changes,
+    personal_roots,
     rebase,
     rewrite_staged,
-    roots,
+    with_current_changes,
 )
 from cerberus.migrate_state import (
     ITEMS,
@@ -45,17 +57,13 @@ from cerberus.migrate_state import (
     Manifest,
     account_homes,
     exclusive,
-    is_folder,
-    is_link,
-    link_path,
     load,
     save,
+    settled,
     some,
-    staging_path,
-    unexpected,
 )
 from cerberus.migrate_undo import undo
-from cerberus.models import Account, Session
+from cerberus.models import Account, Label, Session
 
 __all__ = [
     "Manifest",
@@ -74,69 +82,95 @@ __all__ = [
 _SPARE = 1.1  # of the space that the copies need
 
 
-def started(manifest: Manifest) -> bool:
-    """Whether any folder was renamed, so that starting over is impossible."""
-    return any(
-        os.path.lexists(link_path(manifest.work, item))
-        or not (manifest.work / item).is_symlink()
-        for item in ITEMS
-    )
+@dataclass(frozen=True)
+class _Job:
+    """One apply: what was chosen, and where it comes from."""
+
+    plan: Plan
+    items: tuple[str, ...]
+    lists: bool
+    sessions: tuple[Session, ...]
+    memory: tuple[Path, ...]
+    personal: Account
+    work: Account
+
+    @property
+    def history(self) -> list[Path]:
+        """What is copied into the work account's projects."""
+        parts = [p for s in self.sessions for p in self.plan.sources(s)]
+        return [*parts, *self.memory]
+
+    @property
+    def sources(self) -> list[Path]:
+        plugins = [self.plan.plugins] if "plugins" in self.items else []
+        return [*self.history, *plugins]
 
 
-def _check_choice(
-    plan: Plan, sessions: Sequence[Session], memory: Sequence[Path]
-) -> None:
+def _job(
+    plan: Plan,
+    chosen: Sequence[Session],
+    memory: Sequence[Path],
+    accounts: tuple[Account, Account],
+    items: Sequence[str],
+    lists: bool,
+) -> _Job:
+    """Raises MigrationError if the plan does not offer what was chosen."""
     if plan.problems:
         raise MigrationError("; ".join(plan.problems))
     offered = (*plan.copy, *plan.ask, *plan.unknown)
-    if any(s not in offered for s in sessions) or not set(memory) <= set(plan.memory):
+    if (
+        any(session not in offered for session in chosen)
+        or not set(memory) <= set(plan.memory)
+        or not set(items) <= set(plan.items)
+        or ((chosen or memory) and "projects" not in items)
+    ):
         raise MigrationError("something was chosen that is not in the plan")
+    if not items and not lists:
+        raise MigrationError("nothing was chosen")
+    history = "projects" in items
+    sessions = tuple(dict.fromkeys((*plan.copy, *chosen))) if history else ()
+    ordered = tuple(item for item in ITEMS if item in items)
+    unique = tuple(dict.fromkeys(memory))
+    return _Job(plan, ordered, lists and bool(plan.lists), sessions, unique, *accounts)
 
 
-def _check_space(plan: Plan, sources: Sequence[Path], work: Account) -> None:
-    chosen = sum(tree_size(plan.trees[source]) for source in sources)
-    needed = int(max(plan.bytes_needed, chosen) * _SPARE)
-    free = shutil.disk_usage(work.home).free
+def _check_space(job: _Job) -> None:
+    needed = sum(tree_size(job.plan.trees[source]) for source in job.sources)
+    needed = int(needed * _SPARE)
+    free = shutil.disk_usage(job.work.home).free
     if free < needed:
         raise MigrationError(
-            f"not enough space in {work.home}: {needed:,} bytes are needed and "
+            f"not enough space in {job.work.home}: {needed:,} bytes are needed and "
             f"{free:,} are free"
         )
 
 
-def _copy_projects(
-    plan: Plan, sources: Sequence[Path], personal: Account, staging: Path, tick: Tick
-) -> dict[str, str]:
-    """Copy transcripts, companion folders and memory. Gives their hashes."""
-    projects = personal.home / "projects"
+def _copy_projects(job: _Job, staging: Path, tick: Tick) -> dict[str, str]:
+    """Copy transcripts, what goes with them, and memory. Gives their hashes."""
+    projects = job.personal.home / "projects"
     make_folder(staging)
     hashes = {}
-    for source in sources:
-        if not plan.trees[source]:
-            continue  # a session without a companion folder
+    for source in job.history:
         place = source.relative_to(projects)
         make_folder(staging / place.parent)
-        found = copy_tree(source, staging / place, plan.trees[source], tick)
+        found = copy_path(source, staging / place, job.plan.trees[source], tick)
         hashes |= {
             f"{place}/{name}" if name else str(place): value
             for name, value in found.items()
         }
-    for project in {source.parent.name for source in sources}:
-        if (staging / project).is_dir():
-            sync_folder(staging / project)
+    for project in {source.parent.name for source in job.history}:
+        sync_folder(staging / project)
     return hashes
 
 
-def _copy_plugins(
-    plan: Plan, personal: Account, work: Account, staging: Path, tick: Tick
-) -> dict[str, str]:
-    source, target = personal.home / "plugins", str(work.home / "plugins")
-    old = roots(personal.home)
+def _copy_plugins(job: _Job, staging: Path, tick: Tick) -> dict[str, str]:
+    source, target = job.plan.plugins, str(job.work.home / "plugins")
+    old = personal_roots(job.personal.home)
 
     def retarget(link: str) -> str:
         return rebase(link, old, target)
 
-    return copy_tree(source, staging, plan.trees[source], tick, retarget)
+    return copy_path(source, staging, job.plan.trees[source], tick, retarget)
 
 
 def check_copies(folder: Path, hashes: dict[str, str], tick: Tick) -> None:
@@ -147,93 +181,147 @@ def check_copies(folder: Path, hashes: dict[str, str], tick: Tick) -> None:
         )
 
 
-def _prefixed(item: str, hashes: dict[str, str]) -> dict[str, str]:
-    return {f"{item}/{name}": value for name, value in hashes.items()}
-
-
 def _copied(session: Session, plan: Plan) -> Copied:
-    asked = session not in plan.copy
-    project = session.path.parent.name
-    return Copied(session.id, project, asked, session.title, session.updated)
-
-
-def _stage(
-    plan: Plan,
-    sessions: Sequence[Session],
-    sources: Sequence[Path],
-    personal: Account,
-    work: Account,
-    tick: Tick,
-) -> Manifest:
-    """Make and check the copies, away from the live folders."""
-    projects, plugins = (staging_path(work.home, item) for item in ITEMS)
-    project_hashes = _copy_projects(plan, sources, personal, projects, tick)
-    plugin_hashes = _copy_plugins(plan, personal, work, plugins, tick)
-    check_copies(projects, project_hashes, tick)
-    check_copies(plugins, plugin_hashes, tick)
-    plugin_hashes |= rewrite_staged(plugins, personal.home, work.home)
-    sync_folder(work.home)
-    manifest = Manifest(
-        state="staged",
-        hashes=_prefixed("projects", project_hashes)
-        | _prefixed("plugins", plugin_hashes),
-        copied=tuple(_copied(session, plan) for session in sessions),
-        personal=personal.home,
-        work=work.home,
-        links={item: os.readlink(work.home / item) for item in ITEMS},
+    unknown = session in plan.unknown
+    return Copied(
+        id=session.id,
+        project=session.path.parent.name,
+        asked=session not in plan.copy,
+        content=(Label.UNKNOWN if unknown else Label.WORK).value,
+        title=session.title,
+        updated=session.updated,
+        names=tuple(path.name for path in plan.sources(session)),
     )
-    return replace(manifest, registries=personal_changes(manifest))
 
 
-def _place(manifest: Manifest, item: str) -> None:
-    """Rename the symlink away and the copy into its place, or finish that."""
-    folder = manifest.work / item
-    staging, link = staging_path(manifest.work, item), link_path(manifest.work, item)
+def _stage(job: _Job, base: Manifest | None, tick: Tick) -> Manifest:
+    """Make and check the copies, away from the live folders.
+
+    Gives base, what was separated earlier, with this added as pending.
+    """
+    copy = {"projects": _copy_projects, "plugins": _copy_plugins}
+    work, hashes = job.work.home, {}
+    for item in job.items:
+        staging = staging_path(work, item)
+        found = copy[item](job, staging, tick)
+        check_copies(staging, found, tick)
+        if item == "plugins":
+            found |= rewrite_staged(staging, job.personal.home, work)
+        hashes |= {f"{item}/{name}": value for name, value in found.items()}
+    sync_folder(work)
+    base = base or Manifest("done", {}, (), job.personal.home, work, {})
+    copied = tuple(_copied(session, job.plan) for session in job.sessions)
+    links = {item: os.readlink(work / item) for item in job.items}
+    return replace(
+        base,
+        state="staged",
+        hashes=base.hashes | hashes,
+        copied=copied or base.copied,
+        links=base.links | links,
+        pending=job.items,
+        lists="pending" if job.lists else base.lists,
+        registries=job.plan.lists if job.lists else base.registries,
+        logged=base.logged and not any(session.asked for session in copied),
+    )
+
+
+def placing(manifest: Manifest, item: str) -> list[tuple[Path, Path]]:
+    """The renames that are left until the copy is in place."""
+    folder, staging = manifest.work / item, staging_path(manifest.work, item)
+    place = where(manifest, item)
+    if place is Place.PLACED:
+        return []
     if not os.path.lexists(staging):
-        if is_folder(folder) and is_link(link, manifest.links[item]):
-            return
         raise unexpected(folder)
-    if is_link(folder, manifest.links[item]) and not os.path.lexists(link):
-        move(folder, link)
-    elif os.path.lexists(folder) or not is_link(link, manifest.links[item]):
-        raise unexpected(folder)
-    move(staging, folder)
+    last = (staging, folder)
+    if place is Place.SHARED:
+        return [(folder, link_path(manifest.work, item)), last]
+    if place is Place.STRAY:
+        return [(folder, found_path(manifest.work, item)), last]
+    return [last]
 
 
-def _put_in_place(manifest: Manifest, state_dir: Path) -> Manifest:
+def _count(manifest: Manifest) -> str:
+    number = len(manifest.copied)
+    return f"{number} session{'' if number == 1 else 's'}"
+
+
+def _place(manifest: Manifest, item: str, report: Report) -> None:
+    folder = manifest.work / item
+    renames = placing(manifest, item)
+    stray = renames and where(manifest, item) is Place.STRAY
+    for source, target in renames:
+        move(source, target)
+    if stray:
+        report(
+            f"Kept the folder that was made meanwhile at {short(folder)} as "
+            f"{short(renames[0][1])}"
+        )
+    if renames:
+        link = short(link_path(manifest.work, item))
+        what = f"a folder ({_count(manifest)})" if item == "projects" else "a real copy"
+        report(
+            f"Replaced the link {short(folder)} with {what}. The link is kept as {link}"
+        )
+
+
+def _put_in_place(manifest: Manifest, state_dir: Path, report: Report) -> Manifest:
     """Every rename and registry change. Each step is safe to repeat."""
-    for item in ITEMS:
-        _place(manifest, item)
-    changes = personal_changes(manifest)
-    if changes != manifest.registries:
-        manifest = replace(manifest, registries=changes)
-        save(manifest, state_dir)
-    change_registries(manifest)
-    done = replace(manifest, state="done")
+    for item in manifest.pending:
+        _place(manifest, item, report)
+    if manifest.lists == "pending":
+        current = with_current_changes(manifest)
+        if current != manifest:
+            manifest = current
+            save(manifest, state_dir)
+        change_registries(manifest, report)
+    done = replace(
+        manifest,
+        state="archived" if manifest.archive_begun else "done",
+        done=manifest.items,
+        pending=(),
+        lists="no" if manifest.lists == "no" else "done",
+    )
     save(done, state_dir)
     return done
 
 
-def finish(state_dir: Path, tick: Tick = no_tick) -> Manifest:
-    """Go on with a separation that stopped after its first rename."""
+def interrupted(manifest: Manifest) -> bool:
+    return manifest.state == "staged" and started(manifest)
+
+
+def continued(manifest: Manifest) -> list[Copied]:
+    """Copied sessions whose original is not as it was copied any more."""
+    if "projects" not in manifest.pending:
+        return []
+    return [s for s in manifest.copied if transcript_changed(manifest, s)]
+
+
+def finish(
+    state_dir: Path, tick: Tick = no_tick, report: Report = no_report
+) -> Manifest:
+    """Go on with a separation that stopped after its first rename.
+
+    A folder that Claude made in between is kept beside the copy.
+    """
     manifest = load(state_dir)
-    if manifest is None or manifest.state != "staged" or not started(manifest):
+    if manifest is None or not interrupted(manifest):
         raise MigrationError("there is no interrupted separation to finish")
     _refuse_during_undo(manifest)
     accounts = account_homes(manifest)
     refuse_while_claude_runs(*accounts)
-    for item in ITEMS:
-        staging = staging_path(manifest.work, item)
-        if os.path.lexists(staging):
+    for item in manifest.pending:
+        if placing(manifest, item):
+            staging = staging_path(manifest.work, item)
             check_copies(staging, manifest.hashes_of(item), tick)
     refuse_while_claude_runs(*accounts)
-    return _put_in_place(manifest, state_dir)
+    return _put_in_place(manifest, state_dir, report)
 
 
 def _refuse_during_undo(manifest: Manifest) -> None:
     if manifest.undo:
         raise MigrationError(
-            "an undo was interrupted. Finish it: cerberus migrate claude --undo"
+            "an undo was interrupted. Go on with: cerberus migrate claude --undo"
         )
 
 
@@ -245,33 +333,37 @@ def apply(
     work: Account,
     state_dir: Path,
     tick: Tick = no_tick,
+    report: Report = no_report,
+    items: Sequence[str] = ITEMS,
+    lists: bool = True,
 ) -> Manifest:
-    """Copy all of plan.copy and what was chosen, and put it in place.
+    """Copy what was chosen for these items, and put it in place.
 
-    An earlier run that stopped among its renames is finished instead, with
-    what was chosen then.
+    With items, all of plan.copy goes too if projects is one. lists says to
+    correct the personal plugin lists. An earlier run that stopped among its
+    renames is finished instead, with what was chosen then.
     """
     earlier = load(state_dir)
     if earlier is not None:
         _refuse_during_undo(earlier)
-        if earlier.state != "staged":
-            raise MigrationError("the accounts are already separated")
-        if started(earlier):
-            return finish(state_dir, tick)
-    _check_choice(plan, chosen_sessions, chosen_memory)
-    check_links(personal, work)
+        if interrupted(earlier):
+            return finish(state_dir, tick, report)
+    base = settled(earlier) if earlier else None
+    done = base.done if base else ()
+    if set(items) & set(done):
+        raise MigrationError("the accounts are already separated")
+    if lists and "plugins" not in (*items, *done):
+        raise MigrationError("the personal lists change only with separate plugins")
+    job = _job(plan, chosen_sessions, chosen_memory, (personal, work), items, lists)
+    check_links(personal, work, job.items)
     refuse_while_claude_runs(personal, work)
-    sessions = tuple(dict.fromkeys((*plan.copy, *chosen_sessions)))
-    parts = [path for s in sessions for path in (s.path, companion(s))]
-    copied = [*parts, *dict.fromkeys(chosen_memory)]
-    sources = [*copied, personal.home / "plugins"]
-    refuse_if_changed(plan, personal, sources)
-    for item in ITEMS:
+    refuse_if_changed(plan, personal, work, job.sources)
+    for item in job.items:
         discard(staging_path(work.home, item))
-    _check_space(plan, sources, work)
-    manifest = _stage(plan, sessions, copied, personal, work, tick)
+    _check_space(job)
+    manifest = _stage(job, base, tick)
     save(manifest, state_dir)
-    refuse_if_changed(plan, personal, sources)
-    check_links(personal, work)
+    refuse_if_changed(plan, personal, work, job.sources)
+    check_links(personal, work, job.items)
     refuse_while_claude_runs(personal, work)
-    return _put_in_place(manifest, state_dir)
+    return _put_in_place(manifest, state_dir, report)

@@ -10,16 +10,21 @@ from cerberus.migrate_checks import refuse_while_claude_runs
 from cerberus.migrate_files import (
     Kind,
     MigrationError,
+    Report,
     Tick,
-    copy_tree,
+    copy_path,
     differences,
     discard,
     fingerprint,
+    hash_file,
     inside,
+    look,
     make_folder,
     move,
+    no_report,
     no_tick,
     scan_all,
+    short,
     sync_folder,
 )
 from cerberus.migrate_state import Copied, Manifest, account_homes, load, save
@@ -31,6 +36,7 @@ class _Part:
 
     source: Path
     target: Path
+    copy: Path  # on the work account
     hashes: dict[str, str]  # by path in the part. A transcript itself is ""
 
 
@@ -38,19 +44,45 @@ def archive_folder(state_dir: Path) -> Path:
     return state_dir / "archive" / "claude"
 
 
+def _hashes(manifest: Manifest, session: Copied) -> dict[str, dict[str, str]]:
+    """What was copied of the session, by its names in the project folder."""
+    everything = manifest.hashes_of("projects")
+    found = {}
+    for name in session.names:
+        base = f"{session.project}/{name}"
+        whole = {"": everything[base]} if base in everything else {}
+        start = f"{base}/"
+        found[name] = whole | {
+            path.removeprefix(start): value
+            for path, value in everything.items()
+            if path.startswith(start)
+        }
+    return found
+
+
 def _parts(manifest: Manifest, session: Copied, state_dir: Path) -> list[_Part]:
-    projects, archived = manifest.personal / "projects", archive_folder(state_dir)
-    hashes = manifest.hashes_of("projects")
-    transcript = f"{session.base}.jsonl"
-    start = f"{session.base}/"
-    inner = {n.removeprefix(start): h for n, h in hashes.items() if n.startswith(start)}
-    folder = _Part(projects / session.base, archived / session.base, inner)
-    # The transcript goes last: while it is there, the session is too.
-    whole = {"": hashes[transcript]}
-    parts = [_Part(projects / transcript, archived / transcript, whole)]
-    if inner or os.path.lexists(folder.source) or os.path.lexists(folder.target):
-        parts.insert(0, folder)
-    return parts
+    """The transcript is last: while it is there, the session is too."""
+    source = manifest.personal / "projects" / session.project
+    target = archive_folder(state_dir) / session.project
+    copy = manifest.work / "projects" / session.project
+    hashes = _hashes(manifest, session)
+    if session.id not in hashes and (
+        os.path.lexists(source / session.id) or os.path.lexists(target / session.id)
+    ):
+        hashes[session.id] = {}  # a companion folder made since
+    return [
+        _Part(source / name, target / name, copy / name, hashes[name])
+        for name in reversed(hashes)
+    ]
+
+
+def transcript_changed(manifest: Manifest, session: Copied) -> bool:
+    """Whether the session went on in its original place since it was copied."""
+    folder = manifest.personal / "projects" / session.project
+    return any(
+        os.path.lexists(folder / name) and bool(differences(folder / name, hashes))
+        for name, hashes in _hashes(manifest, session).items()
+    )
 
 
 def _remains_match(part: _Part) -> bool:
@@ -70,14 +102,27 @@ def _can_move(part: _Part) -> bool:
     return not os.path.lexists(part.source) or _remains_match(part)
 
 
-def _copy_exists(manifest: Manifest, session: Copied) -> bool:
-    """Whether the work account still has every file. They may have grown."""
-    projects = manifest.work / "projects"
-    names = manifest.hashes_of("projects")
-    own = (f"{session.base}.jsonl", f"{session.base}/")
-    return all(
-        os.path.lexists(projects / name) for name in names if name.startswith(own)
+def _grew_from(copy: Path, original: Path, value: str) -> bool:
+    """Whether the copy still starts with all of the original."""
+    entry, before = look(copy), look(original)
+    if entry.kind is Kind.LINK:
+        return fingerprint(copy, entry) == value
+    return (
+        entry.kind is Kind.FILE
+        and entry.size >= before.size
+        and hash_file(copy, before.size) == value
     )
+
+
+def _has_copy(part: _Part) -> bool:
+    """Whether the work account still has all of it. Needs _can_move."""
+    for name, value in part.hashes.items():
+        copy, original = inside(part.copy, name), inside(part.source, name)
+        if not os.path.lexists(original):
+            original = inside(part.target, name)
+        if not os.path.lexists(copy) or not _grew_from(copy, original, value):
+            return False
+    return True
 
 
 def _remove_source(part: _Part) -> None:
@@ -104,13 +149,14 @@ def _move_across(part: _Part) -> None:
     if partial.is_file():
         os.unlink(partial)
     discard(partial)
-    copy_tree(part.source, partial, scan_all(part.source))
+    copy_path(part.source, partial, scan_all(part.source))
     if differences(partial, part.hashes):
         raise MigrationError(f"the copy of {part.source} is not like the original")
     move(partial, part.target)
 
 
-def _move(part: _Part) -> None:
+def _move(part: _Part, report: Report) -> None:
+    found = os.path.lexists(part.source)
     if not os.path.lexists(part.target):
         make_folder(part.target.parent)
         try:
@@ -121,35 +167,48 @@ def _move(part: _Part) -> None:
             _move_across(part)
     if os.path.lexists(part.source):
         _remove_source(part)
+    if found:
+        report(f"Moved {short(part.source)} to {short(part.target)}")
 
 
 def _usable(state_dir: Path) -> Manifest:
     manifest = load(state_dir)
-    if manifest is None or manifest.state == "staged" or manifest.undo:
+    if manifest is None or "projects" not in manifest.items:
+        raise MigrationError("the history is not separated, so nothing can be archived")
+    if manifest.undo:
         raise MigrationError(
-            "there is no finished separation, so there is nothing to archive"
+            "an undo was interrupted. Go on with: cerberus migrate claude --undo"
+        )
+    if manifest.state == "staged":
+        raise MigrationError(
+            "a separation was interrupted. Go on with: cerberus migrate claude"
         )
     return manifest
 
 
-def waiting(state_dir: Path) -> tuple[Copied, ...]:
-    """Copied sessions with an original that is not archived yet."""
+def waiting(state_dir: Path) -> dict[Copied, list[tuple[Path, Path]]]:
+    """Copied sessions with originals to archive, and where each would go."""
     manifest = _usable(state_dir)
-    return tuple(
-        session
-        for session in manifest.copied
-        if any(
-            os.path.lexists(part.source)
-            for part in _parts(manifest, session, state_dir)
-        )
-    )
+    found = {}
+    for session in manifest.copied:
+        parts = _parts(manifest, session, state_dir)
+        moves = [(p.source, p.target) for p in parts if os.path.lexists(p.source)]
+        if moves:
+            found[session] = moves
+    return found
 
 
-def archive(state_dir: Path, chosen: Sequence[str], tick: Tick = no_tick) -> list[str]:
-    """Move the originals of these sessions. Gives the IDs it left alone.
+def archive(
+    state_dir: Path,
+    chosen: Sequence[str],
+    tick: Tick = no_tick,
+    report: Report = no_report,
+) -> list[str]:
+    """Move the originals of these sessions, given and returned as PROJECT/ID.
 
-    One is left alone unless the original is as it was copied, the work account
-    still has its copy, and nothing else has its place in the archive.
+    Gives those it left alone: one is only moved if the original is as it was
+    copied, the work account still has all of its copy, and nothing else has its
+    place in the archive.
     """
     manifest = _usable(state_dir)
     unknown = set(chosen) - set(manifest.sessions)
@@ -158,19 +217,20 @@ def archive(state_dir: Path, chosen: Sequence[str], tick: Tick = no_tick) -> lis
     refuse_while_claude_runs(*account_homes(manifest))
     ready, skipped = [], []
     for session in manifest.copied:
-        if session.id not in chosen:
+        if session.key not in chosen:
             continue
         tick("Checking")
         parts = _parts(manifest, session, state_dir)
-        if _copy_exists(manifest, session) and all(map(_can_move, parts)):
+        if all(map(_can_move, parts)) and all(map(_has_copy, parts)):
             ready.append(parts)
         else:
-            skipped.append(session.id)
+            skipped.append(session.key)
     if ready and manifest.state != "archived":
         # First, since undo must not run once a single original is moved.
-        save(replace(manifest, state="archived"), state_dir)
+        begun = replace(manifest, state="archived", archive_begun=True)
+        save(begun, state_dir)
     for parts in ready:
         tick("Moving")
         for part in parts:
-            _move(part)
-    return list(dict.fromkeys(skipped))
+            _move(part, report)
+    return skipped

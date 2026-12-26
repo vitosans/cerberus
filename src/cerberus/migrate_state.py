@@ -6,7 +6,7 @@ import os
 import re
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Literal
 
@@ -16,8 +16,9 @@ from cerberus.store import StoreError, write_private
 
 _VERSION = 1
 _STATES = ("staged", "done", "archived")
+_LISTS = ("no", "pending", "done")
 _UNDO_NAME = re.compile(r"\d{8}-\d{6}(-\d+)?")
-_NAMED = 10  # changed files that a refusal lists
+_NAMED = 10  # files that a message lists
 ITEMS = ("projects", "plugins")  # in the order they are put in place
 
 
@@ -28,23 +29,26 @@ class Copied:
     id: str
     project: str
     asked: bool
+    content: str  # its label
     title: str
     updated: float
+    names: tuple[str, ...]  # in the project folder, the transcript first
 
     @property
-    def base(self) -> str:
-        """Its companion folder. Its transcript has .jsonl after this."""
+    def key(self) -> str:
+        """An ID alone can be in two projects."""
         return f"{self.project}/{self.id}"
 
 
 @dataclass(frozen=True)
 class Registry:
-    """A change to one of the personal account's plugin registries."""
+    """A change to one of the personal account's plugin lists."""
 
     path: str
     original: str  # hashes
     changed: str
     backup: str
+    entries: tuple[tuple[str, str], ...]  # each path before and after
 
 
 @dataclass(frozen=True)
@@ -55,12 +59,22 @@ class Manifest:
     personal: Path
     work: Path
     links: dict[str, str]  # where each replaced symlink points
+    done: tuple[str, ...] = ()  # items that are separate
+    pending: tuple[str, ...] = ()  # items being put in place
+    lists: Literal["no", "pending", "done"] = "no"  # the personal plugin lists
     registries: tuple[Registry, ...] = ()
+    archive_begun: bool = False
+    logged: bool = True  # whether the store knows the crossings
     undo: str | None = None  # the name an undo that has begun gives the copies
 
     @property
     def sessions(self) -> tuple[str, ...]:
-        return tuple(session.id for session in self.copied)
+        """The key of each copied session: PROJECT/ID."""
+        return tuple(session.key for session in self.copied)
+
+    @property
+    def items(self) -> tuple[str, ...]:
+        return tuple(i for i in ITEMS if i in self.done or i in self.pending)
 
     def hashes_of(self, item: str) -> dict[str, str]:
         """Those in projects or plugins, by path in there."""
@@ -72,8 +86,24 @@ class Manifest:
         }
 
 
-def manifest_path(state_dir: Path) -> Path:
-    return state_dir / "migrations" / "claude.json"
+def settled(manifest: Manifest) -> Manifest | None:
+    """The manifest without what is pending. None if nothing is left."""
+    if not manifest.done:
+        return None
+    pending_lists = manifest.lists == "pending"
+    history = "projects" in manifest.done
+    names = tuple(f"{item}/" for item in manifest.done)
+    return replace(
+        manifest,
+        state="archived" if manifest.archive_begun else "done",
+        hashes={n: h for n, h in manifest.hashes.items() if n.startswith(names)},
+        copied=manifest.copied if history else (),
+        links={item: manifest.links[item] for item in manifest.done},
+        pending=(),
+        lists="no" if pending_lists else manifest.lists,
+        registries=() if pending_lists else manifest.registries,
+        logged=manifest.logged or not history,
+    )
 
 
 def _require(condition: bool) -> None:
@@ -86,24 +116,30 @@ def _is_plain(name: object) -> bool:
     return isinstance(name, str) and name not in ("", ".", "..") and "/" not in name
 
 
-def _check_hashes(hashes: dict[str, str]) -> None:
+def _check_hashes(hashes: dict[str, str], items: Sequence[str]) -> None:
     _require(isinstance(hashes, dict))
     for name, value in hashes.items():
         parts = name.split("/")
-        _require(len(parts) > 1 and parts[0] in ITEMS and all(map(_is_plain, parts)))
+        _require(len(parts) > 1 and parts[0] in items and all(map(_is_plain, parts)))
         _require(is_hash(value))
 
 
-def _copied(raw: dict) -> Copied:
-    session = Copied(**raw)
+def _copied(raw: dict, hashes: dict[str, str]) -> Copied:
+    session = Copied(**{**raw, "names": tuple(raw["names"])})
     _require(_is_plain(session.id) and _is_plain(session.project))
     _require(isinstance(session.asked, bool) and isinstance(session.title, str))
     _require(isinstance(session.updated, int | float))
+    _require(session.content in [label.value for label in Label])
+    _require(all(map(_is_plain, session.names)))
+    _require(session.names[:1] == (f"{session.id}.jsonl",))
+    _require(f"projects/{session.key}.jsonl" in hashes)
     return session
 
 
 def _registry(raw: dict, plugins: Path) -> Registry:
-    registry = Registry(**raw)
+    entries = tuple((old, new) for old, new in raw["entries"])
+    registry = Registry(**{**raw, "entries": entries})
+    _require(all(isinstance(path, str) for pair in entries for path in pair))
     _require(is_hash(registry.original) and is_hash(registry.changed))
     for path in (Path(registry.path), Path(registry.backup)):
         _require(path.parent == plugins and _is_plain(path.name))
@@ -115,30 +151,72 @@ def _folder(raw: object) -> Path:
     return Path(raw)
 
 
+def _check_progress(data: dict) -> None:
+    """Whether what is done and what is pending can go together."""
+    done, pending, lists = data["done"], data["pending"], data["lists"]
+    _require(isinstance(done, list) and isinstance(pending, list))
+    items = [*done, *pending]
+    _require(all(item in ITEMS for item in items) and len(set(items)) == len(items))
+    _require(data["state"] in _STATES and lists in _LISTS)
+    _require((data["state"] == "staged") == bool(pending or lists == "pending"))
+    _require(lists == "no" or "plugins" in items)
+    begun = data["archive_begun"]
+    _require(isinstance(begun, bool) and isinstance(data["logged"], bool))
+    _require(begun or data["state"] != "archived")
+    _require(not begun or ("projects" in done and data["state"] != "done"))
+    links = data["links"]
+    _require(isinstance(links, dict) and set(links) == set(items))
+    _require(all(isinstance(target, str) for target in links.values()))
+    undo = data["undo"]
+    _require(undo is None or _UNDO_NAME.fullmatch(undo) is not None)
+
+
 def _from_json(data: dict) -> Manifest:
     """Raises KeyError, TypeError or ValueError for anything unexpected."""
     _require(isinstance(data, dict) and data["version"] == _VERSION)
-    _require(data["state"] in _STATES)
-    _check_hashes(data["hashes"])
-    links, undo = data["links"], data["undo"]
-    _require(set(links) == set(ITEMS))
-    _require(all(isinstance(target, str) for target in links.values()))
-    _require(undo is None or _UNDO_NAME.fullmatch(undo) is not None)
-    personal = _folder(data["personal"])
-    copied = tuple(_copied(raw) for raw in data["sessions"])
-    _require(all(f"projects/{s.base}.jsonl" in data["hashes"] for s in copied))
+    _check_progress(data)
+    items = (*data["done"], *data["pending"])
+    hashes, personal = data["hashes"], _folder(data["personal"])
+    _check_hashes(hashes, items)
     return Manifest(
         state=data["state"],
-        hashes=data["hashes"],
-        copied=copied,
+        hashes=hashes,
+        copied=tuple(_copied(raw, hashes) for raw in data["sessions"]),
         personal=personal,
         work=_folder(data["work"]),
-        links=links,
+        links=data["links"],
+        done=tuple(data["done"]),
+        pending=tuple(data["pending"]),
+        lists=data["lists"],
         registries=tuple(
             _registry(raw, personal / "plugins") for raw in data["registries"]
         ),
-        undo=undo,
+        archive_begun=data["archive_begun"],
+        logged=data["logged"],
+        undo=data["undo"],
     )
+
+
+def _to_json(manifest: Manifest) -> dict:
+    data = {name: getattr(manifest, name) for name in manifest.__dataclass_fields__}
+    del data["copied"]
+    return {
+        "version": _VERSION,
+        **data,
+        "sessions": [asdict(session) for session in manifest.copied],
+        "registries": [asdict(registry) for registry in manifest.registries],
+        "personal": str(manifest.personal),
+        "work": str(manifest.work),
+    }
+
+
+def manifest_path(state_dir: Path) -> Path:
+    return state_dir / "migrations" / "claude.json"
+
+
+def undone_path(state_dir: Path, name: str) -> Path:
+    """Where the manifest is kept once its migration is undone."""
+    return manifest_path(state_dir).with_name(f"claude-undone-{name}.json")
 
 
 def load(state_dir: Path) -> Manifest | None:
@@ -151,34 +229,21 @@ def load(state_dir: Path) -> Manifest | None:
     except (OSError, KeyError, TypeError, ValueError, RecursionError) as error:
         raise MigrationError(
             f"cannot use {path}, so nothing was done: {error}. It is needed to go "
-            "on or back. Do not delete it."
+            "on or back. Do not delete it"
         ) from error
 
 
 def save(manifest: Manifest, state_dir: Path) -> None:
+    """Raises MigrationError, writing nothing, if load would refuse it."""
     path = manifest_path(state_dir)
-    data = {
-        "version": _VERSION,
-        "state": manifest.state,
-        "hashes": manifest.hashes,
-        "sessions": [asdict(session) for session in manifest.copied],
-        "personal": str(manifest.personal),
-        "work": str(manifest.work),
-        "links": manifest.links,
-        "registries": [asdict(registry) for registry in manifest.registries],
-        "undo": manifest.undo,
-    }
     try:
+        data = json.loads(json.dumps(_to_json(manifest)))
+        _from_json(data)
         make_folder(path.parent)
         write_private(path, data)
         sync_folder(path.parent)
-    except StoreError as error:
-        raise MigrationError(str(error)) from error
-
-
-def undone_path(state_dir: Path, name: str) -> Path:
-    """Where the manifest is kept once its migration is undone."""
-    return manifest_path(state_dir).with_name(f"claude-undone-{name}.json")
+    except (StoreError, KeyError, TypeError, ValueError) as error:
+        raise MigrationError(f"cannot save {path}: {error}") from error
 
 
 @contextmanager
@@ -197,14 +262,6 @@ def exclusive(state_dir: Path) -> Iterator[None]:
         os.close(handle)
 
 
-def staging_path(work: Path, item: str) -> Path:
-    return work / f"{item}.cerberus-staging"
-
-
-def link_path(work: Path, item: str) -> Path:
-    return work / f"{item}.cerberus-link"
-
-
 def account_homes(manifest: Manifest) -> tuple[Account, Account]:
     """Stand-ins for the two accounts, by the homes that were separated."""
     return (
@@ -214,22 +271,7 @@ def account_homes(manifest: Manifest) -> tuple[Account, Account]:
 
 
 def some(names: Sequence[str]) -> str:
+    """The first few, and how many more there are."""
     listed = ", ".join(names[:_NAMED])
     more = len(names) - _NAMED
     return f"{listed} and {more} more" if more > 0 else listed
-
-
-def is_folder(path: Path) -> bool:
-    return path.is_dir() and not path.is_symlink()
-
-
-def is_link(path: Path, target: str) -> bool:
-    return path.is_symlink() and os.readlink(path) == target
-
-
-def unexpected(folder: Path) -> MigrationError:
-    return MigrationError(
-        f"{folder}, or what Cerberus keeps beside it, is not as it was left. If "
-        f"something made a new {folder.name} folder meanwhile, move it away and "
-        "try again"
-    )

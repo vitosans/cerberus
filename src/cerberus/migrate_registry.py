@@ -4,14 +4,19 @@ import json
 import os
 import shutil
 from collections.abc import Iterator
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from cerberus.migrate_files import (
     MigrationError,
+    Report,
     copy_file,
     hash_bytes,
     hash_file,
     move,
+    no_report,
+    require_folder,
+    short,
     sync_folder,
 )
 from cerberus.migrate_state import Manifest, Registry
@@ -35,10 +40,20 @@ def _places(name: str, data: dict) -> Iterator[tuple[dict, str]]:
             yield entry, key
 
 
+def plugins_folder(personal: Path) -> Path:
+    """The personal plugins folder itself, if that is a link."""
+    return Path(os.path.realpath(personal / "plugins"))
+
+
 def roots(home: Path) -> tuple[str, ...]:
     """The names an account's plugins folder can have, its own one first."""
     names = (home / "plugins", Path(os.path.realpath(home)) / "plugins")
     return tuple(dict.fromkeys(map(str, names)))
+
+
+def personal_roots(home: Path) -> tuple[str, ...]:
+    """Like roots, with the folder that the personal one may be a link to."""
+    return tuple(dict.fromkeys((*roots(home), str(plugins_folder(home)))))
 
 
 def rebase(value: str, old: tuple[str, ...], new: str) -> str:
@@ -49,36 +64,43 @@ def rebase(value: str, old: tuple[str, ...], new: str) -> str:
     return value
 
 
-def rewritten(
-    path: Path, other: Path, own: Path, copy: Path | None = None
-) -> tuple[bytes, bytes] | None:
-    """The registry's content, and what it should be if that is different.
+@dataclass(frozen=True)
+class Rewrite:
+    old: bytes
+    new: bytes
+    entries: tuple[tuple[str, str], ...]
 
-    Paths in the home other move to the home own, if they exist there. copy is
-    where own's plugins are until they are put in place.
+
+def rewritten(
+    path: Path, others: tuple[str, ...], own: Path, copy: Path | None = None
+) -> Rewrite | None:
+    """What the registry should be, or None if it is right as it is.
+
+    Paths below others, another account's plugins, move to own, this account's,
+    if they exist there. copy is where own is until it is put in place.
     """
     try:
         content = path.read_bytes()
         data = json.loads(content)
         if path.is_symlink() or not isinstance(data, dict):
             raise MigrationError(f"cannot use {path}: not a file with a JSON object")
-        root = str(own / "plugins")
-        changed = False
+        entries = []
         for entry, key in _places(path.name, data):
-            value = rebase(entry[key], roots(other), root)
-            relative = value[len(root) :].lstrip("/")
-            if value == entry[key] or ".." in relative.split("/"):
+            old, new = entry[key], rebase(entry[key], others, str(own))
+            relative = new[len(str(own)) :].lstrip("/")
+            if new == old or ".." in relative.split("/"):
                 continue
-            if os.path.exists((copy or own / "plugins") / relative):
-                entry[key], changed = value, True
+            if os.path.exists((copy or own) / relative):
+                entry[key] = new
+                entries.append((old, new))
         text = json.dumps(data, indent=2, ensure_ascii=False)
         end = "\n" if content.endswith(b"\n") else ""
-        new = (text + end).encode()
+        encoded = (text + end).encode()
     except FileNotFoundError:
         return None
     except (OSError, ValueError, RecursionError) as error:
         raise MigrationError(f"cannot use {path}: {error}") from error
-    return (content, new) if changed else None
+    return Rewrite(content, encoded, tuple(entries)) if entries else None
 
 
 def free_backup(path: Path, original: str) -> Path:
@@ -128,71 +150,62 @@ def rewrite_staged(staging: Path, personal: Path, work: Path) -> dict[str, str]:
 
     Gives the new hash of each file written, backups included.
     """
+    require_folder(staging)
     hashes = {}
     for name in REGISTRIES:
         path = staging / name
-        if found := rewritten(path, personal, work, copy=staging):
-            backup = free_backup(path, hash_bytes(found[0]))
-            replace_registry(path, found[1], backup)
+        others = personal_roots(personal)
+        if found := rewritten(path, others, work / "plugins", copy=staging):
+            backup = free_backup(path, hash_bytes(found.old))
+            replace_registry(path, found.new, backup)
             hashes |= {file.name: hash_file(file) for file in (path, backup)}
     return hashes
 
 
-def _change(path: Path, manifest: Manifest) -> Registry | None:
-    """The change the personal registry needs, or needed if it was made."""
-    known = next((r for r in manifest.registries if r.path == str(path)), None)
-    if known and path.is_file() and hash_file(path) == known.changed:
-        return known
-    if found := rewritten(path, manifest.work, manifest.personal):
-        original, new = map(hash_bytes, found)
-        return Registry(str(path), original, new, str(free_backup(path, original)))
-    # Once it was backed up it may have been changed, so undo has to look at it.
-    return known if known and os.path.lexists(known.backup) else None
+def _rewrite_personal(path: Path, personal: Path, work: Path) -> Rewrite | None:
+    return rewritten(path, roots(work), personal / "plugins")
 
 
-def personal_changes(manifest: Manifest) -> tuple[Registry, ...]:
-    """The changes to the personal account's registries, made or not."""
-    plugins = manifest.personal / "plugins"
-    found = (_change(plugins / name, manifest) for name in REGISTRIES)
-    return tuple(change for change in found if change)
+def personal_changes(personal: Path, work: Path) -> tuple[Registry, ...]:
+    """The changes that the personal account's registries need now."""
+    changes = []
+    for name in REGISTRIES:
+        path = personal / "plugins" / name
+        if found := _rewrite_personal(path, personal, work):
+            original, new = hash_bytes(found.old), hash_bytes(found.new)
+            backup = str(free_backup(path, original))
+            changes.append(Registry(str(path), original, new, backup, found.entries))
+    return tuple(changes)
 
 
-def change_registries(manifest: Manifest) -> None:
+def with_current_changes(manifest: Manifest) -> Manifest:
+    """The manifest with the changes still to make, and those already made.
+
+    Claude may have written to a registry since the changes were listed.
+    """
+    needed = personal_changes(manifest.personal, manifest.work)
+    paths = {change.path for change in needed}
+    made = [
+        known
+        for known in manifest.registries
+        if known.path not in paths and os.path.lexists(known.backup)
+    ]
+    both = sorted((*made, *needed), key=lambda change: change.path)
+    return replace(manifest, registries=tuple(both))
+
+
+def change_registries(manifest: Manifest, report: Report = no_report) -> None:
     """Make the changes the manifest lists that are not made yet."""
     for registry in manifest.registries:
-        path = Path(registry.path)
+        path, backup = Path(registry.path), Path(registry.backup)
         if not path.is_file() or hash_file(path) != registry.original:
             continue
-        found = rewritten(path, manifest.work, manifest.personal)
-        if found is None or hash_bytes(found[1]) != registry.changed:
+        found = _rewrite_personal(path, manifest.personal, manifest.work)
+        if found is None or hash_bytes(found.new) != registry.changed:
             raise MigrationError(f"{path} changed meanwhile: try again")
-        replace_registry(path, found[1], Path(registry.backup))
-
-
-def changed_registries(manifest: Manifest) -> list[str]:
-    """Registries that an undo cannot put back, because they are not as left."""
-    found = []
-    for registry in manifest.registries:
-        path, backup = Path(registry.path), Path(registry.backup)
-        current = hash_file(path) if path.is_file() else ""
-        if current == registry.original:
-            continue
-        if current != registry.changed:
-            # Without a backup it was never changed by Cerberus.
-            found += [str(path)] if os.path.lexists(backup) else []
-        elif not backup.is_file() or hash_file(backup) != registry.original:
-            found.append(str(backup))
-    return found
-
-
-def restore_registries(manifest: Manifest) -> None:
-    """Move each backup back. changed_registries must have found nothing."""
-    for registry in manifest.registries:
-        path, backup = Path(registry.path), Path(registry.backup)
-        clear_temporary(path)
-        ours = (registry.original, registry.changed)
-        if not path.is_file() or hash_file(path) not in ours:
-            continue
-        if backup.is_file() and hash_file(backup) == registry.original:
-            os.replace(backup, path)
-            sync_folder(path.parent)
+        replace_registry(path, found.new, backup)
+        count = len(registry.entries)
+        report(
+            f"Changed {count} {'path' if count == 1 else 'paths'} in {short(path)}. "
+            f"As it was: {short(backup)}"
+        )

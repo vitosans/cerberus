@@ -35,6 +35,15 @@ def contents(root: Path) -> set[bytes]:
     }
 
 
+def key(name: str, project: str = PROJECT) -> str:
+    """How a copied session is named in the manifest and by the archive."""
+    return f"{project}/{name}"
+
+
+def yes(review) -> bool:
+    return True
+
+
 def tree_hash(*roots: Path) -> str:
     """Of names, contents, link targets, modes and times."""
     digest = hashlib.sha256()
@@ -136,6 +145,20 @@ class World:
     @staticmethod
     def history(account, *ids) -> None:
         write_records(account.home / "history.jsonl", *({"sessionId": i} for i in ids))
+
+    def link(self, item: str) -> Path:
+        """Keep a personal folder elsewhere, behind a link."""
+        real = self.home / "dotfiles" / item
+        real.parent.mkdir(exist_ok=True)
+        (self.personal.home / item).rename(real)
+        (self.personal.home / item).symlink_to(real)
+        return real
+
+    def new_work(self) -> set[bytes]:
+        """What Claude would write on the work account, whatever is there now."""
+        self.put(self.work_projects / "-new/n1.jsonl", "new work")
+        self.put(self.work_plugins / "cache/new", "new plugin")
+        return {b"new work", b"new plugin"}
 
     def original(self, name: str) -> Path:
         return self.projects / PROJECT / f"{name}.jsonl"

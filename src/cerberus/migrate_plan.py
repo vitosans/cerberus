@@ -1,16 +1,17 @@
 """What separating the two Claude accounts would copy. Nothing is changed here."""
 
 import os
-from collections.abc import Iterable
-from dataclasses import dataclass, field
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from cerberus.adapters import adapter_for
-from cerberus.adapters.base import folder_entries
 from cerberus.adapters.claude import prompt_history_ids, untyped_session
-from cerberus.migrate_files import Entry, Kind, MigrationError, Tree, look, scan
-from cerberus.migrate_registry import REGISTRIES, rewritten
-from cerberus.migrate_state import ITEMS
+from cerberus.migrate_files import Entry, Kind, MigrationError, Tree, scan
+from cerberus.migrate_places import link_path
+from cerberus.migrate_registry import personal_changes, personal_roots, plugins_folder
+from cerberus.migrate_state import ITEMS, Registry, some
+from cerberus.migrate_walk import Walk, walk
 from cerberus.models import Account, Label, Session, Tool
 from cerberus.sessions import SessionIndex
 from cerberus.store import Store
@@ -27,14 +28,20 @@ class Plan:
     unknown: tuple[Session, ...] = ()  # nothing says work, but it could be
     problems: tuple[str, ...] = ()  # each stops the apply
     notes: tuple[str, ...] = ()  # what is left out
+    items: tuple[str, ...] = ()  # which folders it is about
+    plugins: Path | None = None  # the personal folder itself, not a link to it
+    lists: tuple[Registry, ...] = ()  # changes to the personal plugin lists
+    parts: dict[Path, list[Path]] = field(default_factory=dict)  # by transcript
     # What was there, so that a later change is noticed.
-    transcripts: dict[Path, Entry] = field(default_factory=dict)
+    seen: dict[Path, Entry] = field(default_factory=dict)
     trees: dict[Path, Tree] = field(default_factory=dict)
 
+    def sources(self, session: Session) -> list[Path]:
+        """The transcript, its companion folder and all else with its ID."""
+        return self.parts[session.path]
 
-def companion(session: Session) -> Path:
-    """The folder beside the transcript, which need not exist."""
-    return session.path.with_suffix("")
+    def size(self, session: Session) -> int:
+        return sum(tree_size(self.trees[path]) for path in self.sources(session))
 
 
 def tree_size(tree: Tree) -> int:
@@ -68,16 +75,8 @@ def _check_account(account: Account, label: Label) -> None:
         )
 
 
-def find_accounts(store: Store) -> tuple[Account, Account]:
-    """The personal Claude account and the work one that shares its history."""
-    claude = [a for a in store.accounts().values() if a.tool is Tool.CLAUDE]
-    default = Path.home() / ".claude"
-    personal = next((a for a in claude if a.home == default), None)
-    if personal is None:
-        raise MigrationError(
-            f"no Claude account uses {default}. Add it: cerberus account add "
-            "NAME --tool claude --label personal"
-        )
+def _sharing(claude: Sequence[Account], personal: Account) -> Account:
+    """The one other account whose history is the personal one."""
     sharing = [a for a in claude if a != personal and shares(a, "projects", personal)]
     if len(sharing) != 1:
         names = ", ".join(a.name for a in sharing) or "none"
@@ -86,9 +85,33 @@ def find_accounts(store: Store) -> tuple[Account, Account]:
             f"{personal.name} through a projects link. Found: {names}. "
             "Add or remove accounts with: cerberus account"
         )
+    return sharing[0]
+
+
+def find_accounts(
+    store: Store, separated: Path | None = None
+) -> tuple[Account, Account]:
+    """The personal Claude account and the work one that shares its history.
+
+    separated is the home of the work account if some of it is separate already.
+    """
+    claude = [a for a in store.accounts().values() if a.tool is Tool.CLAUDE]
+    default = Path.home() / ".claude"
+    personal = next((a for a in claude if a.home == default), None)
+    if personal is None:
+        raise MigrationError(
+            f"no Claude account uses {default}. Add it: cerberus account add "
+            "NAME --tool claude --label personal"
+        )
+    if separated is None:
+        work = _sharing(claude, personal)
+    else:
+        work = next((a for a in claude if a.home == separated), None)
+    if work is None:
+        raise MigrationError(f"no Claude account uses {separated} any more")
     _check_account(personal, Label.PERSONAL)
-    _check_account(sharing[0], Label.WORK)
-    return personal, sharing[0]
+    _check_account(work, Label.WORK)
+    return personal, work
 
 
 @dataclass
@@ -110,33 +133,38 @@ class _Found:
             if entry.kind is Kind.SPECIAL
         ]
 
-
-def _transcripts(personal: Account, found: _Found) -> dict[Path, Entry]:
-    """Every session file as it is before any is read."""
-    entries = {}
-    for path in adapter_for(Tool.CLAUDE).sessions(personal, None):
-        try:
-            entries[path] = look(path)
-        except OSError as error:
-            found.problems.append(f"cannot read {path}: {error.strerror}")
-    return entries
+    def note(self, paths: Sequence[Path | str], one: str, many: str) -> None:
+        """Count and name what stays where it is."""
+        if paths:
+            what = one if len(paths) == 1 else many
+            self.notes.append(f"{len(paths)} {what}: {some(list(map(str, paths)))}")
 
 
-def _all_sessions(
-    index: SessionIndex, personal: Account, paths: Iterable[Path], found: _Found
-) -> tuple[list[Session], list[Session]]:
-    """Every session, and those nobody typed in, which the index leaves out."""
-    listed = index.list(personal)
+@dataclass
+class _Sorted:
+    copy: list[Session] = field(default_factory=list)
+    ask: list[Session] = field(default_factory=list)
+    unknown: list[Session] = field(default_factory=list)
+
+    @property
+    def all(self) -> tuple[Session, ...]:
+        return (*self.copy, *self.ask, *self.unknown)
+
+
+def _untyped(
+    paths: Iterable[Path], listed: Sequence[Session], found: _Found
+) -> list[Session]:
+    """The sessions nobody typed in, which the index leaves out."""
     known = {session.path for session in listed}
-    untyped = []
+    sessions = []
     for path in paths:
         if path in known:
             continue
         try:
-            untyped.append(untyped_session(path))
+            sessions.append(untyped_session(path))
         except OSError as error:
             found.problems.append(f"cannot read {path}: {error.strerror}")
-    return listed, untyped
+    return sessions
 
 
 def _check_histories(accounts: Iterable[Account], found: _Found) -> None:
@@ -149,144 +177,229 @@ def _check_histories(accounts: Iterable[Account], found: _Found) -> None:
 
 
 def _sort(
-    index: SessionIndex, personal: Account, listed: list[Session], untyped: list
-) -> tuple[list[Session], list[Session], list[Session], int]:
-    """Work, mixed and unknown sessions, and how many were left out as empty."""
-    copy, ask, unknown, empty = [], [], [], 0
-    for session in listed:
+    index: SessionIndex, personal: Account, paths: Iterable[Path], found: _Found
+) -> _Sorted:
+    """Every session but the plainly personal ones."""
+    listed = index.list(personal)
+    untyped = _untyped(paths, listed, found)
+    result, left = _Sorted(), 0
+    for session in (*listed, *untyped):
         evidence = set(index.evidence(session, personal))
         if evidence == {Label.WORK}:
-            copy.append(session)
+            result.copy.append(session)
         elif Label.WORK in evidence:
-            ask.append(session)
+            result.ask.append(session)
         elif evidence != {Label.PERSONAL}:
-            unknown.append(session)
-    for session in untyped:
-        evidence = set(index.evidence(session, personal))
-        if Label.WORK not in evidence:
-            empty += 1
-        elif evidence == {Label.WORK}:
-            copy.append(session)
-        else:
-            ask.append(session)
-    return copy, ask, unknown, empty
-
-
-def _add_session(session: Session, found: _Found) -> None:
-    path = session.path
-    if path.is_symlink() or path.parent.is_symlink():
-        found.problems.append(
-            f"{path} is reached through a link, so a copy could not be separate"
+            result.unknown.append(session)
+        elif session in untyped:
+            left += 1
+    if left:
+        found.notes.append(
+            f"{left} session file{'s' if left > 1 else ''} without a typed message: "
+            "all evidence says personal, so staying there"
         )
-    found.add_tree(path)
-    found.add_tree(companion(session))
+    return result
 
 
-def _memories(sessions: Iterable[Session], found: _Found) -> tuple[Path, ...]:
+def _holds_work(
+    index: SessionIndex, personal: Account, path: Path, projects: Path
+) -> bool:
+    """Whether a transcript or any folder it is in names work. Raises OSError."""
+    session = untyped_session(path)
+    ids = (session.id, *path.relative_to(projects).parts[:-1])
+    return any(
+        Label.WORK in index.evidence(replace(session, id=name), personal)
+        for name in ids
+    )
+
+
+def _check_loose(
+    index: SessionIndex, personal: Account, walked: Walk, found: _Found
+) -> None:
+    """Transcripts where Claude does not keep any. They are never copied."""
+    left = []
+    for path in walked.loose:
+        try:
+            if _holds_work(index, personal, path, personal.home / "projects"):
+                found.problems.append(
+                    f"{path} holds work, but is not where Claude keeps sessions. "
+                    "Move it away, or into its project folder"
+                )
+            else:
+                left.append(path)
+        except OSError as error:
+            found.problems.append(f"cannot read {path}: {error.strerror}")
+    found.note(
+        left,
+        "transcript in an unexpected place stays",
+        "transcripts in unexpected places stay",
+    )
+
+
+def _add_leftovers(walked: Walk, found: _Found) -> None:
+    found.problems += walked.problems
+    found.note(
+        walked.orphans,
+        "folder without a transcript stays",
+        "folders without a transcript stay",
+    )
+    found.note(walked.broken, "broken link stays", "broken links stay")
+    found.note(
+        walked.others,
+        "other entry that is not part of a session stays",
+        "other entries that are not part of a session stay",
+    )
+
+
+def _add_session(session: Session, parts: Iterable[Path], found: _Found) -> None:
+    if session.path.parent.is_symlink():
+        found.problems.append(
+            f"{session.path} is reached through a link, so a copy could not be separate"
+        )
+    for path in parts:
+        if path.is_symlink():
+            found.problems.append(f"{path} is a link, so a copy could not be separate")
+        found.add_tree(path)
+
+
+def _memories(
+    sessions: Iterable[Session], walked: Walk, found: _Found
+) -> tuple[Path, ...]:
+    projects = {session.path.parent for session in sessions}
     memories = []
-    for project in sorted({session.path.parent for session in sessions}):
-        memory = project / "memory"
-        if memory.is_symlink():
-            found.notes.append(f"{memory} is a link and is not copied")
-        elif memory.is_dir():
+    for memory in walked.memories:
+        if memory.parent not in projects:
+            continue
+        if memory.is_symlink() or not memory.is_dir():
+            found.notes.append(f"{memory} is a link or a file and is not copied")
+        else:
             found.add_tree(memory)
             memories.append(memory)
     return tuple(memories)
 
 
-def _lost_companions(personal: Account, work: Account, paths: set[Path]) -> list[str]:
-    """Folders of work sessions whose transcript no longer exists."""
-    try:
-        ids = prompt_history_ids(work)
-    except OSError:
-        return []  # already a problem
-    return [
-        f"{entry.path} belongs to a work session without a transcript and stays"
-        for project in folder_entries(personal.home / "projects")
-        if project.is_dir()
-        for entry in folder_entries(Path(project.path))
-        if entry.name in ids and Path(f"{entry.path}.jsonl") not in paths
-    ]
-
-
-def _check_registries(personal: Account, work: Account, found: _Found) -> None:
-    for name in REGISTRIES:
-        try:
-            rewritten(personal.home / "plugins" / name, work.home, personal.home)
-        except MigrationError as error:
-            found.problems.append(str(error))
-
-
-def make_plan(index: SessionIndex, personal: Account, work: Account) -> Plan:
-    """Raises OSError if a folder of sessions cannot be listed."""
-    found = _Found()
-    transcripts = _transcripts(personal, found)
-    listed, untyped = _all_sessions(index, personal, transcripts, found)
+def _plan_projects(
+    index: SessionIndex, personal: Account, work: Account, found: _Found
+) -> tuple[_Sorted, Walk, tuple[Path, ...]]:
+    walked = walk(personal.home / "projects")
+    sessions = _sort(index, personal, walked.transcripts, found)
     _check_histories((personal, work), found)
-    copy, ask, unknown, empty = _sort(index, personal, listed, untyped)
-    for session in (*copy, *ask, *unknown):
-        _add_session(session, found)
-    memory = _memories((*copy, *ask, *unknown), found)
-    plugins = personal.home / "plugins"
-    found.add_tree(plugins)
-    _check_registries(personal, work, found)
-    if empty:
-        found.notes.append(
-            f"{empty} session file{'s' if empty > 1 else ''} without a typed "
-            "message or any sign of work: staying on personal"
-        )
-    found.notes += _lost_companions(personal, work, set(transcripts))
-    certain = [path for s in copy for path in (s.path, companion(s))]
-    needed = sum(tree_size(found.trees[path]) for path in (*certain, plugins))
+    _check_loose(index, personal, walked, found)
+    _add_leftovers(walked, found)
+    for session in sessions.all:
+        _add_session(session, walked.parts.get(session.path, ()), found)
+    return sessions, walked, _memories(sessions.all, walked, found)
+
+
+def _leaves(name: str, target: str, roots: tuple[str, ...]) -> bool:
+    """Whether a link at name in a folder points out of it."""
+    if os.path.isabs(target):
+        path = os.path.normpath(target)
+        return not any(path == root or path.startswith(f"{root}/") for root in roots)
+    place = os.path.normpath(os.path.join(os.path.dirname(name), target))
+    return place == ".." or place.startswith("../")
+
+
+def _plan_plugins(personal: Account, found: _Found) -> Path:
+    folder = plugins_folder(personal.home)
+    found.add_tree(folder)
+    roots = personal_roots(personal.home)
+    leaving = [
+        name
+        for name, entry in sorted(found.trees[folder].items())
+        if entry.kind is Kind.LINK and _leaves(name, entry.target, roots)
+    ]
+    found.note(
+        leaving,
+        "link in plugins leads out of it and is copied as it is",
+        "links in plugins lead out of it and are copied as they are",
+    )
+    return folder
+
+
+def _lists(personal: Account, work: Account, found: _Found) -> tuple[Registry, ...]:
+    try:
+        return personal_changes(personal.home, work.home)
+    except MigrationError as error:
+        found.problems.append(str(error))
+        return ()
+
+
+def make_plan(
+    index: SessionIndex,
+    personal: Account,
+    work: Account,
+    items: Sequence[str] = ITEMS,
+) -> Plan:
+    """Plan to separate these items, and to correct the personal plugin lists.
+
+    Raises MigrationError if the setup is not the shared one, and OSError if a
+    folder of sessions cannot be listed.
+    """
+    check_links(personal, work, items)
+    found = _Found()
+    sessions, walked, memory, plugins = _Sorted(), Walk(), (), None
+    if "projects" in items:
+        sessions, walked, memory = _plan_projects(index, personal, work, found)
+    if "plugins" in items:
+        plugins = _plan_plugins(personal, found)
+    lists = _lists(personal, work, found)
+    certain = [p for s in sessions.copy for p in walked.parts.get(s.path, ())]
+    certain += [plugins] if plugins else []
     return Plan(
-        copy=tuple(copy),
-        ask=tuple(ask),
+        copy=tuple(sessions.copy),
+        ask=tuple(sessions.ask),
         memory=memory,
-        bytes_needed=needed,
-        unknown=tuple(unknown),
+        bytes_needed=sum(tree_size(found.trees[path]) for path in certain),
+        unknown=tuple(sessions.unknown),
         problems=tuple(dict.fromkeys(found.problems)),
         notes=tuple(found.notes),
-        transcripts=transcripts,
+        items=tuple(items),
+        plugins=plugins,
+        lists=lists,
+        parts=walked.parts,
+        seen=walked.seen,
         trees=found.trees,
     )
 
 
-def refuse_if_changed(plan: Plan, personal: Account, roots: Iterable[Path]) -> None:
+def refuse_if_changed(
+    plan: Plan, personal: Account, work: Account, roots: Iterable[Path]
+) -> None:
     """Raise MigrationError unless all is as it was when it was planned."""
-    now = _Found()
-    transcripts = _transcripts(personal, now)
-    changed = [
-        str(path)
-        for path in transcripts.keys() | plan.transcripts.keys()
-        if transcripts.get(path) != plan.transcripts.get(path)
-    ]
+    changed, problems = set(), []
+    if plan.seen:
+        walked = walk(personal.home / "projects")
+        problems += walked.problems
+        paths = walked.seen.keys() | plan.seen.keys()
+        changed |= {p for p in paths if walked.seen.get(p) != plan.seen.get(p)}
     for root in roots:
-        tree, problems = scan(root)
-        now.problems += problems
+        tree, unread = scan(root)
+        problems += unread
         before = plan.trees[root]
         names = tree.keys() | before.keys()
-        changed += [
-            str(root / name) for name in names if tree.get(name) != before.get(name)
-        ]
-    if now.problems:
-        raise MigrationError("; ".join(now.problems))
+        changed |= {root / n for n in names if tree.get(n) != before.get(n)}
+    if plan.lists != personal_changes(personal.home, work.home):
+        changed.add(personal.home / "plugins" / "installed_plugins.json")
+    if problems:
+        raise MigrationError("; ".join(problems))
     if changed:
-        named = ", ".join(sorted(set(changed))[:_NAMED])
+        named = ", ".join(sorted(map(str, changed))[:_NAMED])
         raise MigrationError(
-            f"{len(set(changed))} files changed since the plan was made, such as "
+            f"{len(changed)} files changed since the plan was made, such as "
             f"{named}. Run it again for a new plan"
         )
 
 
-def check_links(personal: Account, work: Account) -> None:
-    """Raise MigrationError unless both folders are shared and nothing is moved."""
-    for item in ITEMS:
+def check_links(personal: Account, work: Account, items: Iterable[str]) -> None:
+    """Raise MigrationError unless these are shared and nothing is moved."""
+    for item in items:
         if not (personal.home / item).is_dir() or not shares(work, item, personal):
             raise MigrationError(
                 f"{work.home / item} is not a link to {personal.home / item}, so "
                 "this is not the shared setup that can be separated"
             )
-        leftover = work.home / f"{item}.cerberus-link"
+        leftover = link_path(work.home, item)
         if os.path.lexists(leftover):
             raise MigrationError(
                 f"{leftover} is left from a migration that has no record any more. "

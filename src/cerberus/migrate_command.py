@@ -1,254 +1,252 @@
-"""The `cerberus migrate claude` command: what it shows and what it asks."""
+"""The `cerberus migrate claude` command: what it asks, and in what order.
+
+Nothing of Claude's is changed before every question is answered.
+"""
 
 import argparse
-import shutil
-import signal
-import sys
-import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from cerberus import migrate
+from cerberus import migrate_texts as texts
 from cerberus.account_commands import CommandError
 from cerberus.confirm import can_ask, confirm
 from cerberus.migrate import Manifest, MigrationError, Plan, make_plan
 from cerberus.migrate_archive import archive_folder, waiting
 from cerberus.migrate_checks import refuse_while_claude_runs
-from cerberus.migrate_plan import companion, file_count, find_accounts, tree_size
-from cerberus.models import Account, Session
+from cerberus.migrate_files import short
+from cerberus.migrate_plan import find_accounts
+from cerberus.migrate_progress import Progress
+from cerberus.migrate_state import ITEMS, Copied, save, settled
+from cerberus.migrate_status import state_text
+from cerberus.migrate_texts import COMMAND, count_text
+from cerberus.migrate_undo import Review
+from cerberus.models import Account, Label, Session, Tool
 from cerberus.output import one_line, say, warn
 from cerberus.sessions import SessionIndex
 from cerberus.store import Store, StoreError
 
 _INTERRUPTED = 130
-_REDRAW_SECONDS = 0.1
-_COMMAND = "cerberus migrate claude"
 
 
-def _size(count: float) -> str:
-    for unit in ("bytes", "KB", "MB"):
-        if count < 1000:
-            return f"{count:.0f} {unit}"
-        count /= 1000
-    return f"{count:.1f} GB"
+@dataclass(frozen=True)
+class _Choice:
+    items: tuple[str, ...] = ()
+    lists: bool = False
+    sessions: tuple[Session, ...] = ()
+    memory: tuple[Path, ...] = ()
 
 
-def _count(number: int, noun: str) -> str:
-    return f"{number} {noun}" if number == 1 else f"{number} {noun}s"
-
-
-class _Progress:
-    """One line that counts files. Ctrl-C stops before the next file.
-
-    Where nothing is counted, such as among the renames, Ctrl-C waits.
-    """
-
-    def __init__(self) -> None:
-        self._stage, self._files, self._drawn = "", 0, 0.0
-        self._stop = False
-
-    def __enter__(self) -> Callable[[str], None]:
-        self._before = signal.signal(signal.SIGINT, self._interrupt)
-        return self._tick
-
-    def __exit__(self, *error: object) -> None:
-        signal.signal(signal.SIGINT, self._before)
-        if self._drawn:
-            print("\r\x1b[K", end="", flush=True)
-
-    def _interrupt(self, *signal_and_frame: object) -> None:
-        self._stop = True
-
-    def _tick(self, stage: str) -> None:
-        if self._stop:
-            raise KeyboardInterrupt
-        self._files = self._files + 1 if stage == self._stage else 1
-        self._stage = stage
-        now = time.monotonic()
-        if sys.stdout.isatty() and now - self._drawn >= _REDRAW_SECONDS:
-            self._drawn = now
-            text = f"{stage}: {_count(self._files, 'file')}"
-            print(f"\r\x1b[K{text}", end="", flush=True)
-
-
-def _when(updated: float) -> str:
-    return time.strftime("%Y-%m-%d", time.localtime(updated))
-
-
-def _session_size(plan: Plan, session: Session) -> int:
-    return sum(tree_size(plan.trees[p]) for p in (session.path, companion(session)))
-
-
-def _describe(plan: Plan, session: Session) -> str:
-    """One line: when, how big, where and what."""
-    size = _size(_session_size(plan, session))
-    folder = one_line(session.cwd or session.path.parent.name)
-    return f"{_when(session.updated)}  {size:>9}  {folder}  {one_line(session.title)}"
-
-
-def _print_sessions(plan: Plan, heading: str, sessions: Sequence[Session]) -> None:
-    size = _size(sum(_session_size(plan, session) for session in sessions))
-    print(f"\n{heading}: {_count(len(sessions), 'session')}, {size}")
-    for session in sessions:
-        print(f"  {_describe(plan, session)}")
-
-
-def _memory_line(plan: Plan, memory: Path) -> str:
-    return f"{one_line(memory)} ({_count(file_count(plan.trees[memory]), 'file')})"
-
-
-def _print_plan(plan: Plan, personal: Account, work: Account) -> None:
-    print("Plan: give the work Claude account its own history and plugins.")
-    print("Copies are made. The originals stay where they are.")
-    print(f"  from {personal.name}: {one_line(personal.home)}")
-    print(f"  to {work.name}: {one_line(work.home)}")
-    _print_sessions(plan, "Work, copied", plan.copy)
-    _print_sessions(plan, "Mixed evidence, asked one by one", plan.ask)
-    _print_sessions(plan, "Unknown, left on personal unless you choose", plan.unknown)
-    print(f"\nProject memory, asked if a session there is copied: {len(plan.memory)}")
-    for memory in plan.memory:
-        print(f"  {_memory_line(plan, memory)}")
-    plugins = plan.trees[personal.home / "plugins"]
-    files = _count(file_count(plugins), "file")
-    print(f"\nPlugins, copied: {files}, {_size(tree_size(plugins))}")
-    free = _size(shutil.disk_usage(work.home).free)
-    print(f"Space needed: {_size(plan.bytes_needed)} or more. Space free: {free}.")
-    for note in plan.notes:
-        print(f"Note: {one_line(note)}")
-    for problem in plan.problems:
-        print(f"Problem: {one_line(problem)}")
-    if plan.problems:
-        print("These problems must be solved before anything is copied.")
-    print(flush=True)
+def _print(lines: Iterable[str]) -> None:
+    print("\n".join(lines), flush=True)
 
 
 def _ask(*lines: str, default: bool = False) -> bool:
     return confirm(lines, default=default, cancel=True)
 
 
-def _choose(plan: Plan, work: Account) -> tuple[list[Session], list[Path]]:
-    """The mixed and unknown sessions and the memory folders to copy too."""
+def _choose_parts(plan: Plan, work: Account, separate: bool) -> _Choice:
+    """Each part right after its own block. separate: plugins already are."""
+    items = []
+    if "projects" in plan.items and _ask(
+        "",
+        *texts.history_block(plan, work),
+        f"Replace the link {texts.path_text(work.home / 'projects')} with a real "
+        "folder holding the copied sessions?",
+    ):
+        items.append("projects")
+    if "plugins" in plan.items and _ask(
+        "",
+        *texts.plugins_block(plan, work),
+        f"Replace the link {texts.path_text(work.home / 'plugins')} with a real copy?",
+    ):
+        items.append("plugins")
+    lists = False
+    if plan.lists and (separate or "plugins" in items):
+        lists = _ask(
+            "",
+            *texts.lists_block(plan.lists),
+            "Change these entries in the personal plugin lists?",
+        )
+        if not lists:
+            say("Kept. Those entries then point into the work account's copy.")
+    return _Choice(tuple(items), lists)
+
+
+def _choose_sessions(plan: Plan, work: Account) -> tuple[Session, ...]:
+    """The mixed and unknown sessions to copy too."""
+    question = f"Copy this session to {work.name}?"
     chosen = [
         session
         for session in plan.ask
         if _ask(
-            f"Mixed work and other evidence: {_describe(plan, session)}",
-            f"Copy this session to {work.name}?",
+            f"Mixed work and other evidence: {texts.describe(plan, session)}", question
         )
     ]
     count = len(plan.unknown)
     if count and not _ask(
-        f"Nothing says whether {_count(count, 'session')} listed as unknown are work.",
+        f"{count_text(count, 'session')} listed as unknown could be work or not.",
         f"Leave all {count} on personal?",
         default=True,
     ):
         chosen += [
             session
             for session in plan.unknown
-            if _ask(
-                f"Unknown: {_describe(plan, session)}",
-                f"Copy this session to {work.name}?",
-            )
+            if _ask(f"Unknown: {texts.describe(plan, session)}", question)
         ]
-    projects = {session.path.parent for session in (*plan.copy, *chosen)}
-    memory = [
+    return tuple(chosen)
+
+
+def _choose(plan: Plan, work: Account, separate: bool) -> _Choice:
+    choice = _choose_parts(plan, work, separate)
+    if "projects" not in choice.items:
+        return choice
+    sessions = _choose_sessions(plan, work)
+    projects = {session.path.parent for session in (*plan.copy, *sessions)}
+    memory = tuple(
         folder
         for folder in plan.memory
         if folder.parent in projects
         and _ask(
-            f"Project memory: {_memory_line(plan, folder)}",
+            f"Project memory: {texts.memory_text(plan, folder)}",
             f"Copy it to {work.name}? It is not sorted into work and personal.",
         )
-    ]
-    return chosen, memory
+    )
+    return replace(choice, sessions=sessions, memory=memory)
 
 
-def _log_crossings(
-    store: Store, index: SessionIndex, chosen: list[Session], accounts: tuple
-) -> None:
-    """Before the copy, so that no crossing can happen without its record."""
-    personal, work = accounts
-    for session in chosen:
+def _record_crossings(store: Store) -> None:
+    """Log what was copied on a yes, once it is in place.
+
+    The manifest remembers whether this was done, for a run that stopped here.
+    """
+    manifest = migrate.load(store.state_folder)
+    if manifest is None or manifest.logged or manifest.state == "staged":
+        return
+    accounts = store.accounts().values()
+    work = [a for a in accounts if a.tool is Tool.CLAUDE and a.home == manifest.work]
+    for session in manifest.copied:
+        if not session.asked:
+            continue
         store.log_crossing(
-            source=index.label(session, personal).value,
-            destination=work.label.value,
-            account=work.name,
-            tool=work.tool.value,
+            source=session.content,
+            destination=Label.WORK.value,
+            account=work[0].name if work else "",
+            tool=Tool.CLAUDE.value,
             session=session.id,
         )
-        store.add_consent(session.id, work)
+        for account in work:
+            store.add_consent(session.id, account)
+    save(replace(manifest, logged=True), store.state_folder)
 
 
-def _say_done(manifest: Manifest) -> None:
-    say(
-        f"Done. Work now has its own history and plugins in {manifest.work}, with "
-        f"{_count(len(manifest.sessions), 'session')} copied."
-    )
-    say(
-        "The originals are still there and can be resumed with plain claude on the "
-        f"personal account, until you archive them: {_COMMAND} --archive"
-    )
-    say(f"To go back, before new work is done there: {_COMMAND} --undo")
-    say(
-        "Claude still deletes sessions after 30 days in both places, unless "
-        "cleanupPeriodDays in that account's settings.json says otherwise."
-    )
+def _say_changes(changes: Sequence[str]) -> None:
+    say("Done. Changed:")
+    for change in changes:
+        print(f"  {one_line(change)}.")
 
 
-def _finish(store: Store) -> int:
-    say("A separation was interrupted while the copies were put in place.")
+def _say_separated(manifest: Manifest, changes: Sequence[str]) -> None:
+    _say_changes(changes)
+    if "projects" in manifest.done:
+        say(
+            "The original sessions are still there and can be resumed with plain "
+            f"claude on the personal account, until you archive them: {COMMAND} "
+            "--archive"
+        )
+        say(
+            "Claude still deletes sessions after 30 days in both places, unless "
+            "cleanupPeriodDays in that account's settings.json says otherwise."
+        )
+    say(f"To go back: {COMMAND} --undo")
+
+
+def _finish(store: Store, manifest: Manifest) -> int:
+    if not can_ask():
+        raise MigrationError("a separation was interrupted")
+    _print(texts.finish_lines(manifest, migrate.continued(manifest)))
     if not _ask("Finish it now, with what was chosen then?"):
-        say(_state(store.state_folder))
+        _say_state(store)
         return 0
-    with _Progress() as tick:
-        manifest = migrate.finish(store.state_folder, tick)
-    _say_done(manifest)
+    with Progress() as progress:
+        done = migrate.finish(store.state_folder, progress.tick, progress.report)
+    _record_crossings(store)
+    _say_separated(done, progress.changes)
     return 0
 
 
-def _earlier(store: Store) -> int | None:
-    """Deal with an earlier run. None if there is none, so a new one can start."""
-    manifest = migrate.load(store.state_folder)
-    if manifest is None:
-        return None
-    if manifest.undo:
-        raise MigrationError("an undo was interrupted")
-    if manifest.state != "staged":
-        say(f"Already separated: work has its own history in {manifest.work}.")
-        return 0
-    if not migrate.started(manifest):
-        return None
-    if not can_ask():
-        raise MigrationError("a separation was interrupted")
-    return _finish(store)
-
-
 def _separate(store: Store) -> int:
-    code = _earlier(store)
-    if code is not None:
-        return code
-    personal, work = accounts = find_accounts(store)
-    if can_ask():
+    earlier = migrate.load(store.state_folder)
+    if earlier and earlier.undo:
+        raise MigrationError("an undo was interrupted")
+    if earlier and migrate.interrupted(earlier):
+        return _finish(store, earlier)
+    base = settled(earlier) if earlier else None
+    done = base.done if base else ()
+    personal, work = accounts = find_accounts(store, base.work if base else None)
+    left = tuple(item for item in ITEMS if item not in done)
+    if can_ask() and left:
         refuse_while_claude_runs(*accounts)
-    index = SessionIndex(store)
-    plan = make_plan(index, *accounts)
-    _print_plan(plan, *accounts)
+    plan = make_plan(SessionIndex(store), *accounts, items=left)
+    separate = "plugins" in done
+    if not left and not plan.lists and not plan.problems:
+        say(f"Already separated: work has its own history in {short(work.home)}.")
+        return 0
+    _print(texts.plan_lines(plan, *accounts))
+    _print(texts.changes_section(_blocks(plan, work, separate), personal))
     if not can_ask():
         say("Only the plan was made: going on needs a terminal.")
         _warn_if_running(accounts)
         return 0
     if plan.problems:
         raise MigrationError("the plan has problems, listed above")
-    if not _ask("Go ahead? What is not plainly work is asked about next."):
+    return _ask_and_apply(store, plan, accounts, separate)
+
+
+def _blocks(plan: Plan, work: Account, separate: bool) -> list[texts.Block]:
+    blocks = []
+    if "projects" in plan.items:
+        blocks.append(texts.history_block(plan, work))
+    if "plugins" in plan.items:
+        blocks.append(texts.plugins_block(plan, work))
+    if plan.lists and (separate or "plugins" in plan.items):
+        blocks.append(texts.lists_block(plan.lists))
+    return blocks
+
+
+def _ask_and_apply(
+    store: Store, plan: Plan, accounts: tuple[Account, Account], separate: bool
+) -> int:
+    personal, work = accounts
+    refuse_while_claude_runs(*accounts)
+    choice = _choose(plan, work, separate)
+    if not choice.items and not choice.lists:
         say("Nothing was changed.")
         return 0
-    chosen, memory = _choose(plan, work)
-    _log_crossings(store, index, chosen, accounts)
-    with _Progress() as tick:
-        manifest = migrate.apply(
-            plan, chosen, memory, personal, work, store.state_folder, tick
+    _print(
+        texts.summary_lines(
+            plan, work, choice.items, choice.lists, choice.sessions, choice.memory
         )
-    _say_done(manifest)
+    )
+    if not _ask("Make these changes?"):
+        say("Nothing was changed.")
+        return 0
+    with Progress() as progress:
+        manifest = migrate.apply(
+            plan,
+            choice.sessions,
+            choice.memory,
+            personal,
+            work,
+            store.state_folder,
+            progress.tick,
+            progress.report,
+            choice.items,
+            choice.lists,
+        )
+    _record_crossings(store)
+    _say_separated(manifest, progress.changes)
     return 0
 
 
@@ -259,64 +257,82 @@ def _warn_if_running(accounts: tuple[Account, Account]) -> None:
         warn(str(error))
 
 
+def _need_terminal() -> None:
+    if not can_ask():
+        raise MigrationError("this needs a terminal, to ask first")
+
+
 def _undo(store: Store) -> int:
-    if migrate.load(store.state_folder) is None:
-        raise MigrationError("nothing to undo: the accounts were not separated")
-    if not _ask(
-        "Share the personal history and plugins with work again?",
-        "The work copies are moved aside, not deleted.",
-    ):
-        return 0 if can_ask() else 1
-    with _Progress() as tick:
-        folders = migrate.undo(store.state_folder, tick)
-    say("Undone. Both accounts share one history and one plugins folder again.")
-    for folder in folders:
-        say(f"The copies are kept in {folder}.")
+    _need_terminal()
+    with Progress() as progress:
+
+        def approve(review: Review) -> bool:
+            with progress.paused():
+                return _ask(
+                    *texts.undo_lines(review),
+                    "Share the personal folders with work again?",
+                )
+
+        undone = migrate.undo(
+            store.state_folder, approve, progress.tick, progress.report
+        )
+    if undone is None:
+        _say_state(store)
+        return 0
+    _say_changes(progress.changes)
+    for folder in undone.folders:
+        say(f"The copies are kept in {short(folder)}.")
+    if undone.review.only_copies:
+        say(texts.only_copies_text(undone.review))
+    _print(texts.backup_lines(undone.review))
     return 0
 
 
-def _choose_archived(sessions: Sequence) -> list[str]:
-    asked = {session.id for session in sessions if session.asked}
-    plain = [session for session in sessions if session.id not in asked]
+def _choose_archived(waiting_now: dict[Copied, list[tuple[Path, Path]]]) -> list[str]:
+    """All plain work at once, and every other session by itself."""
+    plain = [session for session in waiting_now if not session.asked]
     chosen = []
-    if plain:
-        for session in plain:
-            print(f"  {_when(session.updated)}  {one_line(session.title)}")
-        if _ask(
-            f"Move the originals of {_count(len(plain), 'work session')} to the "
-            "archive? Plain claude can then no longer resume them."
-        ):
-            chosen += [session.id for session in plain]
+    if plain and _ask(
+        *(f"  {texts.describe_copied(session)}" for session in plain),
+        *texts.archive_block([move for s in plain for move in waiting_now[s]]),
+        f"Move the originals of {count_text(len(plain), 'work session')}?",
+    ):
+        chosen += [session.key for session in plain]
     chosen += [
-        session.id
-        for session in sessions
-        if session.id in asked
+        session.key
+        for session, moves in waiting_now.items()
+        if session.asked
         and _ask(
-            f"Not plainly work: {_when(session.updated)}  {one_line(session.title)}",
-            "Move this original to the archive too?",
+            "",
+            f"Not plainly work: {texts.describe_copied(session)}",
+            *texts.archive_block(moves),
+            "Move this original too?",
         )
     ]
     return chosen
 
 
 def _archive(store: Store) -> int:
-    sessions = waiting(store.state_folder)
-    if not sessions:
+    waiting_now = waiting(store.state_folder)
+    if not waiting_now:
         say("No originals are left to archive.")
         return 0
-    if not can_ask():
-        raise MigrationError("this needs a terminal, to ask what to move")
-    chosen = _choose_archived(sessions)
+    _need_terminal()
+    chosen = _choose_archived(waiting_now)
     if not chosen:
         say("Nothing was moved.")
         return 0
-    with _Progress() as tick:
-        skipped = migrate.archive(store.state_folder, chosen, tick)
-    moved = len(set(chosen) - set(skipped))
-    folder = archive_folder(store.state_folder)
-    say(f"Moved {_count(moved, 'session')} to {folder}.")
-    if moved:
-        say("The separation can no longer be undone with --undo.")
+    with Progress() as progress:
+        skipped = migrate.archive(
+            store.state_folder, chosen, progress.tick, progress.report
+        )
+    if progress.changes:
+        _say_changes(progress.changes)
+        say(
+            f"Archived {count_text(len(chosen) - len(skipped), 'session')} in "
+            f"{short(archive_folder(store.state_folder))}. Plain claude can no "
+            "longer resume them, and --undo no longer works."
+        )
     if skipped:
         say(
             "Skipped, as the original or the copy changed or the archive has "
@@ -325,52 +341,31 @@ def _archive(store: Store) -> int:
     return 0
 
 
-def _state(state_dir: Path) -> str:
-    """What state things are in, and the command to run next."""
-    manifest = migrate.load(state_dir)
-    if manifest is None:
-        return f"Nothing was changed: your Claude data is as it was. Next: {_COMMAND}"
-    if manifest.undo:
-        return f"An undo is half done. Finish it with: {_COMMAND} --undo"
-    if manifest.state == "archived":
-        return (
-            "The accounts are separated and originals were moved to the archive. "
-            f"To go on: {_COMMAND} --archive"
-        )
-    if manifest.state == "done":
-        return "The accounts are separated, and nothing else was changed."
-    if not migrate.started(manifest):
-        return (
-            "Nothing was put in place: your Claude data is as it was. "
-            f"To start again: {_COMMAND}"
-        )
-    return (
-        "The separation is half done, so do not start Claude on work yet. "
-        f"To finish it: {_COMMAND}. To go back: {_COMMAND} --undo"
-    )
-
-
-def _say_state(state_dir: Path) -> None:
+def _say_state(store: Store) -> None:
     try:
-        warn(_state(state_dir))
-    except MigrationError as error:
+        warn(state_text(store))
+    except (MigrationError, OSError, StoreError) as error:
         warn(str(error))
+
+
+def _run(action: Callable[[Store], int], store: Store) -> int:
+    try:
+        _record_crossings(store)
+        return action(store)
+    except KeyboardInterrupt:
+        warn("Interrupted.")
+        _say_state(store)
+        return _INTERRUPTED
+    except (MigrationError, OSError, StoreError) as error:
+        warn(f"Stopped: {error}.")
+        _say_state(store)
+        return 1
 
 
 def migrate_claude(args: argparse.Namespace, store: Store) -> int:
     action = _undo if args.undo else _archive if args.archive else _separate
-    state_dir = store.state_folder
     try:
-        with migrate.exclusive(state_dir):
-            try:
-                return action(store)
-            except KeyboardInterrupt:
-                warn("Interrupted.")
-                _say_state(state_dir)
-                return _INTERRUPTED
-            except (MigrationError, OSError, StoreError) as error:
-                warn(f"Stopped: {error}.")
-                _say_state(state_dir)
-                return 1
+        with migrate.exclusive(store.state_folder):
+            return _run(action, store)
     except (MigrationError, OSError) as error:
         raise CommandError(str(error)) from error
