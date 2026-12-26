@@ -9,7 +9,7 @@ import json
 import os
 import re
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -37,7 +37,43 @@ def _private_folder(folder: Path) -> None:
     folder.chmod(0o700)
 
 
-def _read(path: Path, defaults: dict) -> dict:
+def _valid_accounts(data: dict) -> bool:
+    default = data["default"]
+    return isinstance(data["accounts"], dict) and (
+        default is None or isinstance(default, str)
+    )
+
+
+def _valid_pins(data: dict) -> bool:
+    pins = data["pins"]
+    return isinstance(pins, dict) and all(isinstance(n, str) for n in pins.values())
+
+
+def _valid_identities(data: dict) -> bool:
+    labels = data["labels"]
+    known = [label.value for label in Label]
+    return isinstance(labels, dict) and all(
+        isinstance(per_tool, dict) and all(v in known for v in per_tool.values())
+        for per_tool in labels.values()
+    )
+
+
+def _is_consent(entry: object) -> bool:
+    """Whether entry is [session, account name, identity or null, label]."""
+    if not isinstance(entry, list) or len(entry) != 4:
+        return False
+    session_id, name, identity, label = entry
+    return all(isinstance(v, str) for v in (session_id, name, label)) and (
+        identity is None or isinstance(identity, str)
+    )
+
+
+def _valid_consents(data: dict) -> bool:
+    consents = data["consents"]
+    return isinstance(consents, list) and all(map(_is_consent, consents))
+
+
+def _read(path: Path, defaults: dict, is_valid: Callable[[dict], bool]) -> dict:
     """Return the file's content, with defaults for missing keys."""
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -50,12 +86,10 @@ def _read(path: Path, defaults: dict) -> dict:
         raise StoreError(f"cannot read {path}: not a Cerberus file")
     if version > _VERSION:
         raise StoreError(f"cannot read {path}: written by a newer Cerberus")
-    for key, default in defaults.items():
-        if default is not None and not isinstance(
-            data.get(key, default), type(default)
-        ):
-            raise StoreError(f"cannot read {path}: unexpected {key!r}")
-    return {**defaults, **data}
+    merged = {**defaults, **data}
+    if not is_valid(merged):
+        raise StoreError(f"cannot read {path}: a value has the wrong type")
+    return merged
 
 
 def _write(path: Path, data: dict) -> None:
@@ -97,7 +131,7 @@ def _account_from_json(name: str, raw: dict) -> Account:
 
 
 def _consent_key(session_id: str, account: Account) -> list:
-    return [session_id, account.name, account.identity]
+    return [session_id, account.name, account.identity, account.label.value]
 
 
 class Store:
@@ -125,10 +159,11 @@ class Store:
             os.close(handle)
 
     def _read_accounts(self) -> dict:
-        return _read(self._accounts_file, {"accounts": {}, "default": None})
+        defaults = {"accounts": {}, "default": None}
+        return _read(self._accounts_file, defaults, _valid_accounts)
 
     def _read_pins(self) -> dict:
-        return _read(self._pins_file, {"pins": {}})
+        return _read(self._pins_file, {"pins": {}}, _valid_pins)
 
     def accounts(self) -> dict[str, Account]:
         raw = self._read_accounts()["accounts"]
@@ -151,12 +186,15 @@ class Store:
         with self._locked():
             data = self._read_accounts()
             pins = self._read_pins()
+            consents = self._read_consents()
             if name not in data["accounts"]:
                 raise StoreError(f"no account named {name!r}")
+            kept_consents = [c for c in consents["consents"] if c[1] != name]
             kept_pins = {f: n for f, n in pins["pins"].items() if n != name}
             accounts = {n: a for n, a in data["accounts"].items() if n != name}
             default = None if data["default"] == name else data["default"]
-            # Pins first: if the second write fails, removal can be retried.
+            # The account goes last: if a write fails, removal can be retried.
+            _write(self._consents_file, {**consents, "consents": kept_consents})
             _write(self._pins_file, {**pins, "pins": kept_pins})
             _write(
                 self._accounts_file,
@@ -198,34 +236,21 @@ class Store:
         return None
 
     def _read_identities(self) -> dict:
-        return _read(self._identities_file, {"labels": {}})
-
-    def _labels_for(self, data: dict, tool: Tool) -> dict:
-        labels = data["labels"].get(tool.value, {})
-        if not isinstance(labels, dict):
-            raise StoreError(
-                f"cannot read {self._identities_file}: unexpected {tool.value!r}"
-            )
-        return labels
+        return _read(self._identities_file, {"labels": {}}, _valid_identities)
 
     def identity_label(self, tool: Tool, identity: str) -> Label:
-        labels = self._labels_for(self._read_identities(), tool)
-        try:
-            return Label(labels.get(identity, Label.UNKNOWN))
-        except ValueError as error:
-            raise StoreError(
-                f"cannot read {self._identities_file}: bad label ({error})"
-            ) from error
+        labels = self._read_identities()["labels"].get(tool.value, {})
+        return Label(labels.get(identity, Label.UNKNOWN))
 
     def set_identity_label(self, tool: Tool, identity: str, label: Label) -> None:
         with self._locked():
             data = self._read_identities()
-            known = self._labels_for(data, tool)
+            known = data["labels"].get(tool.value, {})
             labels = {**data["labels"], tool.value: {**known, identity: label.value}}
             _write(self._identities_file, {**data, "labels": labels})
 
     def _read_consents(self) -> dict:
-        return _read(self._consents_file, {"consents": []})
+        return _read(self._consents_file, {"consents": []}, _valid_consents)
 
     def has_consent(self, session_id: str, account: Account) -> bool:
         key = _consent_key(session_id, account)

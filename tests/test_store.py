@@ -1,5 +1,6 @@
 import json
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
@@ -160,13 +161,75 @@ def test_crossings_are_appended(store, home):
     assert all(line["version"] == 1 and line["time"] for line in lines)
 
 
-def test_bad_identity_entry_is_reported_and_kept(store, home):
-    f = home / ".local/state/cerberus/identities.json"
-    f.parent.mkdir(parents=True)
-    content = '{"version": 1, "labels": {"claude": "work"}}'
+def test_consent_is_lost_when_label_changes(store, account):
+    store.add_consent("s1", account)
+    assert not store.has_consent("s1", replace(account, label=Label.PERSONAL))
+
+
+def test_removing_account_drops_consents(store, account):
+    other = replace(account, name="other")
+    store.save_account(account)
+    store.add_consent("s1", account)
+    store.add_consent("s1", other)
+    store.remove_account(account.name)
+    store.save_account(account)
+    assert not store.has_consent("s1", account)
+    assert store.has_consent("s1", other)
+
+
+_ACCOUNT = Account("a", Tool.CLAUDE, Label.WORK, Path("/h"))
+_PINS = ".local/state/cerberus/pins.json"
+_CONSENTS = ".local/state/cerberus/consents.json"
+_IDENTITIES = ".local/state/cerberus/identities.json"
+_ACCOUNTS = ".config/cerberus/accounts.json"
+_USES = {
+    _PINS: (
+        lambda s, home: s.pin_for(home),
+        lambda s, home: s.pin(home, "a"),
+        lambda s, home: s.unpin(home),
+        lambda s, home: s.remove_account("a"),
+    ),
+    _CONSENTS: (
+        lambda s, home: s.has_consent("s1", _ACCOUNT),
+        lambda s, home: s.add_consent("s1", _ACCOUNT),
+        lambda s, home: s.remove_account("a"),
+    ),
+    _IDENTITIES: (
+        lambda s, home: s.identity_label(Tool.CLAUDE, "id-1"),
+        lambda s, home: s.set_identity_label(Tool.CLAUDE, "id-1", Label.WORK),
+    ),
+    _ACCOUNTS: (
+        lambda s, home: s.default(),
+        lambda s, home: s.set_default("a"),
+        lambda s, home: s.remove_account("a"),
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    ("file", "values"),
+    [
+        (_PINS, '"pins": []'),
+        (_PINS, '"pins": {"/x": 3}'),
+        (_CONSENTS, '"consents": {}'),
+        (_CONSENTS, '"consents": ["s1"]'),
+        (_CONSENTS, '"consents": [["s1", "a", null]]'),
+        (_CONSENTS, '"consents": [["s1", "a", 3, "work"]]'),
+        (_IDENTITIES, '"labels": []'),
+        (_IDENTITIES, '"labels": {"claude": "work"}'),
+        (_IDENTITIES, '"labels": {"claude": {"id-1": 3}}'),
+        (_IDENTITIES, '"labels": {"claude": {"id-1": "boss"}}'),
+        (_ACCOUNTS, '"default": 3'),
+        (_ACCOUNTS, '"default": ["a"]'),
+    ],
+)
+def test_wrong_value_type_is_reported_and_kept(store, home, file, values):
+    store.save_account(replace(_ACCOUNT, home=home))
+    f = home / file
+    f.parent.mkdir(parents=True, exist_ok=True)
+    content = f'{{"version": 1, {values}}}'
     f.write_text(content)
-    with pytest.raises(StoreError, match="identities.json"):
-        store.identity_label(Tool.CLAUDE, "id-1")
-    with pytest.raises(StoreError, match="identities.json"):
-        store.set_identity_label(Tool.CLAUDE, "id-1", Label.WORK)
+    for use in _USES[file]:
+        with pytest.raises(StoreError, match=f.name):
+            use(store, home)
     assert f.read_text() == content
