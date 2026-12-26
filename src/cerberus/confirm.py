@@ -1,19 +1,50 @@
 """Yes-or-no questions that default to no and need a terminal."""
 
+import os
 import sys
+import termios
 import unicodedata
 from collections.abc import Sequence
 from typing import TextIO
 
-_KEPT = "\n\t"
+# Newline, tab and the zero width joiner that emoji are built with.
+_KEPT = "\n\t\u200d"
+# Control, format (including bidirectional), surrogate, line and paragraph breaks.
+_ESCAPED = ("Cc", "Cf", "Cs", "Zl", "Zp")
+
+
+def _escape(char: str) -> str:
+    code = ord(char)
+    if code <= 0xFF:
+        return f"\\x{code:02x}"
+    if code <= 0xFFFF:
+        return f"\\u{code:04x}"
+    return f"\\U{code:08x}"
 
 
 def _printable(text: str) -> str:
-    """Replace what could drive the terminal or cannot be written to it."""
+    """Show as an escape what could drive the terminal or disguise the text."""
     return "".join(
-        "?" if c not in _KEPT and unicodedata.category(c) in ("Cc", "Cs") else c
+        _escape(c) if c not in _KEPT and unicodedata.category(c) in _ESCAPED else c
         for c in text
     )
+
+
+def _say(text: str, stdout: TextIO, end: str = "\n") -> None:
+    """Write text safely, escaping what the stream cannot encode."""
+    encoding = getattr(stdout, "encoding", None) or "utf-8"
+    safe = _printable(text).encode(encoding, "backslashreplace").decode(encoding)
+    print(safe, end=end, file=stdout, flush=True)
+
+
+def _discard_typed_ahead(stdin: TextIO) -> None:
+    """Drop input typed before the question could be seen."""
+    try:
+        fd = stdin.fileno()
+    except (AttributeError, OSError, ValueError):
+        return
+    if os.isatty(fd):
+        termios.tcflush(fd, termios.TCIFLUSH)
 
 
 def _is_terminal(stream: TextIO | None) -> bool:
@@ -25,11 +56,12 @@ def _ask(view: str | None, stdin: TextIO, stdout: TextIO) -> bool:
     if view is not None:
         prompt = f"[v]iew  {prompt}"
     while True:
-        print(prompt, end="", file=stdout, flush=True)
+        _discard_typed_ahead(stdin)
+        _say(prompt, stdout, end="")
         answer = stdin.readline().strip().lower()
         if answer != "v" or view is None:
             return answer == "y"
-        print(_printable(view), file=stdout)
+        _say(view, stdout)
 
 
 def confirm(
@@ -39,16 +71,21 @@ def confirm(
     stdin: TextIO | None = None,
     stdout: TextIO | None = None,
 ) -> bool:
-    """Show lines and return True only if the user answers yes at a terminal."""
+    """Show lines and return True only if the user answers yes at a terminal.
+
+    Newlines in lines and view are kept, so callers must collapse them in
+    titles, paths and names before building lines. Otherwise such a value can
+    pass itself off as further lines of the question.
+    """
     stdin = sys.stdin if stdin is None else stdin
     stdout = sys.stdout if stdout is None else stdout
     for line in lines:
-        print(_printable(line), file=stdout)
+        _say(line, stdout)
     if not (_is_terminal(stdin) and _is_terminal(stdout)):
-        print("Refused: this question needs a terminal.", file=stdout)
+        _say("Refused: this question needs a terminal.", stdout)
         return False
     try:
         return _ask(view, stdin, stdout)
     except (KeyboardInterrupt, UnicodeDecodeError):
-        print(file=stdout)
+        _say("", stdout)
         return False

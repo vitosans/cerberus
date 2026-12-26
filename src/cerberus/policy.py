@@ -31,12 +31,19 @@ def account_label(
     current_identity: str | None,
     known: Callable[[str], Label],
 ) -> Label:
-    """Label of whoever is logged in to the account now."""
-    if current_identity is None or account.identity is None:
-        return account.label
+    """Label of whoever is logged in to the account now.
+
+    current_identity is None when it cannot be read. That matches a recorded
+    identity only for tools that never had one.
+    """
     if current_identity == account.identity:
         return account.label
-    return known(current_identity)
+    if current_identity is None:
+        return Label.UNKNOWN
+    found = known(current_identity)
+    if account.identity is None and found is Label.UNKNOWN:
+        return account.label
+    return found
 
 
 def decide_resume(content: Label, account: Label, consented: bool) -> Decision:

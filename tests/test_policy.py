@@ -99,12 +99,22 @@ def known(identity):
 
 
 @pytest.mark.parametrize(
-    "current,expected",
-    [("id-1", W), ("id-2", P), ("id-3", U), (None, W)],
+    "recorded,current,expected",
+    [
+        # Recorded identity is the one logged in.
+        ("id-1", "id-1", W),
+        # Recorded identity, someone else is logged in.
+        ("id-1", "id-2", P),
+        ("id-1", "id-3", U),
+        # Recorded identity, nobody can be read: never assume it is the same.
+        ("id-1", None, U),
+        # No recorded identity, the current one is known or not.
+        (None, "id-2", P),
+        (None, "id-3", W),
+        # The tool exposes no identity.
+        (None, None, W),
+    ],
 )
-def test_account_label(account, current, expected):
-    assert account_label(account, current, known) is expected
-
-
-def test_account_label_without_stored_identity(account):
-    assert account_label(replace(account, identity=None), "id-2", known) is W
+def test_account_label(account, recorded, current, expected):
+    stored = replace(account, identity=recorded)
+    assert account_label(stored, current, known) is expected
