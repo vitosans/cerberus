@@ -782,30 +782,18 @@ def test_a_copy_that_was_replaced_by_another_link(healthy):
     assert "no such folder" not in found.detail
 
 
-def share_again(world, items, how):
-    for item in items:
-        folder = world.work.home / item
-        folder.rename(world.home / f"moved-{item}")
-        kept = world.work.home / f"{item}.cerberus-link"
-        if how == "put back":
-            kept.rename(folder)
-        else:
-            target = world.personal.home / item
-            folder.symlink_to(os.path.relpath(target, world.work.home))
-
-
 @pytest.mark.parametrize("home", ["", "odd me@home.example $&dir"], indirect=True)
 @pytest.mark.parametrize("archived", [False, True])
 @pytest.mark.parametrize("how", ["put back", "new link"])
 @pytest.mark.parametrize(
     "items", [("projects",), ("plugins",), ("projects", "plugins")]
 )
-def test_shared_again_after_separating(healthy, fix, monkeypatch, items, how, archived):
+def test_shared_again_after_separating(healthy, shell, items, how, archived):
     if archived:
         archive(healthy.state, [key("w1")])
     if "projects" not in items:
         healthy.new_work()  # which an undo would refuse to hide
-    share_again(healthy, items, how)
+    healthy.share_again(items, how)
     before = transcripts(healthy.home)
 
     found = check(healthy, "history and plugins")
@@ -813,35 +801,139 @@ def test_shared_again_after_separating(healthy, fix, monkeypatch, items, how, ar
     assert "no such folder" not in found.detail
     wrong = "work sessions go into the personal history"
     assert (wrong in found.detail) is ("projects" in items)
-    monkeypatch.setenv("PATH", f"{os.environ['PATH']}:/usr/bin:/bin")
-    for command in printed(found.detail):
-        if command.startswith("cerberus"):
-            answer_yes(monkeypatch, shlex.split(command)[1:])
-        else:
-            subprocess.run(command, shell=True, check=True)
-
+    stays = "Work sessions made meanwhile stay in the personal history"
+    assert (stays in found.detail) is ("projects" in items and archived)
     if "projects" in items:
         assert "move its project folders into ~/.claude-work/projects" in found.detail
-    assert check(healthy, "history and plugins").status == "ok"
+    line = pasted(found.detail)
+    assert shell("bash", line) == 0
+
+    assert_separate(healthy, before)
+    done = snapshot(healthy.home)
+    shell("bash", line)  # once more is harmless
+    assert snapshot(healthy.home) == done
+
+
+# Takes the place of each command that a pasted line runs. The one whose number
+# is in fail-at stops: a copy half way, all others before they do anything.
+STEP = """#!/bin/bash
+echo x >> {home}/steps
+if [ "$(/usr/bin/wc -l < {home}/steps)" = "$(/bin/cat {home}/fail-at)" ]; then
+    if [ {name} = cp ]; then /bin/mkdir -p "${{@: -1}}"; echo half > "${{@: -1}}/half"; fi
+    exit 1
+fi
+exec {real} "$@"
+"""
+# Cerberus itself, answering yes, where no Claude is ever seen.
+CERBERUS = """#!{python}
+import io, sys
+sys.path[:0] = {path!r}
+from cerberus import cli, migrate_checks
+class Yes(io.StringIO):
+    def isatty(self): return True
+    def readline(self, *args): return "y\\n"
+migrate_checks.claude_processes = lambda: []
+sys.stdin, sys.stdout, sys.stderr = Yes(), Yes(), Yes()
+sys.exit(cli.main(sys.argv[1:]))
+"""
+
+
+@pytest.fixture
+def shell(home, tmp_path_factory):
+    """Run a line in a real shell, with a command that fails if it is given."""
+    logs, steps = tmp_path_factory.mktemp("logs"), tmp_path_factory.mktemp("steps")
+    own = steps / "cerberus-itself"
+    own.write_text(CERBERUS.format(python=sys.executable, path=sys.path))
+    for name in ("cp", "sed", "rm", "mv", "ln", "mkdir", "cerberus"):
+        real = own if name == "cerberus" else shutil.which(name, path="/usr/bin:/bin")
+        script = STEP.format(home=shlex.quote(str(logs)), name=name, real=real)
+        (steps / name).write_text(script)
+    for path in steps.iterdir():
+        path.chmod(0o755)
+
+    def run(program, line, fail_at=0):
+        found = shutil.which(program, path="/usr/bin:/bin")
+        if found is None:
+            pytest.skip(f"no {program}")
+        (logs / "steps").write_text("")
+        (logs / "fail-at").write_text(f"{fail_at}\n")
+        env = {**os.environ, "PATH": f"{steps}:/usr/bin:/bin"}
+        options = ["-f"] if program == "zsh" else ["--norc"]
+        done = subprocess.run(
+            [found, *options, "-c", line], env=env, capture_output=True, check=False
+        )
+        run.steps = len((logs / "steps").read_text().splitlines())
+        return done.returncode
+
+    return run
+
+
+def pasted(detail):
+    """The line that separates again."""
+    return detail.split("with Claude closed: ")[1]
+
+
+def assert_separate(world, before):
+    assert check(world, "history and plugins").status == "ok"
     for group in ("claude-home", "claude-work"):
-        assert check(healthy, "plugin lists", group).status == "ok"
-    assert before <= transcripts(healthy.home)
+        assert check(world, "plugin lists", group).status == "ok"
+    assert before <= transcripts(world.home)
+
+
+@pytest.mark.parametrize("home", ["odd me@home.example $&dir"], indirect=True)
+@pytest.mark.parametrize("program", ["zsh", "bash"])
+@pytest.mark.parametrize("archived", [False, True])
+@pytest.mark.parametrize(
+    "items", [("projects",), ("plugins",), ("projects", "plugins")]
+)
+def test_the_line_can_stop_anywhere_and_be_run_again(
+    healthy, shell, program, items, archived
+):
+    if archived:
+        archive(healthy.state, [key("w1")])
+    healthy.share_again(items, "new link")
+    before = transcripts(healthy.home)
+    line = pasted(check(healthy, "history and plugins").detail)
+    lists = healthy.plugins / "installed_plugins.json"
+    personal = lists.read_bytes()
+    start = healthy.home.with_name("start")
+    shutil.copytree(healthy.home, start, symlinks=True)
+    assert shell(program, line) == 0
+    count = shell.steps
+    assert count
+
+    for number in range(1, count + 1):
+        shutil.rmtree(healthy.home)
+        shutil.copytree(start, healthy.home, symlinks=True)
+        assert shell(program, line, fail_at=number) != 0
+        assert shell.steps == number  # nothing went on after it
+        assert lists.read_bytes() == personal
+        for item in items:
+            folder = healthy.work.home / item
+            beside = folder.with_name(f"{item}.cerberus-again")
+            whole = folder if os.path.lexists(folder) else beside
+            assert folder.is_symlink() or (
+                whole.is_dir() and not (whole / "half").exists()
+            )
+        shell(program, line)
+        found = check(healthy, "history and plugins")
+        if found.status != "ok":  # the undo is done, and the rest is one command
+            assert "undone" in found.detail
+            assert shell(program, "cerberus migrate claude") == 0
+        assert_separate(healthy, before)
+
+
+def test_a_personal_folder_that_links_to_the_work_one(healthy):
+    healthy.projects.rename(healthy.home / "moved")
+    healthy.projects.symlink_to(healthy.work_projects)
+    found = check(healthy, "history and plugins")
+    assert found.status == "warn"
+    assert "~/.claude/projects leads to the work folder" in found.detail
+    assert "ln " not in found.detail
 
 
 def transcripts(root):
     return {path.read_bytes() for path in root.rglob("*.jsonl")}
-
-
-def answer_yes(monkeypatch, argv):
-    class Yes(Terminal):
-        def readline(self, *args):
-            return "y\n"
-
-    output = Terminal()
-    monkeypatch.setattr(sys, "stdin", Yes())
-    monkeypatch.setattr(sys, "stdout", output)
-    monkeypatch.setattr(sys, "stderr", output)
-    assert main(argv) == 0, output.getvalue()
 
 
 def test_a_damaged_manifest_is_a_failure(healthy):
@@ -1166,14 +1258,18 @@ def test_fix_makes_no_link_to_what_has_gone(healthy, fix):
 
 START = (
     r"(?:cerberus (?:account|continue|doctor|migrate|pin|run|usage)"
-    r"|chmod|cp|diff|ln|mkdir|mv|rm|sed) "
+    r"|chmod|diff|rm) "
 )
-END = r"(?=$|(?<!/)\. |; |, then |, with )"
+END = r"(?=$|(?<!/)\. |; |, with )"
+# What joins the steps of a line that takes several.
+JOINTS = {"if", "then", "fi", "&&", ";"}
 PLACEHOLDERS = {"LABEL": "work", "NAME": "some-name", "TOOL": "claude"}
 
 
 def printed(detail):
-    return re.findall(f"{START}.*?{END}", f"{detail} ".replace("  ", " ").strip())
+    text = f"{detail} ".replace("  ", " ").strip()
+    text, _, line = text.partition("with Claude closed: ")
+    return [*re.findall(f"{START}.*?{END}", text), *([line] if line else [])]
 
 
 def sign_out(world):
@@ -1242,8 +1338,8 @@ STATES = {
     "undo half done": begin_undo,
     "damaged manifest": damage_manifest,
     "blocked links": block_links,
-    "history again": lambda world: share_again(world, ("projects",), "new link"),
-    "plugins again": lambda world: share_again(world, ("plugins",), "new link"),
+    "history again": lambda world: world.share_again(("projects",), "new link"),
+    "plugins again": lambda world: world.share_again(("plugins",), "new link"),
 }
 
 
@@ -1263,10 +1359,12 @@ def test_every_printed_command_can_be_pasted(healthy, state, capsys):
         assert "[hidden]" not in command
         lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
         lexer.whitespace_split = True
-        assert not {"|", "||", "&", "&&", ";", "<", ">", "(", ")"} & set(lexer)
+        parts = set(lexer)
+        assert not {"|", "||", "&", "<", ">", "(", ")"} & parts
+        assert "&&" in parts or not JOINTS & parts
         words = shlex.split(command)
         for word in words:
-            if str(healthy.home.name) in word and words[0] != "sed":
+            if str(healthy.home.name) in word and not word.startswith("s#"):
                 assert word.startswith(str(healthy.home))
         # A home with spaces in pieces would be an unquoted path.
         assert not {"odd", "dir"} & set(words)

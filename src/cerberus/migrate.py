@@ -232,7 +232,8 @@ def _stage(job: _Job, base: Manifest | None, state_dir: Path, tick: Tick) -> Man
     sync_folder(work)
     base = base or Manifest("done", {}, (), job.personal.home, work, {})
     copied = tuple(_copied(session, job.plan) for session in job.sessions)
-    asked = tuple(session.key for session in copied if session.asked)
+    asked = tuple(session for session in copied if session.asked)
+    crossed = (session.key for session in asked if session.content != Label.WORK)
     links = {item: os.readlink(work / item) for item in job.items}
     return replace(
         base,
@@ -243,8 +244,8 @@ def _stage(job: _Job, base: Manifest | None, state_dir: Path, tick: Tick) -> Man
         pending=job.items,
         lists="pending" if job.lists else base.lists,
         registries=job.plan.lists if job.lists else base.registries,
-        to_log=base.to_log + asked,
-        to_consent=base.to_consent + asked,
+        to_log=(*base.to_log, *crossed),
+        to_consent=(*base.to_consent, *(session.key for session in asked)),
     )
 
 

@@ -6,12 +6,19 @@ It goes by the migration's own record and rules, and by what is there now.
 import os
 import re
 import shlex
+from collections.abc import Sequence
 from pathlib import Path
 
 from cerberus.doctor_checks import Check
 from cerberus.migrate import interrupted
 from cerberus.migrate_files import MigrationError, short
-from cerberus.migrate_places import is_folder, is_link, link_path, standing
+from cerberus.migrate_places import (
+    is_folder,
+    is_link,
+    link_path,
+    shared_again,
+    standing,
+)
 from cerberus.migrate_plan import shares
 from cerberus.migrate_registry import REGISTRIES, personal_roots
 from cerberus.migrate_state import ITEMS, Manifest, load, manifest_path
@@ -37,26 +44,47 @@ def _never_separated(account: Account, personal: Account, store: Store) -> Check
     return Check(_SPLIT, "warn", detail)
 
 
-def _again(link: Path, kept: Path) -> str:
-    """Take the link out of the way, to where the migration keeps it."""
-    old, new = shlex.quote(str(link)), shlex.quote(str(kept))
-    return f"rm {old}" if kept.is_symlink() else f"mv {old} {new}"
+def _new_folder(link: Path) -> Path:
+    """Where what takes the place of the link is prepared, beside it."""
+    return link.with_name(f"{link.name}.cerberus-again")
+
+
+def _replacing(link: Path, kept: Path, prepare: list[str]) -> str:
+    """A line that puts the new folder where the link is.
+
+    It can stop anywhere, or be run again: the link stays until the new folder
+    is whole, a folder in its place is left alone, and the rename that is left
+    after a stop is done by the next run. The link goes to where the migration
+    keeps it.
+    """
+    old, new = shlex.quote(str(link)), shlex.quote(str(_new_folder(link)))
+    away = f"rm {old}" if kept.is_symlink() else f"mv {old} {shlex.quote(str(kept))}"
+    steps = " && ".join([*prepare, away])
+    return (
+        f"if test -L {old}; then {steps}; fi && "
+        f"if test ! -e {old}; then mv {new} {old}; fi"
+    )
 
 
 def _as_undoable(manifest: Manifest, item: str) -> list[str]:
-    """What makes the shared link the one that undo expects."""
+    """What makes the shared link the one that undo expects.
+
+    Only while it is a link: once the undo and the next separation are done,
+    these would damage what that has made.
+    """
     link, kept = manifest.work / item, link_path(manifest.work, item)
-    commands = []
+    commands = [f"test -L {shlex.quote(str(link))}"]
     if not is_link(link, manifest.links[item]):
         target = shlex.quote(manifest.links[item])
         commands.append(f"ln -sfn {target} {shlex.quote(str(link))}")
     if kept.is_symlink():
-        commands.append(f"rm {shlex.quote(str(kept))}")
+        commands.append(f"rm -f {shlex.quote(str(kept))}")
     return commands
 
 
-def _renaming(personal: Path, copy: Path) -> list[str]:
-    """What makes the copied plugin lists name the copy, if they need it.
+def _renaming(personal: Path, link: Path) -> list[str]:
+    """What makes the copied plugin lists name the work folder, if they need it,
+    before the copy is put there.
 
     The lists as they were stay beside them. Everything they name was copied.
     """
@@ -70,17 +98,15 @@ def _renaming(personal: Path, copy: Path) -> list[str]:
     old = [start for start in old if start in text]
     if not old:
         return []
-    new = re.sub(r"([\\&#])", r"\\\1", f'"{copy}/')
+    new = re.sub(r"([\\&#])", r"\\\1", f'"{link}/')
     scripts = [re.sub(r"([\\.*^$#\[\]])", r"\\\1", start) for start in old]
     edits = " ".join(f"-e {shlex.quote(f's#{each}#{new}#g')}" for each in scripts)
-    files = " ".join(shlex.quote(str(copy / name)) for name in names)
+    files = " ".join(shlex.quote(str(_new_folder(link) / name)) for name in names)
     return [f"sed -i.before {edits} {files}"]
 
 
-def _separate_again(
-    manifest: Manifest, shared: list[str], personal: Account
-) -> list[str]:
-    """The commands, in order.
+def _separate_again(manifest: Manifest, shared: list[str], personal: Account) -> str:
+    """One line for a shell, whose steps only go on if the one before went well.
 
     Undoing and starting again sorts what was added meanwhile. It is not
     possible for a history whose originals were archived, and not needed for
@@ -88,23 +114,22 @@ def _separate_again(
     """
     if "projects" in shared and not manifest.archive_begun:
         commands = [c for item in shared for c in _as_undoable(manifest, item)]
-        return [*commands, f"{COMMAND} --undo", COMMAND]
-    commands = []
+        return " && ".join([*commands, f"{COMMAND} --undo", COMMAND])
+    lines = []
     for item in shared:
         link = manifest.work / item
-        commands.append(_again(link, link_path(manifest.work, item)))
-        folder = shlex.quote(str(link))
+        folder = shlex.quote(str(_new_folder(link)))
         if item == "plugins":
             source = shlex.quote(f"{personal.home / item}/.")
-            commands.append(f"cp -a {source} {folder}")
-            commands += _renaming(personal.home, link)
+            # -f, as a copy that stopped can hold files that are read-only.
+            prepare = [f"cp -af {source} {folder}", *_renaming(personal.home, link)]
         else:
-            commands.append(f"mkdir -m 700 {folder}")
-    return commands
+            prepare = [f"mkdir -p -m 700 {folder}"]
+        lines.append(_replacing(link, link_path(manifest.work, item), prepare))
+    return " && ".join(lines)
 
 
 def _shared_again(manifest: Manifest, shared: list[str], personal: Account) -> Check:
-    commands = _separate_again(manifest, shared, personal)
     effect, note = "both accounts use the same plugins", ""
     if "projects" in shared:
         effect = "work sessions go into the personal history"
@@ -114,10 +139,24 @@ def _shared_again(manifest: Manifest, shared: list[str], personal: Account) -> C
             f"one: if you moved it aside, move its project folders into {place} "
             "afterwards, without replacing what is there."
         )
+        if manifest.archive_begun:
+            note += " Work sessions made meanwhile stay in the personal history."
     detail = (
         f"separated before, but shared with {personal.name} again: "
-        f"{separate_text(shared)}. So {effect}.{note} To separate again, with Claude closed: "
-        f"{', then '.join(commands)}"
+        f"{separate_text(shared)}. So {effect}.{note} To separate again, with Claude "
+        f"closed: {_separate_again(manifest, shared, personal)}"
+    )
+    return Check(_SPLIT, "warn", detail)
+
+
+def _leads_to_work(items: Sequence[str], personal: Account) -> Check:
+    """The other way round, which no command here can put right."""
+    places = " and ".join(short(personal.home / item) for item in items)
+    verb = "leads" if len(items) == 1 else "lead"
+    detail = (
+        f"separated before, but {places} {verb} to the work folder now, so both "
+        "accounts use that. Remove what leads there, and put the personal folder back "
+        "in its place"
     )
     return Check(_SPLIT, "warn", detail)
 
@@ -140,6 +179,8 @@ def _separated(
     done = base.done if base else ()
     if shared := [item for item in done if shares(account, item, personal)]:
         return _shared_again(base, shared, personal)
+    if base and (linked := shared_again(base)):
+        return _leads_to_work(linked, personal)
     if gone := [i for i in done if not is_folder(account.home / i)]:
         problems = "; ".join(_not_a_folder(account.home / item) for item in gone)
         return Check(_SPLIT, "warn", f"were separated, but {problems}")

@@ -144,16 +144,16 @@ def test_safe_answers_copy_only_all_work_sessions(world, run):
 def test_confirmed_mixed_session_is_logged_as_a_crossing(world, run):
     assert run(answers=["y", "y", "y", "y", "n", "y", "y", "y"])[0] == 0
     logged = {entry["session"]: entry for entry in crossings(world)}
-    assert set(logged) == {"m1", "u1"}
-    assert (logged["m1"]["source"], logged["u1"]["source"]) == ("work", "unknown")
-    assert logged["m1"]["destination"] == "work"
-    assert logged["m1"]["account"] == "claude-work"
+    assert set(logged) == {"u1"}  # as m1 is work, it crossed nothing
+    assert logged["u1"]["source"] == "unknown"
+    assert logged["u1"]["destination"] == "work"
+    assert logged["u1"]["account"] == "claude-work"
     assert "Mixed" not in json.dumps(crossings(world))
     assert world.store.has_consent("m1", world.work)
     assert world.copy("m1").exists() and world.copy("u1").exists()
     assert (world.work_projects / PROJECT / "memory/MEMORY.md").exists()
     run()
-    assert len(crossings(world)) == 2
+    assert len(crossings(world)) == 1
 
 
 @pytest.fixture
@@ -192,8 +192,7 @@ def test_sessions_started_from_work_are_asked_about_together(
     ids = {session.id for session in load(world.state).copied}
     assert ids == {"w1"} | copied
     assert f"({len(copied)} of them not plainly work)" in output
-    assert {entry["session"] for entry in crossings(world)} == copied
-    assert {entry["source"] for entry in crossings(world)} <= {"work"}
+    assert crossings(world) == []
     for name in ("c1", "c2"):
         assert world.copy(name).exists() == (name in copied)
         assert world.store.has_consent(name, world.work) == (name in copied)
@@ -277,11 +276,11 @@ def test_crossings_that_could_not_be_logged_are_logged_later(world, run, monkeyp
 
     with monkeypatch.context() as patch:
         patch.setattr(Store, "log_crossing", fail)
-        code, output = run(answers=["y", "", "y", "", "", "y"])
+        code, output = run(answers=["y", "", "", "n", "y", "", "y"])
     assert code == 0 and "disk full" in output
     assert load(world.state).state == "done"
     run(answers=[""])
-    assert [entry["session"] for entry in crossings(world)] == ["m1"]
+    assert [entry["session"] for entry in crossings(world)] == ["u1"]
 
 
 # What is said before it is asked
@@ -438,7 +437,7 @@ def test_an_interrupted_separation_is_finished_after_a_yes(world, run, monkeypat
 
     with monkeypatch.context() as patch:
         patch.setattr(migrate, "move", failing)
-        code, output = run(answers=["y", "y", "y", "y", "", "", "y"])
+        code, output = run(answers=["y", "y", "y", "", "n", "y", "", "y"])
     assert code == 1
     assert "power cut" in output and "--undo" in output
     assert not os.path.lexists(world.work_projects)
@@ -457,7 +456,7 @@ def test_an_interrupted_separation_is_finished_after_a_yes(world, run, monkeypat
     assert "continued on personal" in said[0] and "Work [2J plan" in said[0]
     assert_all_named(world, before, said[0])
     assert load(world.state).state == "done"
-    assert [entry["session"] for entry in crossings(world)] == ["m1"]
+    assert [entry["session"] for entry in crossings(world)] == ["u1"]
 
 
 def test_running_it_again_says_it_is_done(world, run):
@@ -465,6 +464,119 @@ def test_running_it_again_says_it_is_done(world, run):
     code, output = run()
     assert code == 0
     assert "Already separated" in output
+
+
+HOW = pytest.mark.parametrize("how", ["put back", "new link"])
+ITEMS = pytest.mark.parametrize(
+    "items", [("projects",), ("plugins",), ("projects", "plugins")]
+)
+
+
+@HOW
+@ITEMS
+def test_what_was_shared_again_by_hand_is_not_called_separate(world, run, items, how):
+    world.apply("u1")
+    world.share_again(items, how)
+    before = tree_hash(world.personal.home, world.work.home)
+    code, output = run()
+    assert code == 1
+    assert "Already separated" not in output
+    assert "shared with the personal one again" in output
+    assert "cerberus doctor" in output and "--archive" not in output
+    assert tree_hash(world.personal.home, world.work.home) == before
+
+
+@ITEMS
+def test_undo_of_what_was_shared_again_by_hand_names_doctor(world, run, items):
+    world.apply("u1")
+    world.share_again(items, "new link")
+    before = tree_hash(world.personal.home, world.work.home)
+    code, output = run("--undo")
+    assert code == 1
+    assert "cerberus doctor" in output and "--archive" not in output
+    assert tree_hash(world.personal.home, world.work.home) == before
+
+
+@HOW
+@pytest.mark.parametrize("items", [("projects",), ("projects", "plugins")])
+def test_archive_never_moves_the_only_copy(world, run, items, how):
+    """The work history is the personal one again, so there is no other copy."""
+    world.apply("u1")
+    world.share_again(items, how)
+    before = tree_hash(world.personal.home, world.work.home)
+    code, output = run("--archive")
+    assert code == 1
+    assert "cerberus doctor" in output and "Next" not in output
+    with pytest.raises(MigrationError, match="not separate any more"):
+        migrate.archive(world.state, [key("w1"), key("u1")])
+    assert tree_hash(world.personal.home, world.work.home) == before
+
+
+@HOW
+def test_archive_goes_on_if_only_the_plugins_are_shared_again(world, run, how):
+    world.apply()
+    world.share_again(("plugins",), how)
+    assert run("--archive", answers=["y", "y"])[0] == 0
+    assert not world.original("w1").exists() and world.copy("w1").exists()
+
+
+@pytest.mark.parametrize("of", ["work", "personal"])
+def test_archive_skips_a_project_that_is_linked(world, of):
+    """The same file under two names is one copy."""
+    world.apply()
+    first, second = world.projects / PROJECT, world.work_projects / PROJECT
+    if of == "work":
+        first, second = second, first
+    first.rename(world.home / "moved")
+    first.symlink_to(second)
+    before = contents(second)
+    assert migrate.archive(world.state, [key("w1")]) == [key("w1")]
+    assert contents(second) == before
+
+
+def test_archive_refuses_a_personal_history_that_links_to_work(world, run):
+    world.apply()
+    world.projects.rename(world.home / "moved")
+    world.projects.symlink_to(world.work_projects)
+    before = contents(world.work_projects)
+    assert run("--archive")[0] == 1
+    assert contents(world.work_projects) == before
+
+
+def test_an_undo_with_nothing_to_change_says_so(world, run):
+    world.apply()
+    world.share_again(("projects", "plugins"), "put back")
+    before = client_files(world)
+    code, output = run("--undo", answers=["y"])
+    assert code == 0
+    assert "belong to Claude:" not in output and "Changed:" not in output
+    assert "links are back already" in output
+    assert "Done. Nothing of Claude's was changed." in output
+    assert client_files(world) == before
+    assert load(world.state) is None
+
+
+NOW = "These sessions are only asked about now."
+
+
+def test_what_is_only_asked_now_is_said_first(world, run, children):
+    said = []
+    _, output = run(
+        answers=["y", "", "", "", "", "", "", "y"],
+        asked=lambda left, output: said.append(output.getvalue()),
+    )
+    assert output.count(NOW) == 1
+    assert "--undo" in output.split(NOW)[1].split("[y]es")[0]
+    first = next(text for text in said if "Mixed work and other" in text)
+    assert NOW in first
+    assert "Mixed work and other" not in first.split(NOW)[0]
+
+
+def test_nothing_is_said_of_questions_that_do_not_come(world, run):
+    world.original("m1").unlink()
+    world.original("u1").unlink()
+    _, output = run(answers=["y", "", "", "y"])
+    assert NOW not in output
 
 
 def test_problems_in_every_part_stop_before_any_question(world, run):
@@ -619,6 +731,15 @@ def test_archive_asks_once_for_work_and_one_by_one_for_mixed(world, run):
     assert "can no longer resume" in said[0]
     assert "~/.claude/projects/-repo/u1.jsonl" in output[len(said[-1]) :]
     assert run("--archive", answers=["n"])[0] == 0
+
+
+def test_archive_looks_for_a_running_claude_before_any_question(world, run, no_claude):
+    world.apply()
+    (no_claude / "77").mkdir()
+    (no_claude / "77/comm").write_text("claude\n")
+    code, output = run("--archive")
+    assert code == 1 and "77" in output
+    assert "Move the originals" not in output
 
 
 def test_archive_keeps_the_same_id_in_two_projects_apart(world, run):
@@ -1192,13 +1313,13 @@ def test_new_work_that_was_kept_is_explained(world, run, monkeypatch, option):
 
 @pytest.mark.parametrize("option", ["--undo", "--archive"])
 def test_damaged_consents_do_not_stop_undo_or_archive(world, run, option):
-    world.apply("m1")
+    world.apply("u1")
     world.put(world.state / "consents.json", "{")
     answers = ["y"] if option == "--undo" else ["y", "", "y"]
     code, output = run(option, answers=answers)
     assert code == 0
     assert output.count("consents.json") == 1
-    assert [entry["session"] for entry in crossings(world)] == ["m1"]
+    assert [entry["session"] for entry in crossings(world)] == ["u1"]
     run("--archive") if option == "--undo" else run("--archive", answers=[""])
     assert len(crossings(world)) == 1
 

@@ -37,6 +37,11 @@ COMMAND = "cerberus migrate claude"
 _NAMES = {"projects": "history", "plugins": "plugins"}
 _ANSWERED = "Once you have answered, whether yes or no:"
 FROM_WORK = "Started from a work session, though it ran on the personal login"
+ONLY_NOW = (
+    "",
+    "These sessions are only asked about now. To be asked again takes --undo first,",
+    "which stops working once work has new sessions or originals are archived.",
+)
 _KEPT = "history stays separate, as originals were archived"
 Block = tuple[str, ...]
 
@@ -357,7 +362,26 @@ def finish_lines(manifest: Manifest, went_on: Sequence[Copied]) -> Block:
     return tuple(lines)
 
 
+def _changes_nothing(review: Review) -> bool:
+    """Of Claude's, as somebody has put the links back by hand."""
+    return not (review.renames or review.unused or review.temporary)
+
+
+def undo_question(review: Review) -> str:
+    if _changes_nothing(review):
+        return "Forget the separation?"
+    shared = "plugins" if review.keeps_history else "folders"
+    return f"Share the personal {shared} with work again?"
+
+
 def undo_lines(review: Review) -> Block:
+    if _changes_nothing(review):
+        return (
+            "The links are back already, so nothing that belongs to Claude changes.",
+            "Cerberus only puts its own record of the separation away.",
+            f"To separate them again: {COMMAND}",
+            *backup_lines(review),
+        )
     lines = ["This changes files that belong to Claude:"]
     for source, target in review.renames:
         lines += _rename_lines(source, target)

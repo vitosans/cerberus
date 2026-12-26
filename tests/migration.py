@@ -190,6 +190,17 @@ class World:
         (self.personal.home / item).symlink_to(real)
         return real
 
+    def share_again(self, items, how: str) -> None:
+        """What a person can do by hand: the copy away, and a link in its place."""
+        for item in items:
+            folder = self.work.home / item
+            folder.rename(self.home / f"moved-{item}")
+            if how == "put back":
+                (self.work.home / f"{item}.cerberus-link").rename(folder)
+            else:
+                target = self.personal.home / item
+                folder.symlink_to(os.path.relpath(target, self.work.home))
+
     def new_work(self) -> set[bytes]:
         """What Claude would write on the work account, whatever is there now."""
         self.put(self.work_projects / "-new/n1.jsonl", "new work")

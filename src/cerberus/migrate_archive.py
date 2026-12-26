@@ -25,7 +25,7 @@ from cerberus.migrate_files import (
     scan_all,
     short,
 )
-from cerberus.migrate_places import standing
+from cerberus.migrate_places import shared_again, standing
 from cerberus.migrate_remove import is_copy, remove_files, remove_or_keep
 from cerberus.migrate_state import (
     Copied,
@@ -118,12 +118,27 @@ def _grew_from(copy: Path, original: Path, value: str) -> bool:
     )
 
 
+def _is_same_entry(path: Path, other: Path) -> bool:
+    """Whether both names are of one file, folder or link, not just alike."""
+    try:
+        return os.path.samestat(path.lstat(), other.lstat())
+    except FileNotFoundError:
+        return False
+
+
 def _has_copy(part: _Part) -> bool:
-    """Whether the work account still has all of it. Needs _can_move."""
+    """Whether the work account still has all of it, apart from the original.
+
+    Needs _can_move.
+    """
+    if _is_same_entry(part.copy, part.source):
+        return False
     for name, value in part.hashes.items():
         copy, original = inside(part.copy, name), inside(part.source, name)
         if not os.path.lexists(original):
             original = inside(part.target, name)
+        if _is_same_entry(copy, original):
+            return False
         if not os.path.lexists(copy) or not _grew_from(copy, original, value):
             return False
     return True
@@ -188,6 +203,10 @@ def _usable(state_dir: Path) -> Manifest:
     if manifest.state == "staged":
         raise MigrationError(
             "a separation was interrupted. Go on with: cerberus migrate claude"
+        )
+    if "projects" in shared_again(manifest):
+        raise MigrationError(
+            "the history is not separate any more, so its originals may be the only copy"
         )
     return manifest
 

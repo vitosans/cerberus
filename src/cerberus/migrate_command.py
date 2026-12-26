@@ -16,11 +16,18 @@ from cerberus.migrate import Manifest, MigrationError, Plan, make_plan
 from cerberus.migrate_archive import waiting
 from cerberus.migrate_checks import refuse_while_claude_runs
 from cerberus.migrate_files import short
-from cerberus.migrate_places import is_found, unused_copies
+from cerberus.migrate_places import is_found, shared_again, unused_copies
 from cerberus.migrate_plan import find_accounts
 from cerberus.migrate_progress import Progress
 from cerberus.migrate_staging import refuse_foreign
-from cerberus.migrate_state import ITEMS, Copied, archive_folder, save, settled
+from cerberus.migrate_state import (
+    ITEMS,
+    Copied,
+    account_homes,
+    archive_folder,
+    save,
+    settled,
+)
 from cerberus.migrate_status import state_text
 from cerberus.migrate_texts import COMMAND, count_text
 from cerberus.migrate_undo import Review
@@ -110,6 +117,8 @@ def _choose_from_work(plan: Plan, work: Account) -> list[Session]:
 
 def _choose_sessions(plan: Plan, work: Account) -> tuple[Session, ...]:
     """The sessions to copy too, of those that are not plainly work."""
+    if plan.ask or plan.from_work or plan.unknown:
+        _print(texts.ONLY_NOW)
     question = f"Copy this session to {work.name}?"
     chosen = [
         session
@@ -237,6 +246,9 @@ def _separate(store: Store) -> int:
     if earlier and migrate.interrupted(earlier):
         return _finish(store, earlier)
     base = settled(earlier) if earlier else None
+    if base and shared_again(base):
+        _say_state(store)
+        return 1
     done = base.done if base else ()
     personal, work = accounts = find_accounts(store, base.work if base else None)
     refuse_foreign(store.state_folder, work.home)
@@ -346,11 +358,7 @@ def _undo(store: Store) -> int:
 
         def approve(review: Review) -> bool:
             with progress.paused():
-                shared = "plugins" if review.keeps_history else "folders"
-                return _ask(
-                    *texts.undo_lines(review),
-                    f"Share the personal {shared} with work again?",
-                )
+                return _ask(*texts.undo_lines(review), texts.undo_question(review))
 
         undone = migrate.undo(
             store.state_folder, approve, progress.tick, progress.report
@@ -358,7 +366,10 @@ def _undo(store: Store) -> int:
     if undone is None:
         _say_state(store)
         return 0
-    _say_changes(progress.changes)
+    if progress.changes:
+        _say_changes(progress.changes)
+    else:
+        say("Done. Nothing of Claude's was changed.")
     for folder in undone.folders:
         if not is_found(folder):  # that was said when it was moved
             say(f"The copies are kept in {short(folder)}.")
@@ -423,6 +434,8 @@ def _archive(store: Store) -> int:
         say("No originals are left to archive.")
         return 0
     _need_terminal()
+    if manifest := migrate.load(store.state_folder):
+        refuse_while_claude_runs(*account_homes(manifest))
     chosen = _choose_archived(waiting_now)
     if not chosen:
         say("Nothing was moved.")

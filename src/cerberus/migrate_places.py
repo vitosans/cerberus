@@ -102,6 +102,17 @@ def standing(manifest: Manifest) -> Manifest | None:
     return manifest
 
 
+def shared_again(manifest: Manifest) -> tuple[str, ...]:
+    """The separate parts that are the personal ones all the same, as somebody
+    linked one to the other since."""
+    return tuple(
+        item
+        for item in manifest.done
+        if os.path.realpath(manifest.work / item)
+        == os.path.realpath(manifest.personal / item)
+    )
+
+
 def unused_copies(work: Path, done: Sequence[str]) -> list[Path]:
     """Copies of parts that are not separate, left by a run that stopped."""
     folders = [staging_path(work, item) for item in ITEMS if item not in done]

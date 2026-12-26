@@ -6,7 +6,7 @@ from pathlib import Path
 from cerberus import migrate
 from cerberus.migrate_archive import waiting
 from cerberus.migrate_files import short
-from cerberus.migrate_places import standing, unused_copies
+from cerberus.migrate_places import shared_again, standing, unused_copies
 from cerberus.migrate_remove import kept_before
 from cerberus.migrate_staging import foreign
 from cerberus.migrate_state import ITEMS, Manifest, some
@@ -70,5 +70,10 @@ def state_text(store: Store) -> str:
         return (
             "Nothing was put in place: your Claude data is as it was."
             f"{_leftovers(manifest.work, store.state_folder)} To start again: {COMMAND}"
+        )
+    if shared := shared_again(base):
+        return (
+            "Separated before, but shared with the personal one again: "
+            f"{separate_text(shared)}. What to do: cerberus doctor"
         )
     return _separate_text(base, manifest.pending, store)
