@@ -11,6 +11,7 @@ import re
 import tempfile
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -148,6 +149,18 @@ def _account_to_json(account: Account) -> dict:
     }
 
 
+def _checked_entry(account: Account) -> dict:
+    """The account as it is stored. Raises StoreError if it is not a valid one."""
+    check_name(account.name)
+    entry = _account_to_json(account)
+    if not _valid_entry(account.name, entry):
+        raise StoreError(
+            f"invalid account {account.name!r}: check its tool, label, "
+            "home (an absolute path), extra arguments and identity"
+        )
+    return entry
+
+
 def _account_from_json(name: str, raw: dict) -> Account:
     return Account(
         name=name,
@@ -203,32 +216,103 @@ class Store:
         return {name: _account_from_json(name, raw[name]) for name in raw}
 
     def save_account(self, account: Account) -> None:
-        check_name(account.name)
-        entry = _account_to_json(account)
-        if not _valid_entry(account.name, entry):
-            raise StoreError(
-                f"invalid account {account.name!r}: check its tool, label, "
-                "home (an absolute path), extra arguments and identity"
-            )
+        entry = _checked_entry(account)
         with self._locked():
-            data = self._read_accounts()
-            accounts = {**data["accounts"], account.name: entry}
-            write_private(self._accounts_file, {**data, "accounts": accounts})
+            self._write_entries({account.name: entry})
+
+    def _write_entries(self, entries: dict[str, dict], **others: str) -> None:
+        """Under the lock: add or replace accounts, and set other keys."""
+        data = self._read_accounts()
+        accounts = {**data["accounts"], **entries}
+        write_private(self._accounts_file, {**data, "accounts": accounts, **others})
+
+    def add_account(self, account: Account, check: Callable[[], object]) -> bool:
+        """Save a new account and label its login. True if it is the first one,
+        which becomes the default.
+
+        check runs under the lock and raises if the account may not be added.
+        It may read the store, but not change it.
+        """
+        entry = _checked_entry(account)
+        with self._locked():
+            check()
+            first = not self._read_accounts()["accounts"]
+            if account.identity is not None:
+                self._write_identity(account.tool, account.identity, account.label)
+            others = {"default": account.name} if first else {}
+            self._write_entries({account.name: entry}, **others)
+        return first
+
+    def replace_account(self, old: Account, new: Account) -> bool:
+        """Save new over old. False, changing nothing, if old is out of date."""
+        entry = _checked_entry(new)
+        with self._locked():
+            if self.accounts().get(old.name) != old:
+                return False
+            self._write_entries({old.name: entry})
+        return True
+
+    def record_login(self, account: Account, identity: str) -> bool:
+        """Record an account's first login, labelling it if it has no label yet.
+
+        False, changing nothing, if the account is out of date or the login is
+        known under another label.
+        """
+        entry = _checked_entry(replace(account, identity=identity))
+        with self._locked():
+            known = self.identity_label(account.tool, identity)
+            if known not in (Label.UNKNOWN, account.label):
+                return False
+            if self.accounts().get(account.name) != account:
+                return False
+            if known is not account.label:
+                self._write_identity(account.tool, identity, account.label)
+            self._write_entries({account.name: entry})
+        return True
+
+    def label_login(
+        self, tool: Tool, identity: str, label: Label, account: Account | None = None
+    ) -> list[str]:
+        """Label a login and every account recorded with it. Returns their names.
+
+        With an account, the login is recorded on it too, unless it is out of
+        date, when nothing is changed.
+        """
+        _check_identity(identity)
+        with self._locked():
+            accounts = self.accounts()
+            if account and accounts.get(account.name) != account:
+                raise StoreError(f"account {account.name} changed meanwhile: try again")
+            owned = [
+                replace(found, label=label, identity=identity)
+                for found in accounts.values()
+                if found == account
+                or (found.tool is tool and found.identity == identity)
+            ]
+            self._write_identity(tool, identity, label)
+            if not owned:
+                return []
+            try:
+                self._write_entries({a.name: _checked_entry(a) for a in owned})
+            except StoreError as error:
+                raise StoreError(
+                    f"the login is now labelled {label}, but no account was "
+                    f"changed, so try again: {error}"
+                ) from error
+        return [found.name for found in owned]
 
     def remove_account(self, name: str) -> None:
+        """Its pins stay, so that no other account is used in those folders."""
         with self._locked():
             data = self._read_accounts()
-            pins = self._read_pins()
             consents = self._read_consents()
             if name not in data["accounts"]:
                 raise StoreError(f"no account named {name!r}")
             kept_consents = [c for c in consents["consents"] if c[1] != name]
-            kept_pins = {f: n for f, n in pins["pins"].items() if n != name}
             accounts = {n: a for n, a in data["accounts"].items() if n != name}
             default = None if data["default"] == name else data["default"]
             # The account goes last: if a write fails, removal can be retried.
             write_private(self._consents_file, {**consents, "consents": kept_consents})
-            write_private(self._pins_file, {**pins, "pins": kept_pins})
             write_private(
                 self._accounts_file,
                 {**data, "accounts": accounts, "default": default},
@@ -268,6 +352,10 @@ class Store:
                 return candidate, pins[str(candidate)]
         return None
 
+    def folders_pinned_to(self, name: str) -> list[Path]:
+        pins = self._read_pins()["pins"]
+        return sorted(Path(folder) for folder, pinned in pins.items() if pinned == name)
+
     def _read_identities(self) -> dict:
         return _read(self._identities_file, {"labels": {}}, _valid_identities)
 
@@ -282,10 +370,14 @@ class Store:
     def set_identity_label(self, tool: Tool, identity: str, label: Label) -> None:
         _check_identity(identity)
         with self._locked():
-            data = self._read_identities()
-            known = data["labels"].get(tool.value, {})
-            labels = {**data["labels"], tool.value: {**known, identity: label.value}}
-            write_private(self._identities_file, {**data, "labels": labels})
+            self._write_identity(tool, identity, label)
+
+    def _write_identity(self, tool: Tool, identity: str, label: Label) -> None:
+        """Under the lock."""
+        data = self._read_identities()
+        known = data["labels"].get(tool.value, {})
+        labels = {**data["labels"], tool.value: {**known, identity: label.value}}
+        write_private(self._identities_file, {**data, "labels": labels})
 
     def _read_consents(self) -> dict:
         return _read(self._consents_file, {"consents": []}, _valid_consents)

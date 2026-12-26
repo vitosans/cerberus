@@ -98,7 +98,7 @@ def test_unpin_says_whether_there_was_a_pin(store, tmp_path):
     assert store.pin_for(tmp_path) is None
 
 
-def test_removing_account_drops_pins_and_default(store, home, account):
+def test_removing_account_drops_default_but_keeps_pins(store, home, account):
     other = replace(account, name="other")
     store.save_account(account)
     store.save_account(other)
@@ -110,8 +110,47 @@ def test_removing_account_drops_pins_and_default(store, home, account):
     store.remove_account(account.name)
     assert store.accounts() == {"other": other}
     assert store.default() is None
-    assert store.pin_for(home / "a") is None
+    assert store.pin_for(home / "a") == ((home / "a").resolve(), account.name)
     assert store.pin_for(home / "b") == ((home / "b").resolve(), "other")
+    assert store.folders_pinned_to(account.name) == [(home / "a").resolve()]
+
+
+def test_labelling_a_login_reaches_its_accounts_under_one_lock(
+    store, account, monkeypatch
+):
+    twin = replace(account, name="twin")
+    stranger = replace(account, name="stranger", identity="id-9")
+    for saved in (account, twin, stranger):
+        store.save_account(saved)
+    locks, real = [], Store._locked
+    monkeypatch.setattr(Store, "_locked", lambda self: locks.append(1) or real(self))
+    changed = store.label_login(Tool.CLAUDE, "id-1", Label.PERSONAL)
+    assert changed == [account.name, "twin"] and len(locks) == 1
+    assert store.identity_label(Tool.CLAUDE, "id-1") is Label.PERSONAL
+    labels = {name: a.label for name, a in store.accounts().items()}
+    assert labels["twin"] is labels[account.name] is Label.PERSONAL
+    assert labels["stranger"] is Label.WORK
+
+
+def test_a_login_is_recorded_only_on_an_unchanged_account(store, account):
+    new = replace(account, identity=None)
+    store.save_account(replace(new, label=Label.PERSONAL))
+    assert not store.record_login(new, "id-7")
+    assert store.accounts()[new.name].identity is None
+    assert store.identity_label(Tool.CLAUDE, "id-7") is Label.UNKNOWN
+    store.save_account(new)
+    assert store.record_login(new, "id-7")
+    assert store.accounts()[new.name] == replace(new, identity="id-7")
+    assert store.identity_label(Tool.CLAUDE, "id-7") is Label.WORK
+
+
+def test_a_login_known_under_another_label_is_not_recorded(store, account):
+    new = replace(account, identity=None)
+    store.save_account(new)
+    store.set_identity_label(Tool.CLAUDE, "id-7", Label.PERSONAL)
+    assert not store.record_login(new, "id-7")
+    assert store.accounts()[new.name] == new
+    assert store.identity_label(Tool.CLAUDE, "id-7") is Label.PERSONAL
 
 
 def test_removing_unknown_account_is_an_error(store):
@@ -200,7 +239,7 @@ _USES = {
         lambda s, home: s.pin_for(home),
         lambda s, home: s.pin(home, "a"),
         lambda s, home: s.unpin(home),
-        lambda s, home: s.remove_account("a"),
+        lambda s, home: s.folders_pinned_to("a"),
     ),
     _CONSENTS: (
         lambda s, home: s.has_consent("s1", _ACCOUNT),

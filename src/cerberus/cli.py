@@ -15,6 +15,7 @@ from cerberus.account_commands import (
     CommandError,
     find_account,
     recognise,
+    replace_missing,
 )
 from cerberus.adapters import NoAdapter
 from cerberus.launch import ToolMissing, start
@@ -54,7 +55,7 @@ def resolve_account(store: Store, name: str | None, cwd: Path) -> tuple[Account,
         if pinned not in accounts:
             raise CommandError(
                 f"{folder} is pinned to {pinned}, which does not exist. "
-                "There, use: cerberus pin ACCOUNT, or cerberus pin --clear"
+                f"{replace_missing(pinned)}"
             )
         return accounts[pinned], f"pinned at {folder}"
     default = store.default()

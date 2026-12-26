@@ -5,6 +5,7 @@ import stat
 import subprocess
 import sys
 import time
+from dataclasses import replace
 
 import pytest
 from fakes import (
@@ -18,10 +19,12 @@ from fakes import (
 )
 
 from cerberus import account_commands, cli, launch
+from cerberus import store as store_module
 from cerberus.adapters import ADAPTERS
-from cerberus.adapters.claude import project_dir_name
+from cerberus.adapters.claude import ClaudeAdapter, project_dir_name
 from cerberus.cli import main, resolve_account
 from cerberus.models import Account, Label, Tool, Usage, Window
+from cerberus.store import StoreError
 
 WORK_ID = "aaaaaaaa-work-0000"
 HOME_ID = "bbbbbbbb-home-0000"
@@ -167,6 +170,30 @@ def calls(home, name="claude"):
     return [json.loads(line)["args"] for line in log.read_text().splitlines()]
 
 
+def fail_writing(monkeypatch, name):
+    real = store_module.write_private
+
+    def failing(path, data):
+        if path.name == name:
+            raise StoreError(f"cannot write {path}: disk full")
+        real(path, data)
+
+    monkeypatch.setattr(store_module, "write_private", failing)
+
+
+def meanwhile(monkeypatch, change):
+    """Another Cerberus makes a change right after the login was first read."""
+    real, pending = ClaudeAdapter.identity, [change]
+
+    def identity(self, account):
+        found = real(self, account)
+        if pending:
+            pending.pop()()
+        return found
+
+    monkeypatch.setattr(ClaudeAdapter, "identity", identity)
+
+
 def one_error_line(capsys):
     error = capsys.readouterr().err
     assert error.count("\n") == 1 and "Traceback" not in error
@@ -294,6 +321,17 @@ def test_continue_resumes_latest_in_this_folder(work, folder, home, started):
     claude_session(work, home / "other", "else", WORK_ID)
     assert main(["continue", "--", "-x"]) == 0
     assert started.argv == ["claude", "--resume", "new", "-x"]
+
+
+def test_continue_never_resumes_a_folder_with_a_colliding_name(
+    work, home, monkeypatch, started
+):
+    here, other = home / "a" / "b-c", home / "a" / "b" / "c"
+    here.mkdir(parents=True)
+    monkeypatch.chdir(here)
+    claude_session(work, other, "theirs", WORK_ID)
+    assert main(["continue"]) == 0
+    assert started.argv == ["claude"]
 
 
 def test_continue_starts_new_when_there_is_none(work, started, capsys):
@@ -444,6 +482,18 @@ def test_changed_identity_is_unlabelled_until_relabelled(
     assert started.argv == ["claude", "--resume", "s1"]
 
 
+def test_first_seen_login_does_not_undo_a_change_made_meanwhile(
+    store, home, monkeypatch
+):
+    late = add(store, "late", label=Label.PERSONAL, home=home / ".claude-late")
+    sign_in(late.home, NEW_ID)
+    meanwhile(monkeypatch, lambda: store.save_account(replace(late, label=Label.WORK)))
+    assert main(["run", "late"]) == 0
+    expected = replace(late, label=Label.WORK, identity=NEW_ID)
+    assert store.accounts()["late"] == expected
+    assert store.identity_label(Tool.CLAUDE, NEW_ID) is Label.WORK
+
+
 # account add
 
 
@@ -591,6 +641,25 @@ def test_symlinked_home_is_stored_as_given(store, home):
     assert store.accounts()["new"].home == home / ".claude"
 
 
+@pytest.mark.parametrize("clash", ["name", "home"])
+def test_add_checks_again_before_saving(store, home, monkeypatch, clash, capsys):
+    sign_in(home / ".claude", NEW_ID)
+    other = Account("other", Tool.CLAUDE, Label.PERSONAL, home / ".claude")
+    if clash == "name":
+        other = replace(other, name="new", home=home / ".claude-b")
+    meanwhile(monkeypatch, lambda: store.save_account(other))
+    assert main(ADD) == 1
+    assert "already" in one_error_line(capsys)
+    assert store.accounts() == {other.name: other}
+    assert store.identity_label(Tool.CLAUDE, NEW_ID) is Label.UNKNOWN
+
+
+def test_add_refuses_a_home_of_an_unknown_user(store, home, folder, capsys):
+    assert main([*ADD, "--home", "~no-such-user/.claude"]) == 2
+    assert "~no-such-user" in one_error_line(capsys)
+    assert store.accounts() == {} and list(folder.iterdir()) == []
+
+
 def test_second_agy_account_is_refused(store, home, capsys):
     agy = ["account", "add", "agy", "--tool", "agy", "--label", "personal"]
     assert main([*agy, "--home", "~/.agy-b"]) == 1
@@ -632,10 +701,48 @@ def test_label_is_refused_when_the_login_cannot_be_read(store, work, capsys):
     assert store.identity_label(Tool.CLAUDE, WORK_ID) is Label.WORK
 
 
-def test_label_without_any_login_to_read_labels_the_account(store, home):
+def test_label_of_an_agy_account_covers_its_conversations(store, home, work, capsys):
     add(store, "agy", Tool.AGY, home=home / ".gemini" / "antigravity-cli")
     assert main(["account", "label", "agy", "personal"]) == 0
     assert store.accounts()["agy"].label is Label.PERSONAL
+    note = "past agy conversations now count as personal too"
+    assert note in capsys.readouterr().out
+    assert main(["account", "label", work.name, "personal"]) == 0
+    assert "agy" not in capsys.readouterr().out
+
+
+def test_failed_login_label_leaves_the_account_alone(store, work, monkeypatch, capsys):
+    sign_in(work.home, NEW_ID)
+    fail_writing(monkeypatch, "identities.json")
+    assert main(["account", "label", work.name, "personal"]) == 1
+    one_error_line(capsys)
+    assert store.accounts()[work.name] == work
+
+
+@pytest.mark.parametrize(
+    "target", [["claude-work"], ["--identity", "claude:" + WORK_ID]]
+)
+def test_failed_account_write_says_what_changed(
+    store, work, monkeypatch, capsys, target
+):
+    fail_writing(monkeypatch, "accounts.json")
+    assert main(["account", "label", *target, "personal"]) == 1
+    error = one_error_line(capsys)
+    assert "login is now labelled personal" in error
+    assert "no account was changed" in error
+    assert store.identity_label(Tool.CLAUDE, WORK_ID) is Label.PERSONAL
+    assert store.accounts()[work.name] == work
+
+
+def test_label_is_refused_if_the_account_changed_meanwhile(
+    store, work, monkeypatch, capsys
+):
+    changed = replace(work, extra_args=("--x",))
+    meanwhile(monkeypatch, lambda: store.save_account(changed))
+    assert main(["account", "label", work.name, "personal"]) == 1
+    assert "changed" in one_error_line(capsys)
+    assert store.accounts()[work.name] == changed
+    assert store.identity_label(Tool.CLAUDE, WORK_ID) is Label.WORK
 
 
 def test_label_of_a_missing_account_is_an_error(work, capsys):
@@ -668,6 +775,15 @@ def test_ambiguous_short_identity_is_refused(store, capsys):
     assert main(argv) == 1
     one_error_line(capsys)
     assert store.identity_label(Tool.CLAUDE, "aaaaaaaa-1") is Label.WORK
+
+
+@pytest.mark.parametrize("given", ["aaaaaaa", "x", NEW_ID[:7]])
+def test_identity_under_8_characters_is_refused(store, work, given, capsys):
+    before = store.identities(Tool.CLAUDE)
+    argv = ["account", "label", "--identity", f"claude:{given}", "personal"]
+    assert main(argv) == 2
+    assert "8 characters" in one_error_line(capsys)
+    assert store.identities(Tool.CLAUDE) == before
 
 
 # account list, default, remove
@@ -721,6 +837,35 @@ def test_remove_keeps_the_tools_folder(store, work, capsys):
     assert store.accounts() == {}
     assert main(["account", "remove", work.name]) == 1
     one_error_line(capsys)
+
+
+def test_removed_account_leaves_its_pins_as_errors(
+    store, work, personal, folder, home, capsys, started
+):
+    store.pin(folder, personal.name)
+    store.pin(home / "other", personal.name)
+    store.pin(home / "third", work.name)
+    assert main(["account", "remove", personal.name]) == 0
+    output = capsys.readouterr().out
+    assert str(folder) in output and str(home / "other") in output
+    assert str(home / "third") not in output
+    assert "with that name again" in output and "cerberus pin --clear" in output
+    # Never the default instead.
+    assert main(["run"]) == 1
+    error = one_error_line(capsys)
+    assert "with that name again" in error and "cerberus pin --clear" in error
+    assert started.calls == []
+    assert main(["pin", "--clear"]) == 0
+    assert store.pin_for(folder) is None
+    assert main(["run"]) == 0
+
+
+def test_remove_needs_readable_pins_to_warn_about(store, work, home, capsys):
+    store.pin(home, work.name)
+    (home / ".local/state/cerberus/pins.json").write_text("{")
+    assert main(["account", "remove", work.name]) == 1
+    assert "pins.json" in one_error_line(capsys)
+    assert store.accounts() == {work.name: work}
 
 
 # pin

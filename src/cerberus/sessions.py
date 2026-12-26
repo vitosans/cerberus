@@ -7,7 +7,7 @@ from pathlib import Path
 
 from cerberus.adapters import adapter_for
 from cerberus.adapters.agy import AgyAdapter, Conversation
-from cerberus.adapters.claude import prompt_history_ids
+from cerberus.adapters.claude import prompt_history_ids, shares_folder_name
 from cerberus.models import Account, Label, Session, Tool
 from cerberus.policy import content_label
 from cerberus.store import Store, StoreError, write_private
@@ -135,6 +135,13 @@ def _read(tool: Tool, path: Path, row: Conversation | None) -> Session | None:
     return adapter.read_session(path)
 
 
+def _is_elsewhere(session: Session, cwd: Path | None) -> bool:
+    """Whether it is only listed because its folder's name collides with cwd's."""
+    if cwd is None or session.tool is not Tool.CLAUDE:
+        return False
+    return shares_folder_name(session.cwd, cwd)
+
+
 class SessionIndex:
     """Reads sessions through a private cache. Labels are always worked out anew."""
 
@@ -160,7 +167,7 @@ class SessionIndex:
                 continue  # not cached, so it is tried again next time
             if row is None or row.updated is not None:
                 entries[str(path)] = entry
-            if entry.session:
+            if entry.session and not _is_elsewhere(entry.session, cwd):
                 sessions.append(entry.session)
         if cwd is None:
             for name in _gone(entries, account):

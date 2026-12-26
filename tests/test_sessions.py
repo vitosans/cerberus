@@ -615,3 +615,50 @@ def test_never_opens_login_files(index, accounts, repo, monkeypatch):
 
     assert {"s1.jsonl", "c1.jsonl", "transcript.jsonl"} <= set(seen)
     assert not names & set(seen)
+
+
+def _colliding(home):
+    """Three folders to which Claude gives one name."""
+    return [home / "a" / "b-c", home / "a" / "b" / "c", home / "a" / "b_c"]
+
+
+def test_list_drops_sessions_of_a_folder_with_a_colliding_name(index, accounts, home):
+    asked, *others = _colliding(home)
+    _claude(accounts["work"], asked, "mine", mtime=1000)
+    for other in others:
+        _claude(accounts["work"], other, other.name, mtime=2000)
+
+    assert [s.id for s in index.list(accounts["work"], asked)] == ["mine"]
+    assert [s.id for s in index.list(accounts["work"], others[0])] == ["c"]
+    assert len(index.list(accounts["work"])) == 3
+
+
+def test_latest_elsewhere_drops_colliding_names_too(index, accounts, home):
+    asked, *others = _colliding(home)
+    for other in others:
+        _claude(accounts["personal"], other, other.name, mtime=2000)
+    assert index.latest_elsewhere(asked, accounts["work"], 0) is None
+
+    _claude(accounts["personal"], asked, "theirs", mtime=1000)
+    _, session = index.latest_elsewhere(asked, accounts["work"], 0)
+    assert session.id == "theirs"
+
+
+def test_sessions_that_moved_or_name_no_folder_are_kept(index, accounts, repo, home):
+    folder = accounts["work"].home / "projects" / project_dir_name(repo)
+    said = {"type": "user", "message": {"content": "Hi"}}
+    write_records(folder / "nowhere.jsonl", said)
+    write_records(folder / "moved.jsonl", {**said, "cwd": str(home / "old-place")})
+
+    found = {session.id for session in index.list(accounts["work"], repo)}
+    assert found == {"nowhere", "moved"}
+
+
+def test_a_link_to_the_folder_is_not_another_folder(index, accounts, home):
+    real, link, _ = _colliding(home)
+    real.mkdir(parents=True)
+    link.parent.mkdir()
+    link.symlink_to(real)
+    _claude(accounts["work"], link, "s1")
+
+    assert [s.id for s in index.list(accounts["work"], real)] == ["s1"]

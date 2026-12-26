@@ -30,7 +30,7 @@ _ONE_AGY = (
     "Only one agy account is supported, in its default folder: users have "
     "reported suspensions after switching between agy accounts."
 )
-_ID_SHOWN = 8
+_ID_SHOWN = 8  # and the fewest that --identity accepts
 
 
 class CommandError(Exception):
@@ -39,6 +39,14 @@ class CommandError(Exception):
     def __init__(self, message: str, code: int = 1):
         super().__init__(message)
         self.code = code
+
+
+def replace_missing(name: str) -> str:
+    """How to make a folder pinned to a missing account usable again."""
+    return (
+        f"Add an account with that name again ({name}), or use "
+        "cerberus pin --clear in the folder."
+    )
 
 
 def find_account(store: Store, name: str) -> Account:
@@ -59,23 +67,16 @@ def recognise(account: Account, store: Store) -> Account:
     if not identity or identity == account.identity:
         return account
     if account.identity is None:
-        known = store.identity_label(account.tool, identity)
-        if known in (Label.UNKNOWN, account.label):
-            return _save_with_login(store, account, identity)
+        if store.record_login(account, identity):
+            return replace(account, identity=identity)
+        stored = find_account(store, account.name)
+        if stored != account:  # changed meanwhile, so start again from that
+            return recognise(stored, store)
     warn(
         f"A different login was found in {account.name}. To label it: "
         f"cerberus account label {account.name} work|personal"
     )
     return account
-
-
-def _save_with_login(store: Store, account: Account, identity: str | None) -> Account:
-    """The login first: if the account then fails to save, it can be retried."""
-    saved = replace(account, identity=identity)
-    if identity and store.identity_label(account.tool, identity) is not account.label:
-        store.set_identity_label(account.tool, identity, account.label)
-    store.save_account(saved)
-    return saved
 
 
 def _home(given: str | None, tool: Tool) -> Path:
@@ -84,8 +85,11 @@ def _home(given: str | None, tool: Tool) -> Path:
         return Path.home() / _DEFAULT_HOMES[tool]
     if not given:
         raise CommandError("--home needs a folder.", 2)
+    expanded = os.path.expanduser(given)
+    if expanded.startswith("~"):
+        raise CommandError(f"--home {given}: there is no such user.", 2)
     try:
-        return Path(os.path.abspath(os.path.expanduser(given)))
+        return Path(os.path.abspath(expanded))
     except OSError as error:
         raise CommandError(f"cannot use --home: {error}") from error
 
@@ -122,21 +126,19 @@ def _sign_in(adapter: Adapter, account: Account, make_home: bool) -> None:
         raise CommandError(f"{adapter.binary} is not signed in. Nothing was saved.")
 
 
-def _new_login(adapter: Adapter, account: Account, store: Store) -> str | None:
-    """Who is signed in, if the account's label may be given to them."""
-    identity = adapter.identity(account)
-    if identity == "":
+def _check_login(account: Account, store: Store) -> None:
+    """Refuse a login that is unreadable or known under another label."""
+    if account.identity == "":
         raise CommandError("The login cannot be read. Nothing was saved.")
-    if identity is None:
-        return None
-    known = store.identity_label(account.tool, identity)
+    if account.identity is None:
+        return
+    known = store.identity_label(account.tool, account.identity)
     if known not in (Label.UNKNOWN, account.label):
         raise CommandError(
             f"This login is already labelled {known}. Nothing was saved. "
             "To change its label: cerberus account label --identity "
-            f"{account.tool}:{identity[:_ID_SHOWN]} {account.label}"
+            f"{account.tool}:{account.identity[:_ID_SHOWN]} {account.label}"
         )
-    return identity
 
 
 def add(args: argparse.Namespace, store: Store) -> int:
@@ -146,11 +148,17 @@ def add(args: argparse.Namespace, store: Store) -> int:
     _check_new(account, store)
     adapter = adapter_for(tool)
     _sign_in(adapter, account, make_home=args.home is not None)
-    first = not store.accounts()
-    _save_with_login(store, account, _new_login(adapter, account, store))
+    signed_in = replace(account, identity=adapter.identity(account))
+    _check_login(signed_in, store)
+
+    def check() -> None:
+        """Again, as signing in can take minutes."""
+        _check_new(signed_in, store)
+        _check_login(signed_in, store)
+
+    first = store.add_account(signed_in, check)
     say(f"Added {account.name} ({tool}, {account.label}) in {home}.")
     if first:
-        store.set_default(account.name)
         say(f"{account.name} is now the default account.")
     return 0
 
@@ -194,6 +202,7 @@ def set_default(args: argparse.Namespace, store: Store) -> int:
 def remove(args: argparse.Namespace, store: Store) -> int:
     account = find_account(store, args.name)
     was_default = store.default() == account.name
+    pinned = store.folders_pinned_to(account.name)
     store.remove_account(account.name)
     say(
         f"Removed {account.name} from Cerberus. Its {account.tool} folder and "
@@ -201,20 +210,10 @@ def remove(args: argparse.Namespace, store: Store) -> int:
     )
     if was_default:
         say("There is no default account now.")
+    if pinned:
+        say(f"Still pinned to {account.name}: {', '.join(map(str, pinned))}.")
+        say(replace_missing(account.name))
     return 0
-
-
-def _label_login(store: Store, tool: Tool, identity: str, label: Label) -> list[str]:
-    """Label a login and every account recorded with it. Returns their names."""
-    store.set_identity_label(tool, identity, label)
-    owned = [
-        account
-        for account in store.accounts().values()
-        if account.tool is tool and account.identity == identity
-    ]
-    for account in owned:
-        store.save_account(replace(account, label=label))
-    return [account.name for account in owned]
 
 
 def _label_account(store: Store, name: str, label: Label) -> int:
@@ -225,11 +224,14 @@ def _label_account(store: Store, name: str, label: Label) -> int:
             f"The login of {name} cannot be read, so nothing was changed. "
             f"Sign in with {account.tool} first."
         )
-    store.save_account(replace(account, label=label, identity=identity))
     changed = [name]
     if identity:
-        changed = _label_login(store, account.tool, identity, label)
+        changed = store.label_login(account.tool, identity, label, account)
+    elif not store.replace_account(account, replace(account, label=label)):
+        raise CommandError(f"Account {name} changed meanwhile: try again.")
     say(f"Labelled {label}: {', '.join(changed)}.")
+    if account.tool is Tool.AGY:
+        say(f"agy names no login, so past agy conversations now count as {label} too.")
     return 0
 
 
@@ -237,12 +239,9 @@ def _full_identity(store: Store, tool: Tool, given: str) -> tuple[str, bool]:
     """The known login that given names, or starts, and whether there is one."""
     recorded = {a.identity for a in store.accounts().values() if a.tool is tool}
     known = store.identities(tool) | (recorded - {None})
-    if given in known:
-        return given, True
-    long_enough = len(given) >= _ID_SHOWN
-    found = [k for k in known if long_enough and k.startswith(given)]
+    found = [k for k in known if k.startswith(given)]
     if len(found) > 1:
-        raise CommandError("More than one login starts like that. Give its full ID.")
+        raise CommandError("More than one login starts like that. Give more of its ID.")
     return (found[0], True) if found else (given, False)
 
 
@@ -251,9 +250,13 @@ def _label_identity(store: Store, value: str, label: Label) -> int:
     given = given.strip()
     if name not in list(Tool) or not given:
         raise CommandError("--identity needs TOOL:ID, such as claude:1234abcd", 2)
+    if len(given) < _ID_SHOWN:
+        raise CommandError(
+            f"--identity needs at least {_ID_SHOWN} characters of ID.", 2
+        )
     tool = Tool(name)
     identity, known = _full_identity(store, tool, given)
-    changed = _label_login(store, tool, identity, label)
+    changed = store.label_login(tool, identity, label)
     note = "" if known else " (not seen before)"
     say(f"Labelled {tool} login {identity[:_ID_SHOWN]} as {label}{note}.")
     if changed:

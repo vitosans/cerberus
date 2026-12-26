@@ -16,6 +16,7 @@ from cerberus.adapters.base import (
     folder_entries,
     is_typed,
     parse_record,
+    resolved,
     succeeds,
     text_value,
     title_line,
@@ -63,6 +64,17 @@ def state_file(account: Account) -> Path:
 
 def project_dir_name(cwd: Path) -> str:
     return re.sub(r"[^A-Za-z0-9]", "-", str(cwd))
+
+
+def shares_folder_name(recorded: Path | None, cwd: Path) -> bool:
+    """Whether these are two folders that Claude keeps under one name.
+
+    Another name means the project was moved or continued elsewhere, which
+    Claude still resumes from here.
+    """
+    if recorded is None or resolved(recorded) == resolved(cwd):
+        return False
+    return project_dir_name(recorded) == project_dir_name(cwd)
 
 
 def _history_line_ids(line: bytes) -> set[str]:
