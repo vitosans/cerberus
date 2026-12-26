@@ -8,6 +8,7 @@ import json
 import os
 import re
 import sqlite3
+import time
 from collections.abc import Iterable
 from contextlib import closing
 from dataclasses import dataclass, replace
@@ -17,12 +18,22 @@ from urllib.parse import quote, unquote
 
 from cerberus.adapters.base import (
     Transcript,
+    build_env,
     folder_entries,
+    parse_record,
     resolved,
     succeeds,
     title_line,
 )
-from cerberus.models import Account, Session, Tool, Usage
+from cerberus.adapters.query import (
+    USAGE_TIMEOUT,
+    UsageError,
+    number,
+    percent,
+    reset_text,
+    run_tool,
+)
+from cerberus.models import Account, Session, Tool, Usage, Window
 
 _LOCK_WAIT = 1.0  # seconds
 _QUERY = (
@@ -123,6 +134,36 @@ def _typed(content: object) -> str | None:
     return wrapped[1] if wrapped else content
 
 
+def _items(holder: object, key: str) -> list[dict]:
+    """The objects in holder[key], if there are any."""
+    found = holder.get(key) if isinstance(holder, dict) else None
+    if not isinstance(found, list):
+        return []
+    return [item for item in found if isinstance(item, dict)]
+
+
+def _window(group: object, bucket: dict) -> Window | None:
+    left, kind = number(bucket.get("remaining_fraction")), bucket.get("window")
+    if left is None or not isinstance(kind, str):
+        return None
+    name = f"{group} {kind}" if isinstance(group, str) else kind
+    reset = _timestamp(bucket.get("reset_time"))
+    resets = None if reset is None else reset_text(reset)
+    return Window(name, percent(round(left * 100, 6)), resets)
+
+
+def parse_agy(payload: dict) -> tuple[Window, ...]:
+    """The limits in what `agy usage --json` printed."""
+    command = payload.get("command")
+    data = command.get("data") if isinstance(command, dict) else None
+    windows = (
+        _window(group.get("name"), bucket)
+        for group in _items(data, "groups")
+        for bucket in _items(group, "buckets")
+    )
+    return tuple(window for window in windows if window)
+
+
 class _AgyTranscript(Transcript):
     user_tag = b'"USER_INPUT"'
 
@@ -191,5 +232,16 @@ class AgyAdapter:
             return session
         return replace(session, updated=row.updated)
 
-    def usage(self, account: Account) -> Usage:
-        raise NotImplementedError("agy usage is not read yet")
+    def usage(self, account: Account, timeout: float = USAGE_TIMEOUT) -> Usage:
+        env, _ = build_env(self, account, os.environ)
+        try:
+            output = run_tool((self.binary, "usage", "--json"), env, timeout)
+            answer = parse_record(output)
+            if answer is None:
+                raise UsageError("could not read agy's answer")
+            windows = parse_agy(answer)
+            if not windows:
+                raise UsageError("no limits in agy's answer")
+        except UsageError as error:
+            return Usage(error=str(error))
+        return Usage(windows, measured_at=time.time())

@@ -60,8 +60,6 @@ def test_arguments_and_scrubbed_variables(adapter, codex):
         "CODEX_API_KEY",
         "OPENAI_BASE_URL",
     }
-    with pytest.raises(NotImplementedError):
-        adapter.usage(codex)
 
 
 @pytest.mark.parametrize(("code", "expected"), [(0, True), (1, False)])

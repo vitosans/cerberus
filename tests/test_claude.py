@@ -81,8 +81,6 @@ def test_login_and_resume_args(adapter, account):
     assert adapter.tool is Tool.CLAUDE
     assert adapter.login_args() == ("auth", "login")
     assert adapter.resume_args("abc") == ("--resume", "abc")
-    with pytest.raises(NotImplementedError):
-        adapter.usage(account)
 
 
 def test_identity_is_read_again_on_every_call(adapter, account):

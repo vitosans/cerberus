@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
+from cerberus.adapters.query import USAGE_TIMEOUT
 from cerberus.models import Account, Label, Session, Tool, Usage
 
 BRIEF_MARKER = re.compile(
@@ -223,7 +224,9 @@ class Adapter(Protocol):
         """
         ...
 
-    def usage(self, account: Account) -> Usage: ...
+    def usage(self, account: Account, timeout: float = USAGE_TIMEOUT) -> Usage:
+        """What the account has left. A failure is in Usage.error."""
+        ...
 
 
 def build_env(

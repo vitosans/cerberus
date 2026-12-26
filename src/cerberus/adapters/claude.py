@@ -6,11 +6,13 @@ folder are looked at, never a login file, and nothing is written.
 
 import os
 import re
+import time
 from collections.abc import Iterable
 from pathlib import Path
 
 from cerberus.adapters.base import (
     Transcript,
+    build_env,
     folder_entries,
     is_typed,
     parse_record,
@@ -18,9 +20,29 @@ from cerberus.adapters.base import (
     text_value,
     title_line,
 )
-from cerberus.models import Account, Session, Tool, Usage
+from cerberus.adapters.query import (
+    USAGE_TIMEOUT,
+    UsageError,
+    number,
+    percent,
+    run_tool,
+)
+from cerberus.models import Account, Session, Tool, Usage, Window
 
 _PROC = Path("/proc")
+_USAGE_ARGS = (
+    "-p",
+    "/usage",
+    "--output-format",
+    "json",
+    "--no-session-persistence",
+)
+_LIMIT_LINE = re.compile(
+    r"^Current (?P<name>session|week \([^)\n]*\)): (?P<used>\S+)% used"
+    r"(?P<rest>[^\n]*)$",
+    re.MULTILINE,
+)
+_RESETS = re.compile(r"· resets (.+?)\s*$")
 # Not crossing a brace, so that an ID cut off by the next record ends there.
 _HISTORY_ID = re.compile(rb'"sessionId"\s*:\s*"([^"\\{},\s]+)')
 
@@ -139,6 +161,34 @@ def _user_text(record: dict) -> str | None:
     return "\n".join(text for text in texts if is_typed(text)) or None
 
 
+def parse_claude(text: str) -> tuple[Window, ...]:
+    """The limits in what /usage printed. Lines without a number are left out."""
+    windows = []
+    for line in _LIMIT_LINE.finditer(text):
+        try:
+            used = number(float(line["used"]))
+        except ValueError:
+            continue
+        if used is None:
+            continue
+        resets = _RESETS.search(line["rest"])
+        left = percent(100 - used)
+        windows.append(Window(line["name"], left, resets and resets[1]))
+    return tuple(windows)
+
+
+def _usage_windows(output: bytes) -> tuple[Window, ...]:
+    answer = parse_record(output)
+    if answer is None or not isinstance(answer.get("result"), str):
+        raise UsageError("could not read claude's answer")
+    if answer.get("is_error") is not False:
+        raise UsageError("claude reported an error")
+    windows = parse_claude(answer["result"])
+    if not windows:
+        raise UsageError("no limits in claude's answer")
+    return windows
+
+
 class _ClaudeTranscript(Transcript):
     owner_tag = b'"session-owner"'
     user_tag = b'"user"'
@@ -227,5 +277,11 @@ class ClaudeAdapter:
         transcript.read(path)
         return transcript.session(self.tool, path, path.stem)
 
-    def usage(self, account: Account) -> Usage:
-        raise NotImplementedError("Claude usage is not read yet")
+    def usage(self, account: Account, timeout: float = USAGE_TIMEOUT) -> Usage:
+        env, _ = build_env(self, account, os.environ)
+        try:
+            output = run_tool((self.binary, *_USAGE_ARGS), env, timeout)
+            windows = _usage_windows(output)
+        except UsageError as error:
+            return Usage(error=str(error))
+        return Usage(windows, measured_at=time.time())

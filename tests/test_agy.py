@@ -53,8 +53,6 @@ def test_arguments_and_scrubbed_variables(adapter, account):
     assert adapter.login_args() == ("login",)
     assert adapter.resume_args("abc") == ("--conversation", "abc")
     assert adapter.identity(account) is None
-    with pytest.raises(NotImplementedError):
-        adapter.usage(account)
 
 
 @pytest.mark.parametrize(("code", "expected"), [(0, True), (1, False)])
