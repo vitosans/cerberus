@@ -37,10 +37,29 @@ def _private_folder(folder: Path) -> None:
     folder.chmod(0o700)
 
 
+def _valid_entry(name: str, raw: object) -> bool:
+    """Whether name and raw make an account, both on disk and before saving."""
+    if not _NAME.fullmatch(name) or not isinstance(raw, dict):
+        return False
+    home, extra_args = raw.get("home"), raw.get("extra_args")
+    return (
+        raw.get("tool") in [tool.value for tool in Tool]
+        and raw.get("label") in [label.value for label in Label]
+        and isinstance(home, str)
+        and Path(home).is_absolute()
+        and isinstance(extra_args, list)
+        and all(isinstance(arg, str) for arg in extra_args)
+        and "identity" in raw
+        and isinstance(raw["identity"], str | None)
+    )
+
+
 def _valid_accounts(data: dict) -> bool:
-    default = data["default"]
-    return isinstance(data["accounts"], dict) and (
-        default is None or isinstance(default, str)
+    accounts, default = data["accounts"], data["default"]
+    return (
+        isinstance(accounts, dict)
+        and all(_valid_entry(name, raw) for name, raw in accounts.items())
+        and isinstance(default, str | None)
     )
 
 
@@ -88,7 +107,7 @@ def _read(path: Path, defaults: dict, is_valid: Callable[[dict], bool]) -> dict:
         raise StoreError(f"cannot read {path}: written by a newer Cerberus")
     merged = {**defaults, **data}
     if not is_valid(merged):
-        raise StoreError(f"cannot read {path}: a value has the wrong type")
+        raise StoreError(f"cannot read {path}: it holds an invalid value")
     return merged
 
 
@@ -110,11 +129,13 @@ def _write(path: Path, data: dict) -> None:
 
 
 def _account_to_json(account: Account) -> dict:
+    extra_args = account.extra_args
     return {
-        "tool": account.tool.value,
-        "label": account.label.value,
+        "tool": str(account.tool),
+        "label": str(account.label),
         "home": str(account.home),
-        "extra_args": list(account.extra_args),
+        # Only a tuple is converted: list("--x") would pass as three arguments.
+        "extra_args": list(extra_args) if isinstance(extra_args, tuple) else extra_args,
         "identity": account.identity,
     }
 
@@ -167,19 +188,19 @@ class Store:
 
     def accounts(self) -> dict[str, Account]:
         raw = self._read_accounts()["accounts"]
-        try:
-            return {name: _account_from_json(name, raw[name]) for name in raw}
-        except (KeyError, TypeError, ValueError) as error:
-            raise StoreError(
-                f"cannot read {self._accounts_file}: bad account ({error!r})"
-            ) from error
+        return {name: _account_from_json(name, raw[name]) for name in raw}
 
     def save_account(self, account: Account) -> None:
         _check_name(account.name)
+        entry = _account_to_json(account)
+        if not _valid_entry(account.name, entry):
+            raise StoreError(
+                f"invalid account {account.name!r}: check its tool, label, "
+                "home (an absolute path), extra arguments and identity"
+            )
         with self._locked():
             data = self._read_accounts()
-            entry = {account.name: _account_to_json(account)}
-            accounts = {**data["accounts"], **entry}
+            accounts = {**data["accounts"], account.name: entry}
             _write(self._accounts_file, {**data, "accounts": accounts})
 
     def remove_account(self, name: str) -> None:

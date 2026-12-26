@@ -182,6 +182,19 @@ _PINS = ".local/state/cerberus/pins.json"
 _CONSENTS = ".local/state/cerberus/consents.json"
 _IDENTITIES = ".local/state/cerberus/identities.json"
 _ACCOUNTS = ".config/cerberus/accounts.json"
+_ENTRY = {
+    "tool": "claude",
+    "label": "work",
+    "home": "/h",
+    "extra_args": [],
+    "identity": None,
+}
+
+
+def _bad_entry(name="a", **changes):
+    return f'"accounts": {json.dumps({name: {**_ENTRY, **changes}})}'
+
+
 _USES = {
     _PINS: (
         lambda s, home: s.pin_for(home),
@@ -200,6 +213,8 @@ _USES = {
     ),
     _ACCOUNTS: (
         lambda s, home: s.default(),
+        lambda s, home: s.accounts(),
+        lambda s, home: s.save_account(replace(_ACCOUNT, home=home)),
         lambda s, home: s.set_default("a"),
         lambda s, home: s.remove_account("a"),
     ),
@@ -221,6 +236,17 @@ _USES = {
         (_IDENTITIES, '"labels": {"claude": {"id-1": "boss"}}'),
         (_ACCOUNTS, '"default": 3'),
         (_ACCOUNTS, '"default": ["a"]'),
+        (_ACCOUNTS, '"accounts": {"a": "claude"}'),
+        (_ACCOUNTS, '"accounts": {"a": {"tool": "claude"}}'),
+        (_ACCOUNTS, _bad_entry(name="../x")),
+        (_ACCOUNTS, _bad_entry(tool="nope")),
+        (_ACCOUNTS, _bad_entry(label="boss")),
+        (_ACCOUNTS, _bad_entry(home="")),
+        (_ACCOUNTS, _bad_entry(home="rel/path")),
+        (_ACCOUNTS, _bad_entry(home=3)),
+        (_ACCOUNTS, _bad_entry(extra_args="--x")),
+        (_ACCOUNTS, _bad_entry(extra_args=[3])),
+        (_ACCOUNTS, _bad_entry(identity=3)),
     ],
 )
 def test_wrong_value_type_is_reported_and_kept(store, home, file, values):
@@ -233,3 +259,24 @@ def test_wrong_value_type_is_reported_and_kept(store, home, file, values):
         with pytest.raises(StoreError, match=f.name):
             use(store, home)
     assert f.read_text() == content
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"tool": "nope"},
+        {"label": "boss"},
+        {"home": Path("")},
+        {"home": Path("rel/path")},
+        {"extra_args": "--x"},
+        {"extra_args": (3,)},
+        {"identity": 3},
+    ],
+)
+def test_save_rejects_invalid_account(store, account, home, changes):
+    store.save_account(account)
+    f = home / ".config/cerberus/accounts.json"
+    before = f.read_bytes()
+    with pytest.raises(StoreError, match="claude-work"):
+        store.save_account(replace(account, **changes))
+    assert f.read_bytes() == before
