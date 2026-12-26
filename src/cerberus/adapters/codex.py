@@ -7,6 +7,7 @@ now. The login file is never looked at, and nothing is written.
 import os
 import re
 import time
+from collections import Counter
 from collections.abc import Iterable
 from dataclasses import replace
 from pathlib import Path
@@ -59,6 +60,32 @@ def _is_in(path: Path, folder: str | None) -> bool:
     except OSError:
         return False
     return cwd is not None and resolved(cwd) == folder
+
+
+def is_exec(path: Path) -> bool:
+    """Whether it is a codex exec run, which is not a session to list.
+
+    Raises OSError if the file is unreadable.
+    """
+    return _first_meta(path).get("source") == "exec"
+
+
+def session_creators(account: Account) -> Counter[str]:
+    """The logins that started the account's sessions, and how many each.
+
+    Reads one line of each file, so not what a session took over from another.
+    Files that are unreadable or name nobody are left out. Raises OSError if a
+    folder is there but cannot be listed.
+    """
+    found = Counter()
+    for path in CodexAdapter().sessions(account, None):
+        try:
+            creator = text_value(_first_meta(path).get("creator_account_id"))
+        except OSError:
+            continue
+        if creator:
+            found[creator] += 1
+    return found
 
 
 def _kinds(payload: dict) -> list | None:

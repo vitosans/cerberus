@@ -19,6 +19,7 @@ from cerberus.account_commands import (
     resolve_account,
 )
 from cerberus.adapters import NoAdapter
+from cerberus.doctor import doctor
 from cerberus.launch import Seen, ToolMissing, login_key, start
 from cerberus.migrate_command import migrate_claude
 from cerberus.models import Account, Label, Session, Tool, Usage
@@ -246,6 +247,19 @@ def _add_migrate_command(commands: argparse._SubParsersAction) -> None:
     claude.set_defaults(handler=migrate_claude)
 
 
+def _add_doctor_command(commands: argparse._SubParsersAction) -> None:
+    about = "say what is wrong and how to put it right, changing nothing"
+    check = commands.add_parser(
+        "doctor", help=about, description=about, allow_abbrev=False
+    )
+    check.add_argument(
+        "--fix",
+        action="store_true",
+        help="repair Cerberus's own files and missing shared links, after asking",
+    )
+    check.set_defaults(handler=doctor)
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="cerberus",
@@ -280,6 +294,7 @@ def _parser() -> argparse.ArgumentParser:
     choice.add_argument("account", metavar="ACCOUNT", nargs="?")
     choice.add_argument("--clear", action="store_true", help="remove this folder's pin")
     pin.set_defaults(handler=_pin)
+    _add_doctor_command(commands)
     _add_account_commands(commands)
     _add_migrate_command(commands)
     return parser

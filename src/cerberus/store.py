@@ -190,6 +190,25 @@ class Store:
     def state_folder(self) -> Path:
         return self._state
 
+    @property
+    def config_folder(self) -> Path:
+        return self._accounts_file.parent
+
+    def problems(self) -> list[str]:
+        """What is wrong with each file that cannot be used."""
+        found = []
+        for read in (
+            self._read_accounts,
+            self._read_pins,
+            self._read_identities,
+            self._read_consents,
+        ):
+            try:
+                read()
+            except StoreError as error:
+                found.append(str(error))
+        return found
+
     @contextmanager
     def _locked(self) -> Iterator[None]:
         lock = self._state / "lock"

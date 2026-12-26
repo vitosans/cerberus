@@ -6,13 +6,12 @@ Adapters never start a session themselves.
 import json
 import os
 import re
-import subprocess
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
-from cerberus.adapters.query import USAGE_TIMEOUT
+from cerberus.adapters.query import USAGE_TIMEOUT, UsageError, run_tool
 from cerberus.models import Account, Label, Session, Tool, Usage
 
 BRIEF_MARKER = re.compile(
@@ -261,14 +260,7 @@ def succeeds(adapter: Adapter, account: Account, args: Iterable[str]) -> bool:
     """Whether the tool, run on this account with args, exits with 0."""
     env, _ = build_env(adapter, account, os.environ)
     try:
-        result = subprocess.run(
-            [adapter.binary, *args],
-            env=env,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            timeout=_SIGNED_IN_TIMEOUT,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
+        run_tool((adapter.binary, *args), env, _SIGNED_IN_TIMEOUT)
+    except UsageError:
         return False
-    return result.returncode == 0
+    return True

@@ -97,6 +97,11 @@ def _copied(database: Path) -> Iterator[Path]:
     raise OSError(errno.EBUSY, "keeps changing", str(database))
 
 
+def has_transcripts(account: Account) -> bool:
+    """Whether agy keeps conversations here, whatever its list of them says."""
+    return any(account.home.glob(str(_transcript(Path(), "*"))))
+
+
 def _timestamp(value: object) -> float | None:
     """The time in seconds. agy writes nanoseconds, which Python cannot parse."""
     if not isinstance(value, str):

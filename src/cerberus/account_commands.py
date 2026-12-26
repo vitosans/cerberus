@@ -12,6 +12,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from cerberus.adapters import Adapter, adapter_for, build_env
+from cerberus.adapters.codex import session_creators
 from cerberus.launch import Seen, find_program, login_key, read_login
 from cerberus.models import Account, Label, Tool
 from cerberus.output import one_line, say, warn
@@ -295,12 +296,29 @@ def _label_account(store: Store, name: str, label: Label) -> int:
     return 0
 
 
+def _past_codex_logins(store: Store) -> set[str]:
+    """Those that started sessions, which doctor names by their first characters."""
+    found = set()
+    for account in store.accounts().values():
+        if account.tool is Tool.CODEX:
+            try:
+                found |= session_creators(account).keys()
+            except OSError as error:
+                raise CommandError(
+                    f"cannot list the sessions of {account.name}, so nothing was "
+                    f"changed: {error}"
+                ) from error
+    return found
+
+
 def _full_identity(store: Store, tool: Tool, given: str) -> tuple[str, bool]:
     """The known login that given names, or starts, and whether there is one."""
     recorded = {a.identity for a in store.accounts().values() if a.tool is tool}
     known = store.identities(tool) | (recorded - {None})
     if given in known:
         return given, True
+    if tool is Tool.CODEX:
+        known |= _past_codex_logins(store)
     found = [k for k in known if k.startswith(given)]
     if len(found) > 1:
         raise CommandError("More than one login starts like that. Give more of its ID.")

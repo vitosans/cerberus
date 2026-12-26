@@ -27,7 +27,7 @@ MARKETPLACES = "known_marketplaces.json"
 REGISTRIES = (INSTALLED, MARKETPLACES)
 
 
-def _places(name: str, data: dict) -> Iterator[tuple[dict, str]]:
+def named_places(name: str, data: dict) -> Iterator[tuple[dict, str]]:
     """Each object that names a plugin folder, with the key that does."""
     if name == MARKETPLACES:
         entries, key = list(data.values()), "installLocation"
@@ -86,7 +86,7 @@ def rewritten(
         if path.is_symlink() or not isinstance(data, dict):
             raise MigrationError(f"cannot use {path}: not a file with a JSON object")
         entries = []
-        for entry, key in _places(path.name, data):
+        for entry, key in named_places(path.name, data):
             old, new = entry[key], rebase(entry[key], others, str(own))
             relative = new[len(str(own)) :].lstrip("/")
             if new == old or ".." in relative.split("/"):

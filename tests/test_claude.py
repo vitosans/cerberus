@@ -8,7 +8,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from fakes import fake_tool, not_root
+from fakes import assert_stops, fake_tool, not_root, read_pids, sleeping_claude
 from fakes import write_records as _write
 
 from cerberus.adapters import adapter_for, base, build_env, claude
@@ -147,17 +147,13 @@ def test_signed_in_is_false_without_the_program(adapter, account, home, monkeypa
     assert adapter.signed_in(account) is False
 
 
-def test_signed_in_is_false_on_timeout(adapter, account, monkeypatch):
-    seen = {}
-
-    def slow(argv, **kwargs):
-        seen.update(kwargs)
-        raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
-
-    monkeypatch.setattr(base.subprocess, "run", slow)
+def test_signed_in_is_false_on_timeout(adapter, account, home, monkeypatch):
+    monkeypatch.setattr(base, "_SIGNED_IN_TIMEOUT", 1)
+    pids = sleeping_claude(home)
+    monkeypatch.setenv("PATH", f"{home / 'bin'}:{os.environ['PATH']}")
 
     assert adapter.signed_in(account) is False
-    assert seen["timeout"] == 10
+    assert_stops(*read_pids(pids))
 
 
 def test_project_dir_name():

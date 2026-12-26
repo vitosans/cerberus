@@ -2,12 +2,14 @@
 
 import json
 import os
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
 from cerberus.adapters import adapter_for
 from cerberus.adapters.agy import AgyAdapter, Conversation
 from cerberus.adapters.claude import prompt_history_ids, shares_folder_name
+from cerberus.adapters.codex import is_exec
 from cerberus.models import Account, Label, Session, Tool
 from cerberus.policy import content_label
 from cerberus.store import Store, StoreError, write_private
@@ -142,6 +144,15 @@ def _is_elsewhere(session: Session, cwd: Path | None) -> bool:
     return shares_folder_name(session.cwd, cwd)
 
 
+@dataclass(frozen=True)
+class Tried:
+    """What came of reading an account's newest sessions."""
+
+    listed: int  # session files
+    tried: int  # of those, without any that are no session or still written to
+    readable: bool
+
+
 class SessionIndex:
     """Reads sessions through a private cache. Labels are always worked out anew."""
 
@@ -176,6 +187,37 @@ class SessionIndex:
             self._save(entries)
         self._cache = entries
         return sorted(sessions, key=lambda session: session.updated, reverse=True)
+
+    def try_newest(self, account: Account, tries: int, settled: float) -> Tried:
+        """Read the newest sessions, without the cache, until one can be read.
+
+        Files that changed in the last settled seconds are left out, as one may
+        be half written. Raises OSError if the account's folder is unreadable.
+        """
+        found = []
+        for path, row in _files(account, None).items():
+            try:
+                changed = path.stat().st_mtime
+            except OSError:
+                changed = 0.0  # listed but not there, which reading it will show
+            found.append((row and row.updated or changed, changed, path, row))
+        found.sort(key=lambda each: each[0], reverse=True)
+        tried, limit = 0, time.time() - settled
+        for _, changed, path, row in found:
+            if tried == tries:
+                break
+            if changed > limit:
+                continue
+            try:
+                if account.tool is Tool.CODEX and is_exec(path):
+                    continue
+                readable = _read(account.tool, path, row) is not None
+            except OSError:
+                readable = False
+            tried += 1
+            if readable:
+                return Tried(len(found), tried, True)
+        return Tried(len(found), tried, False)
 
     def _save(self, entries: dict[str, _Entry]) -> None:
         raw = {name: _entry_to_json(entry) for name, entry in entries.items()}
