@@ -1,4 +1,4 @@
-"""The account commands, and which login an account's label belongs to.
+"""The account commands, the account a start uses, and the login a label is for.
 
 A label belongs to a login, so the two are always saved together. A login that
 cannot be read ("") is never saved, and one that changed is only labelled by
@@ -54,6 +54,45 @@ def find_account(store: Store, name: str) -> Account:
     if account is None:
         raise CommandError(f"There is no account named {name}.")
     return account
+
+
+class NoChoice(CommandError):
+    """No account was named, pinned or made the default."""
+
+    def __init__(self, message: str):
+        super().__init__(message, 2)
+
+
+def resolve_account(store: Store, name: str | None, cwd: Path) -> tuple[Account, str]:
+    """The account to use and why: named, then the nearest pin, then the default.
+
+    One that is missing is an error, never a reason to use the next.
+    """
+    if name is not None:
+        return find_account(store, name), "named"
+    accounts = store.accounts()
+    if pin := store.pin_for(cwd):
+        folder, pinned = pin
+        if pinned not in accounts:
+            raise CommandError(
+                f"{folder} is pinned to {pinned}, which does not exist. "
+                f"{replace_missing(pinned)}"
+            )
+        return accounts[pinned], f"pinned at {folder}"
+    default = store.default()
+    if default is None:
+        raise NoChoice(
+            "No account is named, pinned or the default. Name one, or use: "
+            "cerberus account default NAME"
+            if accounts
+            else HOW_TO_ADD
+        )
+    if default not in accounts:
+        raise CommandError(
+            f"The default account {default} does not exist. "
+            "Use: cerberus account default NAME"
+        )
+    return accounts[default], "default"
 
 
 def recognise(

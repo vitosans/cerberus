@@ -283,12 +283,62 @@ def test_a_failed_query_is_unknown_with_its_reason(home, accounts, launch):
 
 
 def test_a_refresh_that_breaks_leaves_nothing_checking(accounts, launch):
-    setup = "cli.gather = lambda *args, **options: 1 / 0"
+    setup = "picker_command.gather = lambda *args, **options: 1 / 0"
     picker = launch(setup)
     picker.until(lambda screen: screen.text.count("unknown: ") == 2)
     picker.type("q")
     assert picker.ends() == 0
     assert_gone(picker)
+
+
+def test_a_refresh_that_breaks_marks_the_cached_numbers(home, accounts, launch):
+    first = launch()
+    first.until(arrived)
+    first.type("q")
+    assert first.ends() == 0
+    breaks = """
+def gather(accounts, store, children, report):
+    report("claude-home", picker.Usage(error="known"))
+    1 / 0
+picker_command.gather = gather
+"""
+    text = launch(breaks, columns=110).until("could not read usage")
+    work, personal = (line for line in text.splitlines() if "claude-" in line)
+    assert "as of 0m ago" in work and BOTH_ARRIVED in work
+    assert "unknown: known" in personal
+
+
+CLOCK = """
+import types
+from cerberus.models import Usage, Window
+later = {later!r}
+picker.time = types.SimpleNamespace(
+    time=lambda: 5000 if os.path.exists(later) else 1000
+)
+picker._REDRAW_EVERY = 0.05
+def gather(accounts, store, children, report):
+    first, last = Window("first", 10, None, 4000), Window("last", 20, None, 6000)
+    report("claude-work", Usage((first, last), measured_at=1000))
+    report("claude-home", Usage((first,), measured_at=1000))
+picker_command.gather = gather
+"""
+
+
+def test_an_open_list_drops_limits_as_they_reset(home, accounts, launch):
+    later = home / "later"
+    picker = launch(CLOCK.format(later=str(later)), columns=110)
+    text = picker.until(lambda screen: screen.text.count("10% left") == 2)
+    assert "as of" not in text
+    later.touch()
+    text = picker.until("unknown: limits have reset since the last reading")
+    assert "10% left" not in text and "20% left" in text
+    assert "as of 1h ago" in text
+
+
+def test_expired_limits_are_not_rendered():
+    window = Window("week", 10, None, 4000)
+    lines = render(state(row(usage=Usage((window,)))), 79, now=4000)
+    assert "10%" not in lines[2] and "unknown: limits have reset" in lines[2]
 
 
 def test_cached_limits_are_in_the_first_frame(home, accounts, launch):
@@ -297,7 +347,7 @@ def test_cached_limits_are_in_the_first_frame(home, accounts, launch):
     first.type("q")
     assert first.ends() == 0
     sleeping_claude(home)
-    second = launch("cli.gather = lambda *args, **options: None")
+    second = launch("picker_command.gather = lambda *args, **options: None")
     assert second.until("q quit").count(BOTH_ARRIVED) == 2
 
 
@@ -317,7 +367,7 @@ def test_ctrl_c_restores_terminal(home, accounts, launch, signum):
     assert_stops(*found)
 
 
-@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGHUP])
+@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT])
 def test_ending_signals_restore_terminal(home, accounts, launch, signum):
     pids = sleeping_claude(home)
     picker = launch()
@@ -538,7 +588,7 @@ def test_labels_are_of_whoever_is_signed_in(home, accounts, store, launch):
     (work.home / ".claude.json").write_text(json.dumps(login))
     add(home, store, "codex", Label.WORK, Tool.CODEX)
     # Without a refresh, so that any start of codex would be for the label.
-    picker = launch("cli.gather = lambda *args, **options: None")
+    picker = launch("picker_command.gather = lambda *args, **options: None")
     text = picker.until("q quit")
     assert "claude-work  unlabelled" in text and "codex        work" in text
     assert codex_starts(home) == []
@@ -573,17 +623,20 @@ def test_a_damaged_store_is_one_line(home, accounts, launch):
     assert "Traceback" not in picker.screen.everything
 
 
-def test_a_terminal_that_goes_away_ends_it(home, accounts, launch):
+@pytest.mark.parametrize("hangup", ["sent", "ignored"])
+def test_a_terminal_that_goes_away_ends_it(home, accounts, launch, hangup):
     pids = sleeping_claude(home)
-    picker = launch()
+    ignore = "signal.signal(signal.SIGHUP, signal.SIG_IGN)"
+    picker = launch(ignore if hangup == "ignored" else "")
     picker.until("q quit")
     found = read_pids(pids)
     os.close(picker.slave)
     os.close(picker.master)
     try:
-        picker.process.wait(10)
+        code = picker.process.wait(5)
     finally:
         picker.master, picker.slave = os.openpty()
+    assert code == (0 if hangup == "ignored" else -signal.SIGHUP)
     assert_stops(*found)
 
 

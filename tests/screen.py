@@ -121,11 +121,13 @@ class Screen:
 
 
 CHILD = """
-import os, signal, sys
+import os, resource, signal, sys
 os.login_tty(int(sys.argv[1]))
-# Ignored in what a shell runs in the background, tests included.
+# Both are ignored in what a shell runs in the background, tests included.
 signal.signal(signal.SIGINT, signal.default_int_handler)
-from cerberus import cli, picker, terminal
+signal.signal(signal.SIGQUIT, signal.SIG_DFL)
+resource.setrlimit(resource.RLIMIT_CORE, (1, 1))  # the least: no core is made
+from cerberus import cli, picker, picker_command, terminal
 {setup}
 print("$ cerberus", flush=True)
 sys.exit(cli.main([]))

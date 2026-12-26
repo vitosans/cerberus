@@ -24,7 +24,15 @@ from cerberus.models import Account, Tool, Usage, Window
 from cerberus.store import Store, StoreError, write_private
 from cerberus.usage_table import table
 
-__all__ = ["cached", "gather", "parse_agy", "parse_claude", "parse_codex", "table"]
+__all__ = [
+    "cached",
+    "gather",
+    "parse_agy",
+    "parse_claude",
+    "parse_codex",
+    "table",
+    "unexpired",
+]
 
 _CACHE_VERSION = 1
 _FALLBACK_AGE = 3600
@@ -149,7 +157,7 @@ def cached(store: Store) -> dict[str, Usage]:
         if name in entries and not adapter.slow_identity:
             identity = adapter.identity(account)
             if usage := _match(entries[name], account, identity):
-                found[name] = _expire(usage, time.time())
+                found[name] = unexpired(usage, time.time())
     return found
 
 
@@ -217,7 +225,7 @@ def _ask_all(
         answered(account, _failed(account, "timed out"))
 
 
-def _expire(usage: Usage, now: float) -> Usage:
+def unexpired(usage: Usage, now: float) -> Usage:
     """Without the windows whose limits have reset since they were read."""
     windows = tuple(
         window
@@ -245,7 +253,7 @@ def _fallback(
         agy = account.tool is Tool.AGY
         dated = tuple(w for w in known.windows if w.resets_at is not None)
         known = replace(known, windows=() if agy else dated)
-    kept = _expire(known, now)
+    kept = unexpired(known, now)
     if kept.error is not None:
         return kept
     if not kept.windows and kept.credits is None:
@@ -286,7 +294,7 @@ def gather(
 
     def answered(account: Account, reading: _Reading) -> None:
         answer, identity = reading
-        usage = _expire(answer, time.time())
+        usage = unexpired(answer, time.time())
         if usage.error is not None:
             usage = _fallback(account, identity, entries.get(account.name), usage)
         elif identity != "":
@@ -298,7 +306,7 @@ def gather(
         known = _match(entries.get(account.name), account, identity)
         now = time.time()
         fresh_enough = known and 0 <= now - known.measured_at <= max_age
-        if fresh_enough and _expire(known, now) == known:
+        if fresh_enough and unexpired(known, now) == known:
             settle(account, known)
         else:
             pending.append(account)

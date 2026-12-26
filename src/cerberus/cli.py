@@ -3,32 +3,29 @@
 import argparse
 import json
 import math
-import os
 import shutil
 import sys
 import time
 from collections.abc import Sequence
-from dataclasses import replace
 from pathlib import Path
 
 from cerberus import account_commands
 from cerberus.account_commands import (
     HOW_TO_ADD,
     CommandError,
+    NoChoice,
     find_account,
     recognise,
-    replace_missing,
+    resolve_account,
 )
-from cerberus.adapters import NoAdapter, adapter_for
-from cerberus.launch import Seen, ToolMissing, login_key, read_login, start
+from cerberus.adapters import NoAdapter
+from cerberus.launch import Seen, ToolMissing, login_key, start
 from cerberus.models import Account, Label, Session, Tool, Usage
 from cerberus.output import age_text, clean, say, warn
-from cerberus.picker import Action, Row, State, folder_text, pick
-from cerberus.policy import account_label
+from cerberus.picker_command import can_draw, choose
 from cerberus.sessions import SessionIndex
 from cerberus.store import Store, StoreError
-from cerberus.terminal import Terminal
-from cerberus.usage import cached, gather, table
+from cerberus.usage import gather, table
 
 _FAILED = 1
 _WRONG_USAGE = 2
@@ -38,45 +35,6 @@ _NOT_CHECKED = (
     "Arguments after -- go straight to the tool and are not checked, so a "
     "resume flag there skips the work/personal check."
 )
-
-
-class NoChoice(CommandError):
-    """No account was named, pinned or made the default."""
-
-    def __init__(self, message: str):
-        super().__init__(message, _WRONG_USAGE)
-
-
-def resolve_account(store: Store, name: str | None, cwd: Path) -> tuple[Account, str]:
-    """The account to use and why: named, then the nearest pin, then the default.
-
-    One that is missing is an error, never a reason to use the next.
-    """
-    if name is not None:
-        return find_account(store, name), "named"
-    accounts = store.accounts()
-    if pin := store.pin_for(cwd):
-        folder, pinned = pin
-        if pinned not in accounts:
-            raise CommandError(
-                f"{folder} is pinned to {pinned}, which does not exist. "
-                f"{replace_missing(pinned)}"
-            )
-        return accounts[pinned], f"pinned at {folder}"
-    default = store.default()
-    if default is None:
-        raise NoChoice(
-            "No account is named, pinned or the default. Name one, or use: "
-            "cerberus account default NAME"
-            if accounts
-            else HOW_TO_ADD
-        )
-    if default not in accounts:
-        raise CommandError(
-            f"The default account {default} does not exist. "
-            "Use: cerberus account default NAME"
-        )
-    return accounts[default], "default"
 
 
 def _here() -> Path:
@@ -209,110 +167,12 @@ def _pin(args: argparse.Namespace, store: Store) -> int:
     return 0
 
 
-def _label_now(account: Account, store: Store) -> Label:
-    """The label of whoever is signed in, unless only the tool can tell.
-
-    Then it is the stored one: starting the account checks it.
-    """
-    if adapter_for(account.tool).slow_identity:
-        return account.label
-    return account_label(
-        account,
-        read_login(account),
-        lambda found: store.identity_label(account.tool, found),
-    )
-
-
-def _mark(rows: Sequence[Row], store: Store, cwd: Path) -> tuple[Row, ...]:
-    """The rows with the pin that applies here and the default, as they are now."""
-    folder, pinned = store.pin_for(cwd) or (None, None)
-    default = store.default()
-    return tuple(
-        replace(
-            row,
-            pinned=row.account.name == pinned,
-            inherited=row.account.name == pinned and folder != cwd.resolve(),
-            default=row.account.name == default,
-        )
-        for row in rows
-    )
-
-
-def _picker_state(accounts: Sequence[Account], store: Store, cwd: Path) -> State:
-    """As far as it is known without asking any tool."""
-    usages = cached(store)
-    rows = [
-        Row(a, _label_now(a, store), usages.get(a.name), pinned=False, default=False)
-        for a in accounts
-    ]
-    marked = _mark(rows, store, cwd)
-    selected, message = 0, ""
-    try:
-        chosen, _ = resolve_account(store, None, cwd)
-        selected = [account.name for account in accounts].index(chosen.name)
-    except NoChoice:
-        pass  # so the first one is as good as any
-    except CommandError:
-        pin = store.pin_for(cwd)
-        subject = "The pin that applies here" if pin else "The default"
-        missing = pin[1] if pin else store.default()
-        message = f"{subject} names {missing}, which does not exist."
-    return State(marked, selected, message, folder_text(cwd, Path.home()))
-
-
-def _toggle_pin(store: Store, cwd: Path, name: str) -> str:
-    """Pin the folder, or unpin it if its own pin is this. Says what was done."""
-    if store.pin_for(cwd) != (cwd.resolve(), name):
-        store.pin(cwd, find_account(store, name).name)
-        return f"Pinned this folder to {name}."
-    store.unpin(cwd)
-    message = "Removed this folder's pin."
-    if pin := store.pin_for(cwd):
-        message += f" A parent folder's pin to {pin[1]} still applies."
-    return message
-
-
-def _change(state: State, action: Action, store: Store, cwd: Path) -> State:
-    """Carry out PIN or DEFAULT. What goes wrong becomes the message."""
-    name = state.rows[state.selected].account.name
-    try:
-        if action is Action.PIN:
-            message = _toggle_pin(store, cwd, name)
-        else:
-            store.set_default(find_account(store, name).name)
-            message = f"{name} is now the default account."
-        return replace(state, rows=_mark(state.rows, store, cwd), message=message)
-    except (CommandError, StoreError) as error:
-        # Shorter, as there is only one line for it.
-        return replace(state, message=str(error).replace(str(Path.home()), "~"))
-
-
-def _can_draw() -> bool:
-    streams = (sys.stdin, sys.stdout)
-    terminals = all(stream is not None and stream.isatty() for stream in streams)
-    return terminals and os.environ.get("TERM") != "dumb"
-
-
 def _open_picker(store: Store) -> int:
     """Let an account be chosen, then do what `run` or `continue` does with it."""
-    cwd = _here()
-    accounts = list(store.accounts().values())
-    if not accounts:
-        say(HOW_TO_ADD)
-        return 0
-    choice = pick(
-        _picker_state(accounts, store, cwd),
-        lambda children, report: gather(
-            accounts, store, children=children, report=report
-        ),
-        lambda state, action: _change(state, action, store, cwd),
-        Terminal(sys.stdin.fileno(), sys.stdout.fileno(), sys.stdout.encoding),
-        color=not os.environ.get("NO_COLOR"),
-    )
+    choice = choose(store, _here())
     if choice is None:
         return 0
-    action, name = choice
-    args = _parse(["run" if action is Action.START else "continue", name])
+    args = _parse(choice)
     return args.handler(args, store)
 
 
@@ -419,7 +279,7 @@ def _parse(argv: Sequence[str]) -> argparse.Namespace | None:
 def main(argv: Sequence[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     try:
-        if not argv and _can_draw():
+        if not argv and can_draw():
             return _open_picker(Store(Path.home()))
         args = _parse(argv)
         if args is None:

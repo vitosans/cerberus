@@ -4,6 +4,7 @@ Everything the terminal was changed for is put back when it closes, whatever
 ends it.
 """
 
+import errno
 import os
 import re
 import select
@@ -33,7 +34,8 @@ _COMMAND = re.compile(rb"\x1b{1,2}[\[O]")
 _ESCAPE_WAIT = 0.1
 _READ_SIZE = 1024
 _FALLBACK_SIZE = (80, 24)
-_ENDING = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+_ENDING = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)
+_GONE = (errno.EIO, errno.ENOTTY, errno.EBADF, errno.ENXIO)
 
 _ERASE = "\r\x1b[J"
 _HIDE_CURSOR, _SHOW_CURSOR = "\x1b[?25l", "\x1b[?25h"
@@ -75,7 +77,10 @@ class Keys:
                 data = data[found.end() :]
             else:
                 end = _BEGUN.match(data).end()
-                if data[end:] in (b"", _ESCAPE):
+                # An Escape can be the start of what ends a text, but is never
+                # part of a command.
+                ends_text = data[end:] == _ESCAPE and not _COMMAND.match(data)
+                if end == len(data) or ends_text:
                     self._pending = data
                     break
                 data = data[end:]  # broken off by something else
@@ -153,6 +158,19 @@ def _key_by_key(modes: list) -> list:
     return changed
 
 
+def _set_modes(terminal: int, modes: list) -> None:
+    """Drops input that was not read. Raises TerminalGone, or termios.error."""
+    while True:
+        try:
+            termios.tcsetattr(terminal, termios.TCSAFLUSH, modes)
+            return
+        except termios.error as error:
+            if error.args[0] in _GONE:
+                raise TerminalGone from None
+            if error.args[0] != errno.EINTR:
+                raise
+
+
 class Terminal:
     """Use everything but the constructor and wake inside opened()."""
 
@@ -186,7 +204,7 @@ class Terminal:
         """Input typed before the list could be seen, or left over, is dropped."""
         modes = termios.tcgetattr(self._stdin)
         try:
-            termios.tcsetattr(self._stdin, termios.TCSAFLUSH, _key_by_key(modes))
+            _set_modes(self._stdin, _key_by_key(modes))
             self._write(_HIDE_CURSOR)
             yield
         finally:
@@ -195,8 +213,8 @@ class Terminal:
             except TerminalGone:
                 pass  # nothing left to clean
             try:
-                termios.tcsetattr(self._stdin, termios.TCSAFLUSH, modes)
-            except termios.error:
+                _set_modes(self._stdin, modes)
+            except TerminalGone:
                 pass  # gone too
 
     def _resized(self, _signum: int, _frame: object) -> None:
@@ -218,13 +236,17 @@ class Terminal:
             raise TerminalGone from None
         return columns or _FALLBACK_SIZE[0], lines or _FALLBACK_SIZE[1]
 
-    def keys(self) -> list[str]:
-        """Wait for keys. Empty after a wake or a resize. Raises TerminalGone."""
-        timeout = _ESCAPE_WAIT if self._keys.waiting else None
+    def keys(self, longest: float) -> list[str]:
+        """Wait for keys, for at most longest seconds. Raises TerminalGone.
+
+        Empty after a wake, a resize or the whole wait.
+        """
+        waiting = self._keys.waiting
+        timeout = min(_ESCAPE_WAIT, longest) if waiting else longest
         inputs = [self._stdin, self._waker.reader]
         ready, _, _ = select.select(inputs, [], [], timeout)
         if not ready:
-            return self._keys.expire()
+            return self._keys.expire() if waiting else []
         if self._waker.reader in ready:
             self._waker.clear()
         if self._stdin not in ready:

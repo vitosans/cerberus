@@ -17,6 +17,7 @@ from cerberus.adapters.query import Children
 from cerberus.models import Account, Label, Usage
 from cerberus.output import clean, one_line
 from cerberus.terminal import Terminal, TerminalGone
+from cerberus.usage import unexpired
 from cerberus.usage_table import columns, cut, limits_line, pad, text_width
 
 _HELP = "↑↓ choose  ⏎ start  c continue  p pin  d default  q quit"
@@ -29,6 +30,8 @@ _MOST_AROUND = 5  # header, help, message and two empty lines
 # left out.
 _ROOM_BESIDE_LONG, _ROOM_BESIDE_SHORT = 44, 24
 _CLOSE_WAIT = 1.0
+# Seconds, so that ages and limits that have reset are kept up to date.
+_REDRAW_EVERY = 60
 
 Report = Callable[[str, Usage], None]
 
@@ -117,7 +120,7 @@ def _row_lines(rows: Sequence[Row], now: float, width: int) -> list[str]:
         if row.usage is None:
             body = cut(_GAP.join((name, label, "checking…")), room)
         else:
-            body = limits_line(name, label, row.usage, now, room)
+            body = limits_line(name, label, unexpired(row.usage, now), now, room)
         bodies.append((body, marker, room))
     widest = max((text_width(body) for body, _, _ in bodies), default=0)
     return [
@@ -175,6 +178,7 @@ class _Refresh:
     def __init__(self, ask: Callable[[Children, Report], object], wake: Callable):
         self._ask, self._wake = ask, wake
         self._children = Children()
+        self._answered: set[str] = set()
         self._found: SimpleQueue[tuple[str, Usage] | None] = SimpleQueue()
         self._thread = threading.Thread(target=self._run, daemon=True)
 
@@ -205,17 +209,21 @@ class _Refresh:
             except Empty:
                 return replace(state, rows=rows)
             if found is None:
-                missing = Usage(error="could not read usage")
-                rows = tuple(
-                    replace(row, usage=missing) if row.usage is None else row
-                    for row in rows
-                )
+                rows = tuple(map(self._ended, rows))
             else:
                 name, usage = found
+                self._answered.add(name)
                 rows = tuple(
                     replace(row, usage=usage) if row.account.name == name else row
                     for row in rows
                 )
+
+    def _ended(self, row: Row) -> Row:
+        """The row with a reason if it got no answer, beside any older numbers."""
+        if row.account.name in self._answered:
+            return row
+        known = row.usage or Usage()
+        return replace(row, usage=replace(known, error="could not read usage"))
 
     def stop(self) -> None:
         """Kill the tools, and wait a moment for them to be cleaned up."""
@@ -238,7 +246,7 @@ def _choose(
         lines = render(state, width, height=height, now=time.time(), color=color)
         tty.draw(lines)
         refresh.start_once()
-        keys = tty.keys()
+        keys = tty.keys(_REDRAW_EVERY)
         state = refresh.update(state)
         for key in keys:
             if key == "ctrl-c":
