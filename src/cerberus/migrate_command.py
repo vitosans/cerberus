@@ -16,6 +16,7 @@ from cerberus.migrate import Manifest, MigrationError, Plan, make_plan
 from cerberus.migrate_archive import archive_folder, waiting
 from cerberus.migrate_checks import refuse_while_claude_runs
 from cerberus.migrate_files import short
+from cerberus.migrate_places import is_found
 from cerberus.migrate_plan import find_accounts
 from cerberus.migrate_progress import Progress
 from cerberus.migrate_state import ITEMS, Copied, save, settled
@@ -28,6 +29,9 @@ from cerberus.sessions import SessionIndex
 from cerberus.store import Store, StoreError
 
 _INTERRUPTED = 130
+
+
+_Moves = dict[Copied, list[tuple[Path, Path]]]
 
 
 @dataclass(frozen=True)
@@ -46,24 +50,35 @@ def _ask(*lines: str, default: bool = False) -> bool:
     return confirm(lines, default=default, cancel=True)
 
 
-def _choose_parts(plan: Plan, work: Account, separate: bool) -> _Choice:
-    """Each part right after its own block. separate: plugins already are."""
+def _offered(plan: Plan) -> tuple[str, ...]:
+    """The parts that nothing blocks."""
+    return tuple(item for item in plan.items if not plan.blocked[item])
+
+
+def _offers_lists(plan: Plan) -> bool:
+    return bool(plan.lists) and not plan.blocked["plugins"]
+
+
+def _choose_parts(plan: Plan, work: Account, base: Manifest | None) -> _Choice:
+    """Each part right after its own block. base is what is separate already."""
     items = []
-    if "projects" in plan.items and _ask(
+    offered = _offered(plan)
+    if "projects" in offered and _ask(
         "",
-        *texts.history_block(plan, work),
+        *texts.history_block(plan, work, base),
         f"Replace the link {texts.path_text(work.home / 'projects')} with a real "
         "folder holding the copied sessions?",
     ):
         items.append("projects")
-    if "plugins" in plan.items and _ask(
+    if "plugins" in offered and _ask(
         "",
-        *texts.plugins_block(plan, work),
+        *texts.plugins_block(plan, work, base),
         f"Replace the link {texts.path_text(work.home / 'plugins')} with a real copy?",
     ):
         items.append("plugins")
     lists = False
-    if plan.lists and (separate or "plugins" in items):
+    separate = (*items, *(base.done if base else ()))
+    if _offers_lists(plan) and "plugins" in separate:
         lists = _ask(
             "",
             *texts.lists_block(plan.lists),
@@ -98,8 +113,8 @@ def _choose_sessions(plan: Plan, work: Account) -> tuple[Session, ...]:
     return tuple(chosen)
 
 
-def _choose(plan: Plan, work: Account, separate: bool) -> _Choice:
-    choice = _choose_parts(plan, work, separate)
+def _choose(plan: Plan, work: Account, base: Manifest | None) -> _Choice:
+    choice = _choose_parts(plan, work, base)
     if "projects" not in choice.items:
         return choice
     sessions = _choose_sessions(plan, work)
@@ -117,28 +132,43 @@ def _choose(plan: Plan, work: Account, separate: bool) -> _Choice:
 
 
 def _record_crossings(store: Store) -> None:
-    """Log what was copied on a yes, once it is in place.
+    """Log what was copied on a yes, once it is in place, and remember the yes.
 
-    The manifest remembers whether this was done, for a run that stopped here.
+    The manifest keeps what is left of this. If it cannot be done now, the next
+    run tries again, and nothing else has to wait for it.
     """
     manifest = migrate.load(store.state_folder)
-    if manifest is None or manifest.logged or manifest.state == "staged":
+    if manifest is None or manifest.state == "staged":
         return
+    if not manifest.to_log and not manifest.to_consent:
+        return
+    try:
+        _record_in(store, manifest)
+    except (MigrationError, StoreError) as error:
+        warn(f"The sessions copied on a yes are not all recorded yet: {error}")
+
+
+def _record_in(store: Store, manifest: Manifest) -> None:
+    """Each is taken off the manifest's list at once, so none is logged twice."""
     accounts = store.accounts().values()
     work = [a for a in accounts if a.tool is Tool.CLAUDE and a.home == manifest.work]
-    for session in manifest.copied:
-        if not session.asked:
-            continue
+    sessions = {session.key: session for session in manifest.copied}
+    for key in manifest.to_log:
         store.log_crossing(
-            source=session.content,
+            source=sessions[key].content,
             destination=Label.WORK.value,
             account=work[0].name if work else "",
             tool=Tool.CLAUDE.value,
-            session=session.id,
+            session=sessions[key].id,
         )
+        left = tuple(other for other in manifest.to_log if other != key)
+        manifest = replace(manifest, to_log=left)
+        save(manifest, store.state_folder)
+    for key in manifest.to_consent:
         for account in work:
-            store.add_consent(session.id, account)
-    save(replace(manifest, logged=True), store.state_folder)
+            store.add_consent(sessions[key].id, account)
+    if manifest.to_consent:
+        save(replace(manifest, to_consent=()), store.state_folder)
 
 
 def _say_changes(changes: Sequence[str]) -> None:
@@ -147,19 +177,21 @@ def _say_changes(changes: Sequence[str]) -> None:
         print(f"  {one_line(change)}.")
 
 
-def _say_separated(manifest: Manifest, changes: Sequence[str]) -> None:
+def _say_separated(store: Store, manifest: Manifest, changes: Sequence[str]) -> None:
     _say_changes(changes)
     if "projects" in manifest.done:
-        say(
-            "The original sessions are still there and can be resumed with plain "
-            f"claude on the personal account, until you archive them: {COMMAND} "
-            "--archive"
-        )
+        if there := len(waiting(store.state_folder)):
+            say(
+                f"{count_text(there, 'original session')} "
+                f"{'is' if there == 1 else 'are'} still on personal and can be "
+                "resumed with plain claude there, until you archive them: "
+                f"{COMMAND} --archive"
+            )
         say(
             "Claude still deletes sessions after 30 days in both places, unless "
             "cleanupPeriodDays in that account's settings.json says otherwise."
         )
-    say(f"To go back: {COMMAND} --undo")
+    say(texts.undo_hint(manifest))
 
 
 def _finish(store: Store, manifest: Manifest) -> int:
@@ -172,7 +204,7 @@ def _finish(store: Store, manifest: Manifest) -> int:
     with Progress() as progress:
         done = migrate.finish(store.state_folder, progress.tick, progress.report)
     _record_crossings(store)
-    _say_separated(done, progress.changes)
+    _say_separated(store, done, progress.changes)
     return 0
 
 
@@ -189,38 +221,37 @@ def _separate(store: Store) -> int:
     if can_ask() and left:
         refuse_while_claude_runs(*accounts)
     plan = make_plan(SessionIndex(store), *accounts, items=left)
-    separate = "plugins" in done
     if not left and not plan.lists and not plan.problems:
         say(f"Already separated: work has its own history in {short(work.home)}.")
         return 0
     _print(texts.plan_lines(plan, *accounts))
-    _print(texts.changes_section(_blocks(plan, work, separate), personal))
+    _print(texts.changes_section(_blocks(plan, work, base), personal))
     if not can_ask():
         say("Only the plan was made: going on needs a terminal.")
         _warn_if_running(accounts)
         return 0
-    if plan.problems:
-        raise MigrationError("the plan has problems, listed above")
-    return _ask_and_apply(store, plan, accounts, separate)
+    if not _offered(plan) and not _offers_lists(plan):
+        raise MigrationError("nothing can be separated yet, for the reasons above")
+    return _ask_and_apply(store, plan, accounts, base)
 
 
-def _blocks(plan: Plan, work: Account, separate: bool) -> list[texts.Block]:
-    blocks = []
-    if "projects" in plan.items:
-        blocks.append(texts.history_block(plan, work))
-    if "plugins" in plan.items:
-        blocks.append(texts.plugins_block(plan, work))
-    if plan.lists and (separate or "plugins" in plan.items):
+def _blocks(plan: Plan, work: Account, base: Manifest | None) -> list[texts.Block]:
+    blocks, offered = [], _offered(plan)
+    if "projects" in offered:
+        blocks.append(texts.history_block(plan, work, base))
+    if "plugins" in offered:
+        blocks.append(texts.plugins_block(plan, work, base))
+    if _offers_lists(plan):
         blocks.append(texts.lists_block(plan.lists))
     return blocks
 
 
 def _ask_and_apply(
-    store: Store, plan: Plan, accounts: tuple[Account, Account], separate: bool
+    store: Store, plan: Plan, accounts: tuple[Account, Account], base: Manifest | None
 ) -> int:
     personal, work = accounts
     refuse_while_claude_runs(*accounts)
-    choice = _choose(plan, work, separate)
+    choice = _choose(plan, work, base)
     if not choice.items and not choice.lists:
         say("Nothing was changed.")
         return 0
@@ -246,7 +277,7 @@ def _ask_and_apply(
             choice.lists,
         )
     _record_crossings(store)
-    _say_separated(manifest, progress.changes)
+    _say_separated(store, manifest, progress.changes)
     return 0
 
 
@@ -268,9 +299,10 @@ def _undo(store: Store) -> int:
 
         def approve(review: Review) -> bool:
             with progress.paused():
+                shared = "plugins" if review.keeps_history else "folders"
                 return _ask(
                     *texts.undo_lines(review),
-                    "Share the personal folders with work again?",
+                    f"Share the personal {shared} with work again?",
                 )
 
         undone = migrate.undo(
@@ -281,14 +313,17 @@ def _undo(store: Store) -> int:
         return 0
     _say_changes(progress.changes)
     for folder in undone.folders:
-        say(f"The copies are kept in {short(folder)}.")
+        if not is_found(folder):  # that was said when it was moved
+            say(f"The copies are kept in {short(folder)}.")
+    if undone.review.keeps_history:
+        _say_state(store)
     if undone.review.only_copies:
         say(texts.only_copies_text(undone.review))
     _print(texts.backup_lines(undone.review))
     return 0
 
 
-def _choose_archived(waiting_now: dict[Copied, list[tuple[Path, Path]]]) -> list[str]:
+def _choose_archived(waiting_now: _Moves) -> _Moves:
     """All plain work at once, and every other session by itself."""
     plain = [session for session in waiting_now if not session.asked]
     chosen = []
@@ -297,9 +332,9 @@ def _choose_archived(waiting_now: dict[Copied, list[tuple[Path, Path]]]) -> list
         *texts.archive_block([move for s in plain for move in waiting_now[s]]),
         f"Move the originals of {count_text(len(plain), 'work session')}?",
     ):
-        chosen += [session.key for session in plain]
+        chosen += plain
     chosen += [
-        session.key
+        session
         for session, moves in waiting_now.items()
         if session.asked
         and _ask(
@@ -309,7 +344,7 @@ def _choose_archived(waiting_now: dict[Copied, list[tuple[Path, Path]]]) -> list
             "Move this original too?",
         )
     ]
-    return chosen
+    return {session: waiting_now[session] for session in chosen}
 
 
 def _archive(store: Store) -> int:
@@ -322,17 +357,24 @@ def _archive(store: Store) -> int:
     if not chosen:
         say("Nothing was moved.")
         return 0
+    _print(texts.archive_summary(chosen))
+    if not _ask("Make these changes?"):
+        say("Nothing was moved.")
+        return 0
+    keys = [session.key for session in chosen]
     with Progress() as progress:
         skipped = migrate.archive(
-            store.state_folder, chosen, progress.tick, progress.report
+            store.state_folder, keys, progress.tick, progress.report
         )
     if progress.changes:
         _say_changes(progress.changes)
         say(
             f"Archived {count_text(len(chosen) - len(skipped), 'session')} in "
             f"{short(archive_folder(store.state_folder))}. Plain claude can no "
-            "longer resume them, and --undo no longer works."
+            "longer resume them."
         )
+        if manifest := migrate.load(store.state_folder):
+            say(texts.undo_hint(manifest))
     if skipped:
         say(
             "Skipped, as the original or the copy changed or the archive has "

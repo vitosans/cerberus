@@ -64,7 +64,9 @@ class Manifest:
     lists: Literal["no", "pending", "done"] = "no"  # the personal plugin lists
     registries: tuple[Registry, ...] = ()
     archive_begun: bool = False
-    logged: bool = True  # whether the store knows the crossings
+    # Keys of the sessions copied on a yes that the store does not know of yet.
+    to_log: tuple[str, ...] = ()
+    to_consent: tuple[str, ...] = ()
     undo: str | None = None  # the name an undo that has begun gives the copies
 
     @property
@@ -102,8 +104,26 @@ def settled(manifest: Manifest) -> Manifest | None:
         pending=(),
         lists="no" if pending_lists else manifest.lists,
         registries=() if pending_lists else manifest.registries,
-        logged=manifest.logged or not history,
+        to_log=manifest.to_log if history else (),
+        to_consent=manifest.to_consent if history else (),
     )
+
+
+def undo_items(manifest: Manifest) -> tuple[str, ...]:
+    """What an undo shares again. Without the archived originals, the shared
+    history would miss sessions, so from then on it stays separate."""
+    if manifest.archive_begun:
+        return tuple(item for item in manifest.items if item != "projects")
+    return manifest.items
+
+
+def after_undo(manifest: Manifest) -> Manifest | None:
+    """What is left separate after an undo, if anything."""
+    left = tuple(i for i in manifest.done if i not in undo_items(manifest))
+    if not left:
+        return None
+    kept = replace(manifest, done=left, lists="no", registries=(), undo=None)
+    return settled(kept)
 
 
 def _require(condition: bool) -> None:
@@ -161,7 +181,7 @@ def _check_progress(data: dict) -> None:
     _require((data["state"] == "staged") == bool(pending or lists == "pending"))
     _require(lists == "no" or "plugins" in items)
     begun = data["archive_begun"]
-    _require(isinstance(begun, bool) and isinstance(data["logged"], bool))
+    _require(isinstance(begun, bool))
     _require(begun or data["state"] != "archived")
     _require(not begun or ("projects" in done and data["state"] != "done"))
     links = data["links"]
@@ -178,10 +198,13 @@ def _from_json(data: dict) -> Manifest:
     items = (*data["done"], *data["pending"])
     hashes, personal = data["hashes"], _folder(data["personal"])
     _check_hashes(hashes, items)
+    copied = tuple(_copied(raw, hashes) for raw in data["sessions"])
+    keys = {session.key for session in copied}
+    _require(set(data["to_log"]) | set(data["to_consent"]) <= keys)
     return Manifest(
         state=data["state"],
         hashes=hashes,
-        copied=tuple(_copied(raw, hashes) for raw in data["sessions"]),
+        copied=copied,
         personal=personal,
         work=_folder(data["work"]),
         links=data["links"],
@@ -192,7 +215,8 @@ def _from_json(data: dict) -> Manifest:
             _registry(raw, personal / "plugins") for raw in data["registries"]
         ),
         archive_begun=data["archive_begun"],
-        logged=data["logged"],
+        to_log=tuple(data["to_log"]),
+        to_consent=tuple(data["to_consent"]),
         undo=data["undo"],
     )
 

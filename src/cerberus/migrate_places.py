@@ -4,7 +4,7 @@ import os
 from enum import StrEnum
 from pathlib import Path
 
-from cerberus.migrate_files import MigrationError, free_name
+from cerberus.migrate_files import MigrationError, free_name, short
 from cerberus.migrate_state import Manifest
 
 
@@ -32,6 +32,25 @@ def aside_path(work: Path, item: str, name: str) -> Path:
 def found_path(work: Path, item: str) -> Path:
     """Where a folder that Claude made in between is kept."""
     return free_name(work / f"{item}.cerberus-found")
+
+
+def found_text(path: Path) -> str:
+    """What to do with a folder that found_path named, before or after."""
+    item = path.name.split(".")[0]
+    place = short(path.with_name(item))
+    if item == "projects":
+        return (
+            f"New work kept in {short(path)}. Claude does not list it there: to use "
+            f"it, move its project folders into {place}"
+        )
+    return (
+        f"New plugin files kept in {short(path)}. Claude does not read them there: "
+        f"to use them, move them into {place}"
+    )
+
+
+def is_found(path: Path) -> bool:
+    return ".cerberus-found" in path.name
 
 
 def is_folder(path: Path) -> bool:

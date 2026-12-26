@@ -275,6 +275,19 @@ def test_a_part_done_later_can_die_anywhere(world, mortal, again):
         assert contents(world.home) >= before
 
 
+def test_undo_of_the_plugins_after_an_archive_can_die_anywhere(world, mortal, again):
+    world.apply()
+    archive(world.state, [key("w1")])
+    before = contents(world.home) - {world.manifest.read_bytes()}
+    for _ in each_death(mortal, again, lambda: undo(world.state)):
+        if "plugins" in load(world.state).items:
+            assert undo(world.state)
+        assert os.readlink(world.work_plugins) == str(world.plugins)
+        assert load(world.state).done == ("projects",)
+        assert not world.work_projects.is_symlink()
+        assert contents(world.home) >= before
+
+
 def test_a_stopped_undo_that_is_declined_is_as_if_never_begun(world, monkeypatch):
     world.apply()
 
@@ -314,10 +327,6 @@ def test_archive_can_die_anywhere_and_be_run_again(
     chosen = [key(name) for name in names]
     for _ in each_death(mortal, again, lambda: archive(world.state, chosen)):
         assert contents(world.home) >= before
-        companion = world.projects / PROJECT / "w1/subagents/a.jsonl"
-        if not all(map(os.path.exists, (companion, *map(world.original, names)))):
-            with pytest.raises(MigrationError, match="archive"):
-                undo(world.state)
         assert archive(world.state, chosen) == []
         assert contents(world.home) >= before
         for name in names:

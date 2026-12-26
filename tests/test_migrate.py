@@ -160,8 +160,9 @@ def test_plugin_links_that_leave_the_folder_are_listed(world):
 def test_plugins_that_are_not_shared_show_before_any_question(world):
     world.work_plugins.unlink()
     world.work_plugins.mkdir()
-    with pytest.raises(MigrationError, match="plugins"):
-        world.plan()
+    blocked = world.plan().blocked
+    assert any("not a link" in problem for problem in blocked["plugins"])
+    assert not blocked["projects"]
 
 
 # Personal folders that are links themselves
@@ -302,10 +303,32 @@ def test_unreadable_files_are_listed_and_stop_the_apply(world, locked, inside):
 
 
 @not_root
-def test_unlistable_project_folder_stops_planning(world, locked):
+def test_an_unlistable_project_folder_is_a_problem(world, locked):
     locked(world.projects / PROJECT)
-    with pytest.raises(OSError):
-        world.plan()
+    assert any(PROJECT in problem for problem in world.plan().blocked["projects"])
+
+
+@not_root
+def test_a_problem_blocks_only_its_own_part(world, locked):
+    script = world.plugins / "cache/tool/run.sh"
+    locked(script)
+    plan = world.plan()
+    assert not plan.blocked["projects"] and plan.blocked["plugins"]
+    with pytest.raises(MigrationError, match="run.sh"):
+        world.apply(plan=plan)
+    assert world.apply(plan=plan, items=("projects",), lists=False).done == (
+        "projects",
+    )
+
+
+@not_root
+def test_a_history_problem_does_not_block_the_plugins(world, locked):
+    locked(world.original("p1"))
+    plan = world.plan()
+    assert plan.blocked["projects"] and not plan.blocked["plugins"]
+    with pytest.raises(MigrationError, match="p1"):
+        world.apply(plan=plan)
+    assert world.apply(plan=plan, items=("plugins",)).done == ("plugins",)
 
 
 def test_a_work_transcript_that_is_a_link_stops_the_apply(world):
@@ -750,8 +773,26 @@ def test_undo_without_a_separation(world):
         undo(world.state)
 
 
-def test_undo_refuses_after_archive(world):
+def test_undo_after_archive_shares_only_the_plugins(world):
     world.apply()
+    archive(world.state, [key("w1")])
+    copies = contents(world.work_projects)
+    undone = undo(world.state)
+    assert undone.review.keeps_history
+    assert world.work_plugins.is_symlink()
+    assert contents(world.work_projects) == copies
+    current = load(world.state)
+    assert (current.state, current.done) == ("archived", ("projects",))
+    assert current.sessions == (key("w1"),)
+    again = make_plan(
+        SessionIndex(world.store), world.personal, world.work, items=("plugins",)
+    )
+    world.apply(plan=again, items=("plugins",), lists=False)
+    assert load(world.state).done == ("projects", "plugins")
+
+
+def test_undo_of_archived_history_is_refused(world):
+    world.apply(items=("projects",), lists=False)
     assert archive(world.state, [key("w1")]) == []
     before = tree_hash(world.home)
     with pytest.raises(MigrationError, match="archive"):

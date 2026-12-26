@@ -31,6 +31,7 @@ from cerberus.migrate_files import (
 from cerberus.migrate_places import (
     Place,
     found_path,
+    found_text,
     link_path,
     staging_path,
     started,
@@ -115,8 +116,9 @@ def _job(
     lists: bool,
 ) -> _Job:
     """Raises MigrationError if the plan does not offer what was chosen."""
-    if plan.problems:
-        raise MigrationError("; ".join(plan.problems))
+    parts = (*items, "plugins") if lists else items
+    if problems := [text for part in parts for text in plan.blocked.get(part, ())]:
+        raise MigrationError("; ".join(dict.fromkeys(problems)))
     offered = (*plan.copy, *plan.ask, *plan.unknown)
     if (
         any(session not in offered for session in chosen)
@@ -132,6 +134,26 @@ def _job(
     ordered = tuple(item for item in ITEMS if item in items)
     unique = tuple(dict.fromkeys(memory))
     return _Job(plan, ordered, lists and bool(plan.lists), sessions, unique, *accounts)
+
+
+def _refuse_if_changed(job: _Job) -> None:
+    refuse_if_changed(
+        job.plan,
+        job.personal,
+        job.work,
+        job.sources,
+        history="projects" in job.items,
+        lists="plugins" in job.items or job.lists,
+    )
+
+
+def _remove_unused(work: Account, done: Sequence[str], report: Report) -> None:
+    """Delete what a run that stopped had copied, also of a part not chosen now."""
+    for item in ITEMS:
+        staging = staging_path(work.home, item)
+        if item not in done and os.path.lexists(staging):
+            discard(staging)
+            report(f"Removed the unused copies in {short(staging)}")
 
 
 def _check_space(job: _Job) -> None:
@@ -211,6 +233,7 @@ def _stage(job: _Job, base: Manifest | None, tick: Tick) -> Manifest:
     sync_folder(work)
     base = base or Manifest("done", {}, (), job.personal.home, work, {})
     copied = tuple(_copied(session, job.plan) for session in job.sessions)
+    asked = tuple(session.key for session in copied if session.asked)
     links = {item: os.readlink(work / item) for item in job.items}
     return replace(
         base,
@@ -221,7 +244,8 @@ def _stage(job: _Job, base: Manifest | None, tick: Tick) -> Manifest:
         pending=job.items,
         lists="pending" if job.lists else base.lists,
         registries=job.plan.lists if job.lists else base.registries,
-        logged=base.logged and not any(session.asked for session in copied),
+        to_log=base.to_log + asked,
+        to_consent=base.to_consent + asked,
     )
 
 
@@ -253,10 +277,7 @@ def _place(manifest: Manifest, item: str, report: Report) -> None:
     for source, target in renames:
         move(source, target)
     if stray:
-        report(
-            f"Kept the folder that was made meanwhile at {short(folder)} as "
-            f"{short(renames[0][1])}"
-        )
+        report(found_text(renames[0][1]))
     if renames:
         link = short(link_path(manifest.work, item))
         what = f"a folder ({_count(manifest)})" if item == "projects" else "a real copy"
@@ -357,13 +378,12 @@ def apply(
     job = _job(plan, chosen_sessions, chosen_memory, (personal, work), items, lists)
     check_links(personal, work, job.items)
     refuse_while_claude_runs(personal, work)
-    refuse_if_changed(plan, personal, work, job.sources)
-    for item in job.items:
-        discard(staging_path(work.home, item))
+    _refuse_if_changed(job)
+    _remove_unused(work, done, report)
     _check_space(job)
     manifest = _stage(job, base, tick)
     save(manifest, state_dir)
-    refuse_if_changed(plan, personal, work, job.sources)
+    _refuse_if_changed(job)
     check_links(personal, work, job.items)
     refuse_while_claude_runs(personal, work)
     return _put_in_place(manifest, state_dir, report)

@@ -21,7 +21,9 @@ from cerberus.migrate_places import (
     Place,
     aside_path,
     found_path,
+    found_text,
     is_folder,
+    is_found,
     link_path,
     staging_path,
     where,
@@ -30,10 +32,12 @@ from cerberus.migrate_registry import clear_temporary
 from cerberus.migrate_state import (
     Manifest,
     account_homes,
+    after_undo,
     load,
     manifest_path,
     save,
     some,
+    undo_items,
     undone_path,
 )
 
@@ -48,6 +52,7 @@ class Review:
     lost: int  # of those, the ones without an original
     only_copies: int  # history files whose original is gone, but not the copy
     backups: tuple[Path, ...]  # of the personal lists, which stay as they are
+    keeps_history: bool = False  # as originals were archived
 
 
 @dataclass(frozen=True)
@@ -65,7 +70,7 @@ def _is_volatile(name: str) -> bool:
 
 def _refuse_new_work(manifest: Manifest, tick: Tick) -> None:
     """Raise MigrationError if an undo would hide sessions made since."""
-    if "projects" not in manifest.items:
+    if "projects" not in undo_items(manifest):
         return
     if where(manifest, "projects") is not Place.PLACED:
         return  # it is moved aside already, or was never in use
@@ -110,7 +115,7 @@ def _renames(manifest: Manifest, item: str, name: str) -> list[tuple[Path, Path]
 
 def _history_counts(manifest: Manifest, name: str) -> tuple[int, int, int]:
     """missing, lost and only_copies of a Review."""
-    if "projects" not in manifest.items:
+    if "projects" not in undo_items(manifest):
         return 0, 0, 0
     work = manifest.work
     places = [aside_path(work, "projects", name), staging_path(work, "projects")]
@@ -131,7 +136,8 @@ def _history_counts(manifest: Manifest, name: str) -> tuple[int, int, int]:
 
 
 def _review(manifest: Manifest, name: str, tick: Tick) -> Review:
-    renames = [r for item in manifest.items for r in _renames(manifest, item, name)]
+    items = undo_items(manifest)
+    renames = [r for item in items for r in _renames(manifest, item, name)]
     backups = [Path(registry.backup) for registry in manifest.registries]
     missing, lost, only = _history_counts(manifest, name)
     return Review(
@@ -141,6 +147,7 @@ def _review(manifest: Manifest, name: str, tick: Tick) -> Review:
         lost=lost,
         only_copies=only,
         backups=tuple(path for path in backups if path.is_file()),
+        keeps_history=manifest.archive_begun,
     )
 
 
@@ -172,11 +179,11 @@ def _undoable(state_dir: Path) -> Manifest:
     manifest = load(state_dir)
     if manifest is None:
         raise MigrationError("nothing to undo: the accounts were not separated")
-    if manifest.archive_begun:
+    if not undo_items(manifest):
         raise MigrationError(
-            "cannot undo: originals were moved to the archive "
-            f"({state_dir / 'archive' / 'claude'}), so the shared history would "
-            "miss them"
+            "cannot undo: the history stays separate, as originals were moved to "
+            f"the archive ({state_dir / 'archive' / 'claude'}) and the shared "
+            "history would miss them. The plugins are not separate"
         )
     return manifest
 
@@ -198,6 +205,8 @@ def _restore(manifest: Manifest, item: str, name: str, report: Report) -> None:
             report(f"Put back the link {short(folder)}")
         else:
             report(f"Moved {short(source)} to {short(target)}")
+        if is_found(target):
+            report(found_text(target))
 
 
 def undo(
@@ -207,6 +216,8 @@ def undo(
     report: Report = no_report,
 ) -> Undone | None:
     """Share the folders again, if approve agrees to it. None if it does not.
+
+    Once originals are archived, this is about the plugins only.
 
     Refuses if there is new work in the history, until that is moved aside. From
     then on an undo that was interrupted can always be finished.
@@ -229,13 +240,17 @@ def undo(
     if manifest.undo is None:
         manifest = replace(manifest, undo=name)
         save(manifest, state_dir)
-    for item in manifest.items:
+    items = undo_items(manifest)
+    for item in items:
         _restore(manifest, item, name, report)
     for registry in manifest.registries:
         clear_temporary(Path(registry.path))
-    move(manifest_path(state_dir), undone_path(state_dir, name))
-    asides = [aside_path(manifest.work, item, name) for item in manifest.items]
-    links = {manifest.work / item for item in manifest.items}
+    if left := after_undo(manifest):
+        save(left, state_dir)
+    else:
+        move(manifest_path(state_dir), undone_path(state_dir, name))
+    asides = [aside_path(manifest.work, item, name) for item in items]
+    links = {manifest.work / item for item in items}
     moved = [target for _, target in review.renames if target not in links]
     folders = dict.fromkeys((*(a for a in asides if a.exists()), *moved))
     return Undone(tuple(folders), review)

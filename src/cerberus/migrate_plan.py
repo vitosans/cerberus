@@ -26,7 +26,7 @@ class Plan:
     memory: tuple[Path, ...]  # of the projects these sessions are in
     bytes_needed: int  # for what is copied whatever is answered
     unknown: tuple[Session, ...] = ()  # nothing says work, but it could be
-    problems: tuple[str, ...] = ()  # each stops the apply
+    blocked: dict[str, tuple[str, ...]] = field(default_factory=dict)  # why, by item
     notes: tuple[str, ...] = ()  # what is left out
     items: tuple[str, ...] = ()  # which folders it is about
     plugins: Path | None = None  # the personal folder itself, not a link to it
@@ -35,6 +35,11 @@ class Plan:
     # What was there, so that a later change is noticed.
     seen: dict[Path, Entry] = field(default_factory=dict)
     trees: dict[Path, Tree] = field(default_factory=dict)
+
+    @property
+    def problems(self) -> tuple[str, ...]:
+        found = (text for texts in self.blocked.values() for text in texts)
+        return tuple(dict.fromkeys(found))
 
     def sources(self, session: Session) -> list[Path]:
         """The transcript, its companion folder and all else with its ID."""
@@ -281,6 +286,7 @@ def _memories(
 def _plan_projects(
     index: SessionIndex, personal: Account, work: Account, found: _Found
 ) -> tuple[_Sorted, Walk, tuple[Path, ...]]:
+    check_links(personal, work, ("projects",))
     walked = walk(personal.home / "projects")
     sessions = _sort(index, personal, walked.transcripts, found)
     _check_histories((personal, work), found)
@@ -300,7 +306,8 @@ def _leaves(name: str, target: str, roots: tuple[str, ...]) -> bool:
     return place == ".." or place.startswith("../")
 
 
-def _plan_plugins(personal: Account, found: _Found) -> Path:
+def _plan_plugins(personal: Account, work: Account, found: _Found) -> Path:
+    check_links(personal, work, ("plugins",))
     folder = plugins_folder(personal.home)
     found.add_tree(folder)
     roots = personal_roots(personal.home)
@@ -333,42 +340,59 @@ def make_plan(
 ) -> Plan:
     """Plan to separate these items, and to correct the personal plugin lists.
 
-    Raises MigrationError if the setup is not the shared one, and OSError if a
-    folder of sessions cannot be listed.
+    What stops one of them is in Plan.blocked, and does not stop the other.
     """
-    check_links(personal, work, items)
-    found = _Found()
+    history, other = _Found(), _Found()
     sessions, walked, memory, plugins = _Sorted(), Walk(), (), None
     if "projects" in items:
-        sessions, walked, memory = _plan_projects(index, personal, work, found)
+        try:
+            sessions, walked, memory = _plan_projects(index, personal, work, history)
+        except (MigrationError, OSError) as error:
+            history.problems.append(str(error))
     if "plugins" in items:
-        plugins = _plan_plugins(personal, found)
-    lists = _lists(personal, work, found)
+        try:
+            plugins = _plan_plugins(personal, work, other)
+        except MigrationError as error:
+            other.problems.append(str(error))
+    lists = _lists(personal, work, other)
+    trees = history.trees | other.trees
     certain = [p for s in sessions.copy for p in walked.parts.get(s.path, ())]
     certain += [plugins] if plugins else []
     return Plan(
         copy=tuple(sessions.copy),
         ask=tuple(sessions.ask),
         memory=memory,
-        bytes_needed=sum(tree_size(found.trees[path]) for path in certain),
+        bytes_needed=sum(tree_size(trees[path]) for path in certain),
         unknown=tuple(sessions.unknown),
-        problems=tuple(dict.fromkeys(found.problems)),
-        notes=tuple(found.notes),
+        blocked={
+            "projects": tuple(dict.fromkeys(history.problems)),
+            "plugins": tuple(dict.fromkeys(other.problems)),
+        },
+        notes=(*history.notes, *other.notes),
         items=tuple(items),
         plugins=plugins,
         lists=lists,
         parts=walked.parts,
         seen=walked.seen,
-        trees=found.trees,
+        trees=trees,
     )
 
 
 def refuse_if_changed(
-    plan: Plan, personal: Account, work: Account, roots: Iterable[Path]
+    plan: Plan,
+    personal: Account,
+    work: Account,
+    roots: Iterable[Path],
+    *,
+    history: bool,
+    lists: bool,
 ) -> None:
-    """Raise MigrationError unless all is as it was when it was planned."""
+    """Raise MigrationError unless all is as it was when it was planned.
+
+    history and lists say whether projects and the plugin lists matter.
+    """
     changed, problems = set(), []
-    if plan.seen:
+    if history:
         walked = walk(personal.home / "projects")
         problems += walked.problems
         paths = walked.seen.keys() | plan.seen.keys()
@@ -379,7 +403,7 @@ def refuse_if_changed(
         before = plan.trees[root]
         names = tree.keys() | before.keys()
         changed |= {root / n for n in names if tree.get(n) != before.get(n)}
-    if plan.lists != personal_changes(personal.home, work.home):
+    if lists and plan.lists != personal_changes(personal.home, work.home):
         changed.add(personal.home / "plugins" / "installed_plugins.json")
     if problems:
         raise MigrationError("; ".join(problems))

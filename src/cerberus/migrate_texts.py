@@ -11,16 +11,30 @@ from collections.abc import Iterable, Sequence
 from pathlib import Path
 
 from cerberus.migrate import placing
-from cerberus.migrate_files import Kind, short
-from cerberus.migrate_places import link_path, staging_path
+from cerberus.migrate_files import Kind, scan, short
+from cerberus.migrate_places import (
+    found_text,
+    is_found,
+    link_path,
+    staging_path,
+)
 from cerberus.migrate_plan import Plan, file_count, tree_size
 from cerberus.migrate_registry import personal_changes
-from cerberus.migrate_state import Copied, Manifest, Registry, some
+from cerberus.migrate_state import (
+    ITEMS,
+    Copied,
+    Manifest,
+    Registry,
+    some,
+    undo_items,
+)
 from cerberus.migrate_undo import Review
 from cerberus.models import Account, Session
 from cerberus.output import one_line
 
 COMMAND = "cerberus migrate claude"
+_NAMES = {"projects": "history", "plugins": "plugins"}
+_KEPT = "history stays separate, as originals were archived"
 Block = tuple[str, ...]
 
 
@@ -96,6 +110,34 @@ def _plugin_lines(plan: Plan) -> Block:
     return ("", f"Plugins, copied: {files}, {count_text(links, 'link')}, {size}")
 
 
+def _blocked_lines(plan: Plan) -> Block:
+    """Which part cannot be done now, and why."""
+    lines = []
+    for item, problems in plan.blocked.items():
+        if problems:
+            name = _NAMES[item].capitalize()
+            lines.append(f"{name} cannot be separated yet. Solve this first:")
+            lines += [f"  {one_line(problem)}" for problem in problems]
+    return tuple(lines)
+
+
+def separate_text(items: Sequence[str]) -> str:
+    return " and ".join(_NAMES[item] for item in items)
+
+
+def undo_hint(manifest: Manifest) -> str:
+    """What --undo does in this state, as undo_items decides it."""
+    items = undo_items(manifest)
+    if not items:
+        return f"The {_KEPT}."
+    again = f"To share the {separate_text(items)} again"
+    if manifest.archive_begun:
+        return f"{again}: {COMMAND} --undo. The {_KEPT}."
+    if "projects" in items:
+        again += ", as long as there is no new work"
+    return f"{again}: {COMMAND} --undo"
+
+
 def plan_lines(plan: Plan, personal: Account, work: Account) -> Block:
     free = size_text(shutil.disk_usage(work.home).free)
     return (
@@ -103,16 +145,15 @@ def plan_lines(plan: Plan, personal: Account, work: Account) -> Block:
         f"  from {personal.name}: {path_text(personal.home)}",
         f"  to {work.name}: {path_text(work.home)}",
         *(_history_lines(plan) if "projects" in plan.items else ()),
-        *(_plugin_lines(plan) if "plugins" in plan.items else ()),
+        *(_plugin_lines(plan) if plan.plugins else ()),
         "",
         f"Space needed: {size_text(plan.bytes_needed)} or more. Space free: {free}.",
         *(f"Note: {one_line(note)}" for note in plan.notes),
-        *(f"Problem: {one_line(problem)}" for problem in plan.problems),
-        *(("Solve these problems first.",) if plan.problems else ()),
+        *_blocked_lines(plan),
     )
 
 
-def _swap_block(title: str, folder: Path, after: str) -> Block:
+def _swap_block(title: str, folder: Path, after: str, undo: str) -> Block:
     """A shared link that becomes a folder of the work account's own."""
     item = folder.name
     target = one_line(short(os.readlink(folder)))
@@ -123,20 +164,32 @@ def _swap_block(title: str, folder: Path, after: str) -> Block:
         f"  After: {after}",
         f"  Also:  the copy is prepared in {path_text(staging_path(folder.parent, item))}",
         f"         the link is kept as {path_text(link_path(folder.parent, item))}",
-        f"  Undo:  {COMMAND} --undo",
+        f"  Undo:  {COMMAND} --undo{undo}",
     )
 
 
-def history_block(plan: Plan, work: Account) -> Block:
+def history_block(plan: Plan, work: Account, base: Manifest | None) -> Block:
+    """base is what is separate already."""
     count = count_text(len(plan.copy), "work session")
     after = f"a real folder with copies of {count}, and of any you choose below"
-    return _swap_block("History", work.home / "projects", after)
+    undo = ", until there is new work there or originals are archived"
+    if base and "plugins" in base.done:
+        undo += ". It shares the plugins again too"
+    return _swap_block("History", work.home / "projects", after, undo)
 
 
-def plugins_block(plan: Plan, work: Account) -> Block:
+def plugins_block(plan: Plan, work: Account, base: Manifest | None) -> Block:
+    """base is what is separate already."""
     size = size_text(tree_size(plan.trees[plan.plugins]))
     after = f"a real copy ({size}), whose own plugin lists name paths in itself"
-    return _swap_block("Plugins", work.home / "plugins", after)
+    unless = "unless originals are archived, and new work there stops it"
+    if base and base.archive_begun:
+        undo = f". The {_KEPT}"
+    elif base and "projects" in base.done:
+        undo = f". It shares the history too, {unless}"
+    else:
+        undo = f". If the history is separate by then, it shares that too, {unless}"
+    return _swap_block("Plugins", work.home / "plugins", after, undo)
 
 
 def lists_block(lists: Iterable[Registry]) -> Block:
@@ -171,6 +224,16 @@ def changes_section(blocks: Sequence[Block], personal: Account) -> Block:
     )
 
 
+def leftovers(work: Path) -> list[str]:
+    """The unused copies that a run that stopped has left, with their size."""
+    folders = [staging_path(work, item) for item in ITEMS]
+    return [
+        f"{path_text(folder)} ({size_text(tree_size(scan(folder)[0]))})"
+        for folder in folders
+        if os.path.lexists(folder)
+    ]
+
+
 def summary_lines(
     plan: Plan,
     work: Account,
@@ -203,13 +266,18 @@ def summary_lines(
         kept.append("the personal plugin lists")
     if kept:
         lines.append(f"  Left as it is: {', '.join(kept)}")
+    lines += [
+        f"  Unused copies from a run that stopped are removed: {text}"
+        for text in leftovers(work.home)
+    ]
     return tuple(lines)
 
 
-def _rename_line(source: Path, target: Path) -> str:
-    found = ".cerberus-found" in target.name
-    note = " (Claude made this folder since, so it may hold new work)" if found else ""
-    return f"  {path_text(source)} becomes {path_text(target)}{note}"
+def _rename_lines(source: Path, target: Path) -> Block:
+    line = f"  {path_text(source)} becomes {path_text(target)}"
+    if is_found(target):
+        return (line, f"  Claude made this folder since. {found_text(target)}.")
+    return (line,)
 
 
 def finish_lines(manifest: Manifest, went_on: Sequence[Copied]) -> Block:
@@ -217,10 +285,10 @@ def finish_lines(manifest: Manifest, went_on: Sequence[Copied]) -> Block:
     lines = ["A separation was interrupted. This is left of it:"]
     for item in manifest.pending:
         for source, target in placing(manifest, item):
-            lines.append(_rename_line(source, target))
-    lists = personal_changes(manifest.personal, manifest.work)
-    if lists and manifest.lists == "pending":
-        lines += ["", *lists_block(lists)]
+            lines += _rename_lines(source, target)
+    if manifest.lists == "pending":
+        lists = personal_changes(manifest.personal, manifest.work)
+        lines += ["", *lists_block(lists)] if lists else []
     if went_on:
         lines.append(
             "These sessions were continued on personal since. The work copies lack "
@@ -233,9 +301,10 @@ def finish_lines(manifest: Manifest, went_on: Sequence[Copied]) -> Block:
 def undo_lines(review: Review) -> Block:
     lines = ["This changes files that belong to Claude:"]
     for source, target in review.renames:
-        lines.append(_rename_line(source, target))
-    lines.append("  Nothing is deleted. To go on after this, separate them again:")
-    lines.append(f"  {COMMAND}")
+        lines += _rename_lines(source, target)
+    lines.append(f"  Nothing is deleted. To separate them again: {COMMAND}")
+    if review.keeps_history:
+        lines.append(f"The {_KEPT}: the shared history would miss them.")
     if review.missing:
         verb = "is" if review.missing == 1 else "are"
         lines.append(
@@ -272,6 +341,27 @@ def archive_block(moves: Sequence[tuple[Path, Path]]) -> Block:
     return (
         "This moves original sessions out of ~/.claude/projects.",
         "Plain claude can no longer resume them on the personal account after that:",
-        *(f"  {path_text(old)}\n    to {path_text(new)}" for old, new in moves),
-        "  To undo it, move them back by hand. --undo no longer works after this",
+        *_move_lines(moves),
+        "  To undo it, move them back by hand. After this the history stays separate:",
+        "  --undo then shares only the plugins again, if they are separate",
+    )
+
+
+def _move_lines(moves: Iterable[tuple[Path, Path]]) -> Block:
+    return tuple(
+        line
+        for old, new in moves
+        for line in (f"  {path_text(old)}", f"    to {path_text(new)}")
+    )
+
+
+def archive_summary(chosen: dict[Copied, list[tuple[Path, Path]]]) -> Block:
+    """Every move that was agreed to."""
+    asked = sum(session.asked for session in chosen)
+    work = count_text(len(chosen) - asked, "work session")
+    return (
+        "",
+        "This will now happen:",
+        f"{work} and {count_text(asked, 'other session')} are moved:",
+        *(line for moves in chosen.values() for line in _move_lines(moves)),
     )
