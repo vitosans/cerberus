@@ -3,7 +3,7 @@
 import math
 import re
 import unicodedata
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 
 from cerberus.adapters.query import reset_text
 from cerberus.models import Account, Usage, Window
@@ -22,12 +22,12 @@ def _char_width(char: str) -> int:
     return 2 if unicodedata.east_asian_width(char) in "WF" else 1
 
 
-def _width(text: str) -> int:
+def text_width(text: str) -> int:
     return sum(map(_char_width, text))
 
 
-def _cut(text: str, width: int) -> str:
-    if _width(text) <= width:
+def cut(text: str, width: int) -> str:
+    if text_width(text) <= width:
         return text
     kept, used = [], 1  # for the "…"
     for char in text:
@@ -38,8 +38,8 @@ def _cut(text: str, width: int) -> str:
     return "".join(kept) + "…" if width > 0 else ""
 
 
-def _pad(text: str, width: int) -> str:
-    return text + " " * (width - _width(text))
+def pad(text: str, width: int) -> str:
+    return text + " " * (width - text_width(text))
 
 
 def _percent(left: float) -> str:
@@ -101,7 +101,7 @@ def _compose(
 def _cut_window(number: str, width: int) -> str:
     """Cuts the end off a window's name, and nothing off its percentage."""
     name, percent, left = number.rsplit(" ", 2)
-    return f"{_cut(name, max(width, 1))} {percent} {left}"
+    return f"{cut(name, max(width, 1))} {percent} {left}"
 
 
 def _squeeze(
@@ -121,42 +121,50 @@ def _squeeze(
     name, label, parts = name.rstrip(), label.rstrip(), [*notes, number]
 
     def over(compact: bool = False) -> int:
-        return _width(_compose(name, label, parts, more, compact)) - width
+        return text_width(_compose(name, label, parts, more, compact)) - width
 
     if usage.error is not None and over() > 0:
-        room = _width(parts[0]) - over()
+        room = text_width(parts[0]) - over()
         fits = room >= _SHORTEST_CUT_REASON
-        parts[0] = _cut(parts[0], room) if fits else "unknown"
+        parts[0] = cut(parts[0], room) if fits else "unknown"
     if over() > 0:
-        name = _cut(name, max(_width(name) - over(), _SHORTEST_NAME))
+        name = cut(name, max(text_width(name) - over(), _SHORTEST_NAME))
     if over() > 0:
         label = label[:_SHORTEST_LABEL]
     compact = over() > 0
     if compact and over(compact) > 0 and usage.windows:
-        room = _width(number.rsplit(" ", 2)[0]) - over(compact)
+        room = text_width(number.rsplit(" ", 2)[0]) - over(compact)
         parts[-1] = _cut_window(number, room)
     line = _compose(name, label, parts, more, compact)
     # Only far narrower than 60 columns: better no number than a cut one.
-    return line if _width(line) <= width else _cut(f"{name}  {label} …", width)
+    return line if text_width(line) <= width else cut(f"{name}  {label} …", width)
 
 
-def _line(name: str, label: str, usage: Usage, now: float, width: int) -> str:
+def limits_line(name: str, label: str, usage: Usage, now: float, width: int) -> str:
     """Drops the reset, then shortens names, then omits the roomiest limits."""
     notes = _notes(usage, now)
     for reset, short in ((True, False), (False, False), (False, True)):
         parts = [*notes, *_numbers(usage, reset, short)]
         line = _compose(name, label, parts, more=False)
-        if _width(line) <= width:
+        if text_width(line) <= width:
             return line
     numbers = _numbers(usage, reset=False, short=True)
     for keep in range(len(numbers) - 1, 0, -1):
         line = _compose(name, label, [*notes, *numbers[:keep]], more=True)
-        if _width(line) <= width:
+        if text_width(line) <= width:
             return line
     if not numbers:
-        return _cut(_compose(name, label, notes, more=False), width)
+        return cut(_compose(name, label, notes, more=False), width)
     more = len(numbers) > 1
     return _squeeze(name, label, usage, notes, numbers[0], more, width)
+
+
+def columns(cells: Sequence[tuple[str, str]], width: int) -> list[tuple[str, str]]:
+    """Names and labels, each padded to line up, and long names cut."""
+    names = max((text_width(name) for name, _ in cells), default=0)
+    names = min(names, width // 4)
+    labels = max((text_width(label) for _, label in cells), default=0)
+    return [(pad(cut(name, names), names), pad(label, labels)) for name, label in cells]
 
 
 def table(
@@ -166,13 +174,10 @@ def table(
     width: int,
 ) -> str:
     """One line per account, no wider than width."""
-    rows = [(clean(a.name), clean(a.label.value), a.name) for a in accounts]
-    names = max((_width(row[0]) for row in rows), default=0)
-    names = min(names, width // 4)
-    labels = max((_width(row[1]) for row in rows), default=0)
+    accounts = list(accounts)
+    cells = [(clean(a.name), clean(a.label.value)) for a in accounts]
     lines = []
-    for name, label, key in rows:
-        usage = usages.get(key, Usage(error="not checked"))
-        name, label = _pad(_cut(name, names), names), _pad(label, labels)
-        lines.append(_line(name, label, usage, now, width))
+    for account, (name, label) in zip(accounts, columns(cells, width), strict=True):
+        usage = usages.get(account.name, Usage(error="not checked"))
+        lines.append(limits_line(name, label, usage, now, width))
     return "\n".join(lines)

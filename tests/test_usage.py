@@ -13,10 +13,13 @@ from datetime import UTC, datetime
 import pytest
 from fakes import (
     CODEX_LIMITS,
+    assert_stops,
     codex_server,
     codex_sign_in,
     codex_starts,
     fake_tool,
+    read_pids,
+    sleeping_claude,
 )
 
 from cerberus.adapters import ADAPTERS
@@ -288,32 +291,10 @@ def test_timeout_kills_the_whole_group(home, store, path):
         target=ADAPTERS[Tool.CLAUDE].usage, args=(account,), kwargs={"timeout": 1}
     )
     query.start()
-    (pid,) = _pids(pid_file)
+    (pid,) = read_pids(pid_file)
     query.join()
 
-    _assert_stops(pid)
-
-
-def _pids(path):
-    deadline = time.time() + 5
-    while not (path.exists() and path.read_text()) and time.time() < deadline:
-        time.sleep(0.01)
-    return [int(pid) for pid in path.read_text().split()]
-
-
-def _assert_stops(*pids):
-    deadline = time.time() + 2
-    while any(map(_is_running, pids)) and time.time() < deadline:
-        time.sleep(0.01)
-    assert not any(map(_is_running, pids))
-
-
-def _is_running(pid):
-    try:
-        with open(f"/proc/{pid}/stat") as file:
-            return file.read().rpartition(")")[2].split()[0] != "Z"
-    except (FileNotFoundError, ProcessLookupError):
-        return False
+    assert_stops(pid)
 
 
 def test_one_slow_account_does_not_block_others(home, store, path, monkeypatch):
@@ -333,25 +314,9 @@ def test_one_slow_account_does_not_block_others(home, store, path, monkeypatch):
     assert usages[agy.name].error == "timed out"
 
 
-SLEEPS_WITH_A_CHILD = """import subprocess, time
-child = subprocess.Popen(['sleep', '20'])
-with open({part!r}, 'w') as file:
-    file.write(f'{{os.getpid()}} {{child.pid}}')
-os.replace({part!r}, {pids!r})
-time.sleep(20)
-"""
-
-
-def _sleeping_claude(home):
-    pids = home / "pids"
-    script = SLEEPS_WITH_A_CHILD.format(part=str(home / "part"), pids=str(pids))
-    fake_tool(home, "claude", script)
-    return pids
-
-
 def test_gather_kills_children_at_its_deadline(home, store, path, monkeypatch):
     account = _account(home, store)
-    pids = _sleeping_claude(home)
+    pids = sleeping_claude(home)
     env = dict(os.environ)
     # Gives the child far longer than gather has.
     monkeypatch.setattr(
@@ -363,7 +328,7 @@ def test_gather_kills_children_at_its_deadline(home, store, path, monkeypatch):
     usage = gather([account], store, timeout=0.6)[account.name]
 
     assert usage.error == "timed out"
-    _assert_stops(*_pids(pids))
+    assert_stops(*read_pids(pids))
 
 
 def test_nothing_is_spawned_once_the_kill_has_begun():
@@ -412,18 +377,18 @@ gather(store.accounts().values(), store)
 @pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM, signal.SIGHUP])
 def test_a_signal_ends_gather_and_its_children(home, store, path, signum, mode):
     _account(home, store)
-    pids = _sleeping_claude(home)
+    pids = sleeping_claude(home)
     command = [sys.executable, "-c", GATHER, mode]
     with subprocess.Popen(command, stderr=subprocess.DEVNULL) as process:
         try:
-            found = _pids(pids)
+            found = read_pids(pids)
             process.send_signal(signum)
             code = process.wait(timeout=2)
         finally:
             process.kill()
 
     assert code == -signum
-    _assert_stops(*found)
+    assert_stops(*found)
 
 
 def test_gather_puts_signal_handlers_back(home, store, path):
@@ -448,6 +413,70 @@ def test_gather_works_outside_the_main_thread(home, store, path):
     thread.join()
 
     assert found[account.name].error is None
+
+
+def test_gather_reports_each_account_as_it_finishes(home, store, path, monkeypatch):
+    claude = _account(home, store)
+    agy = _account(home, store, Tool.AGY)
+    fake_tool(home, "claude", _claude_says())
+    claude_reported = threading.Event()
+    waited = []
+
+    def after_claude(account, timeout):
+        waited.append(claude_reported.wait(5))
+        return Usage(error="no answer")
+
+    monkeypatch.setattr(ADAPTERS[Tool.AGY], "usage", after_claude)
+    reports = []
+
+    def report(name, usage):
+        reports.append((name, usage))
+        if name == claude.name:
+            claude_reported.set()
+
+    usages = gather([agy, claude], store, timeout=8, report=report)
+
+    assert waited == [True]
+    assert reports == [(claude.name, usages[claude.name]), (agy.name, usages[agy.name])]
+
+
+def test_gather_reports_a_result_it_need_not_ask_for(home, store, path):
+    account = _account(home, store)
+    fake_tool(home, "claude", _claude_says())
+    first = gather([account], store)
+    reports = []
+
+    gather([account], store, report=lambda *report: reports.append(report))
+
+    assert reports == [(account.name, first[account.name])]
+
+
+@pytest.mark.parametrize("stuck", [False, True])
+def test_a_caller_can_cancel_gather(home, store, path, monkeypatch, stuck):
+    account = _account(home, store)
+    agy = _account(home, store, Tool.AGY)
+    pids = sleeping_claude(home)
+    release = threading.Event()
+    if stuck:  # in a read that killing the children does not end
+        monkeypatch.setattr(
+            ADAPTERS[Tool.AGY], "usage", lambda account, timeout: release.wait(15)
+        )
+    children = Children()
+    query = threading.Thread(
+        target=gather,
+        args=([account, agy], store),
+        kwargs={"children": children},
+        daemon=True,
+    )
+    query.start()
+    found = read_pids(pids)
+
+    children.kill_all()
+    query.join(3)
+
+    release.set()
+    assert not query.is_alive()
+    assert_stops(*found)
 
 
 def test_an_adapter_that_breaks_is_unknown(home, store, monkeypatch):
@@ -522,7 +551,7 @@ def test_slow_codex_times_out_with_gather_and_is_killed(home, store, codex):
     usage = gather([codex], store, timeout=0.5)[codex.name]
 
     assert usage == Usage(error="timed out")
-    _assert_stops(*_pids(pids))
+    assert_stops(*read_pids(pids))
 
 
 def test_cached_never_asks_a_slow_tool(home, store, codex):

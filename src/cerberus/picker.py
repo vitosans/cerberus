@@ -1,0 +1,278 @@
+"""The list of accounts to choose from, drawn in place.
+
+It never starts a tool: it gives back what was chosen, once the terminal is as
+it was and no usage query is left running.
+"""
+
+import threading
+import time
+from collections.abc import Callable, Sequence
+from contextlib import suppress
+from dataclasses import dataclass, replace
+from enum import Enum, auto
+from pathlib import Path
+from queue import Empty, SimpleQueue
+
+from cerberus.adapters.query import Children
+from cerberus.models import Account, Label, Usage
+from cerberus.output import clean, one_line
+from cerberus.terminal import Terminal, TerminalGone
+from cerberus.usage_table import columns, cut, limits_line, pad, text_width
+
+_HELP = "↑↓ choose  ⏎ start  c continue  p pin  d default  q quit"
+_POINTER, _NO_POINTER = " ▸ ", "   "
+_SELECTED, _PLAIN = "\x1b[1;36m", "\x1b[0m"
+_GAP = "  "
+_FEWEST_ROWS = 3  # to show before anything around them
+_MOST_AROUND = 5  # header, help, message and two empty lines
+# Columns that a row keeps beside its marker, or the marker is shortened, or
+# left out.
+_ROOM_BESIDE_LONG, _ROOM_BESIDE_SHORT = 44, 24
+_CLOSE_WAIT = 1.0
+
+Report = Callable[[str, Usage], None]
+
+
+class Action(Enum):
+    START = auto()
+    CONTINUE = auto()
+    PIN = auto()
+    DEFAULT = auto()
+    QUIT = auto()
+
+
+@dataclass(frozen=True)
+class Row:
+    account: Account
+    label: Label
+    usage: Usage | None  # None while it is being asked for
+    pinned: bool
+    default: bool
+    inherited: bool = False  # the pin is a parent folder's
+
+
+@dataclass(frozen=True)
+class State:
+    rows: tuple[Row, ...]
+    selected: int
+    message: str = ""
+    folder: str = ""
+
+
+_MOVES = {"up": -1, "k": -1, "down": 1, "j": 1}
+_ACTIONS = {
+    "enter": Action.START,
+    "c": Action.CONTINUE,
+    "p": Action.PIN,
+    "d": Action.DEFAULT,
+}
+
+
+def on_key(state: State, key: str) -> tuple[State, Action | None]:
+    if key in ("q", "escape"):
+        return state, Action.QUIT
+    if not state.rows:
+        return state, None
+    if key in _MOVES:
+        selected = (state.selected + _MOVES[key]) % len(state.rows)
+        return replace(state, selected=selected), None
+    return state, _ACTIONS.get(key)
+
+
+def folder_text(folder: Path, home: Path) -> str:
+    """The folder, with ~ for home."""
+    for start in (home, home.resolve()):
+        if folder.is_relative_to(start):
+            return str(Path("~") / folder.relative_to(start))
+    return str(folder)
+
+
+def _marker(row: Row, width: int) -> str:
+    """Why the row stands out, in fewer words if there is less room."""
+    if row.pinned and row.inherited:
+        long, short = "pinned by a parent folder", "pinned"
+    elif row.pinned:
+        long, short = "★ pinned here", "★"
+    elif row.default:
+        long = short = "default"
+    else:
+        return ""
+    for text, room in ((long, _ROOM_BESIDE_LONG), (short, _ROOM_BESIDE_SHORT)):
+        if width - text_width(_GAP + text) >= room:
+            return text
+    return ""
+
+
+def _row_lines(rows: Sequence[Row], now: float, width: int) -> list[str]:
+    """One line per account, with the markers under each other."""
+    labels = [
+        "unlabelled" if row.label is Label.UNKNOWN else row.label.value for row in rows
+    ]
+    names = [clean(row.account.name) for row in rows]
+    cells = columns(list(zip(names, labels, strict=True)), width)
+    bodies = []
+    for row, (name, label) in zip(rows, cells, strict=True):
+        marker = _marker(row, width)
+        room = width - text_width(_GAP + marker) if marker else width
+        if row.usage is None:
+            body = cut(_GAP.join((name, label, "checking…")), room)
+        else:
+            body = limits_line(name, label, row.usage, now, room)
+        bodies.append((body, marker, room))
+    widest = max((text_width(body) for body, _, _ in bodies), default=0)
+    return [
+        pad(body, min(widest, room)) + _GAP + marker if marker else body
+        for body, marker, room in bodies
+    ]
+
+
+def _around(state: State, height: int) -> tuple[list[str], list[str]]:
+    """What goes above and below the rows, leaving things out if it is low."""
+    header = [f"cerberus ─ {one_line(state.folder)}"]
+    message = [f" {one_line(state.message)}"] if state.message else []
+    choices = (
+        ([*header, ""], ["", *message, f" {_HELP}"]),
+        (header, [*message, f" {_HELP}"]),
+        ([], message),
+    )
+    fewest = min(len(state.rows), _FEWEST_ROWS)
+    for above, below in choices:
+        if height - len(above) - len(below) >= fewest:
+            return above, below
+    return [], []
+
+
+def render(
+    state: State,
+    width: int,
+    *,
+    height: int | None = None,
+    now: float = 0,
+    color: bool = False,
+) -> list[str]:
+    """The lines to show, scrolled to the selected row if height is too low."""
+    if height is None:
+        height = len(state.rows) + _MOST_AROUND
+    above, below = _around(state, height)
+    room = height - len(above) - len(below)
+    first = max(0, min(state.selected - room // 2, len(state.rows) - room))
+    lines = []
+    row_lines = _row_lines(state.rows, now, max(1, width - len(_POINTER)))
+    for index, line in list(enumerate(row_lines))[first : first + room]:
+        selected = index == state.selected
+        line = cut((_POINTER if selected else _NO_POINTER) + line, width).rstrip()
+        lines.append(_SELECTED + line + _PLAIN if selected and color else line)
+    return [
+        *(cut(line, width) for line in above),
+        *lines,
+        *(cut(line, width) for line in below),
+    ]
+
+
+class _Refresh:
+    """The usage queries, asked in the background until they are stopped."""
+
+    def __init__(self, ask: Callable[[Children, Report], object], wake: Callable):
+        self._ask, self._wake = ask, wake
+        self._children = Children()
+        self._found: SimpleQueue[tuple[str, Usage] | None] = SimpleQueue()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def start_once(self) -> None:
+        if self._thread.ident is None:
+            self._thread.start()
+
+    def _run(self) -> None:
+        # Printed here an error would spoil the list. The rows left without an
+        # answer say that there is none.
+        with suppress(Exception):
+            self._ask(self._children, self._report)
+        self._put(None)
+
+    def _report(self, name: str, usage: Usage) -> None:
+        self._put((name, usage))
+
+    def _put(self, found: tuple[str, Usage] | None) -> None:
+        self._found.put(found)
+        self._wake()
+
+    def update(self, state: State) -> State:
+        """The state with what was found since the last time."""
+        rows = state.rows
+        while True:
+            try:
+                found = self._found.get_nowait()
+            except Empty:
+                return replace(state, rows=rows)
+            if found is None:
+                missing = Usage(error="could not read usage")
+                rows = tuple(
+                    replace(row, usage=missing) if row.usage is None else row
+                    for row in rows
+                )
+            else:
+                name, usage = found
+                rows = tuple(
+                    replace(row, usage=usage) if row.account.name == name else row
+                    for row in rows
+                )
+
+    def stop(self) -> None:
+        """Kill the tools, and wait a moment for them to be cleaned up."""
+        self._children.kill_all()
+        if self._thread.ident is not None:
+            self._thread.join(_CLOSE_WAIT)
+
+
+def _choose(
+    state: State,
+    refresh: _Refresh,
+    change: Callable[[State, Action], State],
+    tty: Terminal,
+    color: bool,
+) -> tuple[Action, str] | None:
+    while not tty.ended:
+        width, height = tty.size()
+        # The last column stays empty, as writing there can wrap.
+        width = max(1, width - 1)
+        lines = render(state, width, height=height, now=time.time(), color=color)
+        tty.draw(lines)
+        refresh.start_once()
+        keys = tty.keys()
+        state = refresh.update(state)
+        for key in keys:
+            if key == "ctrl-c":
+                raise KeyboardInterrupt
+            state, action = on_key(state, key)
+            if action is Action.QUIT:
+                return None
+            if action in (Action.START, Action.CONTINUE):
+                return action, state.rows[state.selected].account.name
+            if action is not None:
+                state = change(state, action)
+    return None
+
+
+def pick(
+    state: State,
+    refresh: Callable[[Children, Report], object],
+    change: Callable[[State, Action], State],
+    tty: Terminal,
+    *,
+    color: bool = True,
+) -> tuple[Action, str] | None:
+    """START or CONTINUE and an account's name, or None to quit.
+
+    refresh runs in the background, records the tools it starts and reports
+    each account's usage. change carries out PIN and DEFAULT and gives the new
+    state. Ctrl-C raises KeyboardInterrupt.
+    """
+    asking = _Refresh(refresh, tty.wake)
+    try:
+        with tty.opened():
+            try:
+                return _choose(state, asking, change, tty, color)
+            finally:
+                asking.stop()
+    except TerminalGone:
+        return None

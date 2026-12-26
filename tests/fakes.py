@@ -6,6 +6,7 @@ import json
 import os
 import sqlite3
 import sys
+import time
 from contextlib import closing
 from pathlib import Path
 
@@ -207,3 +208,41 @@ def codex_starts(home: Path) -> list[str]:
     """The folder of each start of the fake server."""
     log = home / "codex.starts"
     return log.read_text().splitlines() if log.exists() else []
+
+
+SLEEPS_WITH_A_CHILD = """import subprocess, time
+child = subprocess.Popen(['sleep', '20'])
+with open({part!r}, 'w') as file:
+    file.write(f'{{os.getpid()}} {{child.pid}}')
+os.replace({part!r}, {pids!r})
+time.sleep(20)
+"""
+
+
+def sleeping_claude(home):
+    pids = home / "pids"
+    script = SLEEPS_WITH_A_CHILD.format(part=str(home / "part"), pids=str(pids))
+    fake_tool(home, "claude", script)
+    return pids
+
+
+def read_pids(path):
+    deadline = time.time() + 5
+    while not (path.exists() and path.read_text()) and time.time() < deadline:
+        time.sleep(0.01)
+    return [int(pid) for pid in path.read_text().split()]
+
+
+def assert_stops(*pids):
+    deadline = time.time() + 2
+    while any(map(is_running, pids)) and time.time() < deadline:
+        time.sleep(0.01)
+    assert not any(map(is_running, pids))
+
+
+def is_running(pid):
+    try:
+        with open(f"/proc/{pid}/stat") as file:
+            return file.read().rpartition(")")[2].split()[0] != "Z"
+    except (FileNotFoundError, ProcessLookupError):
+        return False

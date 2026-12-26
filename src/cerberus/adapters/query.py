@@ -68,6 +68,11 @@ class Children:
         with self._lock:
             self._live.discard(process)
 
+    @property
+    def killed(self) -> bool:
+        """Whether kill_all was called, after which nothing more can start."""
+        return self._killing
+
     def kill_all(self) -> None:
         with self._lock:
             self._killing = True

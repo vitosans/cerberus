@@ -10,8 +10,8 @@ import math
 import os
 import threading
 import time
-from collections.abc import Iterable, Iterator
-from concurrent.futures import Future, wait
+from collections.abc import Callable, Iterable, Iterator
+from concurrent.futures import FIRST_COMPLETED, Future, wait
 from contextlib import contextmanager
 from dataclasses import asdict, replace
 
@@ -183,39 +183,38 @@ def _start(account: Account, timeout: float, children: Children) -> Future:
     return future
 
 
-def _wait(futures: Iterable[Future], deadline: float) -> set[Future]:
-    """Those that finished by the deadline, waiting a slice at a time."""
-    done, waiting = set(), set(futures)
-    while waiting:
+def _finished(
+    futures: Iterable[Future], deadline: float, children: Children
+) -> Iterator[Future]:
+    """Each as it finishes, until the deadline or until the children are killed."""
+    waiting = set(futures)
+    while waiting and not children.killed:
         left = max(0, deadline - time.monotonic())
-        finished, waiting = wait(waiting, timeout=min(_WAIT_SLICE, left))
-        done |= finished
-        if left <= _WAIT_SLICE:
+        pause = min(_WAIT_SLICE, left)
+        done, waiting = wait(waiting, timeout=pause, return_when=FIRST_COMPLETED)
+        yield from done
+        if left == 0:
             break
-    return done
 
 
-def _ask_all(pending: list[Account], deadline: float) -> dict[str, _Reading]:
+def _ask_all(
+    pending: list[Account],
+    deadline: float,
+    children: Children,
+    answered: Callable[[Account, _Reading], None],
+) -> None:
     """Ask at the same time, and kill whatever misses the deadline."""
-    children = Children()
     with killed_on_signals(children):
         try:
             left = max(0, deadline - time.monotonic())
-            futures = {
-                account.name: _start(account, left, children) for account in pending
-            }
-            done = _wait(futures.values(), deadline)
+            waiting = {_start(each, left, children): each for each in pending}
+            for future in _finished(list(waiting), deadline, children):
+                answered(waiting.pop(future), future.result())
         finally:
             # Also on an interrupt. Those that finished have no child left.
             children.kill_all()
-    answers = {}
-    for account in pending:
-        future = futures[account.name]
-        late = future not in done
-        answers[account.name] = (
-            _failed(account, "timed out") if late else future.result()
-        )
-    return answers
+    for account in waiting.values():
+        answered(account, _failed(account, "timed out"))
 
 
 def _expire(usage: Usage, now: float) -> Usage:
@@ -254,40 +253,55 @@ def _fallback(
     return replace(kept, error=failed.error)
 
 
+def _ignore(_name: str, _usage: Usage) -> None:
+    """The report nobody asked for."""
+
+
 def gather(
     accounts: Iterable[Account],
     store: Store,
     *,
     max_age: float = 180,
     timeout: float = 30,
+    children: Children | None = None,
+    report: Callable[[str, Usage], None] = _ignore,
 ) -> dict[str, Usage]:
     """What each account has left, taking no longer than timeout.
 
     A result younger than max_age is not asked for again. A failed query
     gives the last numbers of the same login, with the reason in error. A tool
     that has to be asked for the login is always asked for both.
+
+    report is given each account's name and usage as soon as they are known.
+    Another thread can cancel by killing all children, which must be new: the
+    accounts not known by then have timed out.
     """
     deadline = time.monotonic() + timeout
     entries = _load(store)
-    results, pending = {}, []
+    results, pending, fresh = {}, [], {}
+
+    def settle(account: Account, usage: Usage) -> None:
+        results[account.name] = usage
+        report(account.name, usage)
+
+    def answered(account: Account, reading: _Reading) -> None:
+        answer, identity = reading
+        usage = _expire(answer, time.time())
+        if usage.error is not None:
+            usage = _fallback(account, identity, entries.get(account.name), usage)
+        elif identity != "":
+            fresh[account.name] = _entry(account, identity, usage)
+        settle(account, usage)
+
     for account in accounts:
         identity = _quick_identity(account)
         known = _match(entries.get(account.name), account, identity)
         now = time.time()
         fresh_enough = known and 0 <= now - known.measured_at <= max_age
         if fresh_enough and _expire(known, now) == known:
-            results[account.name] = known
+            settle(account, known)
         else:
             pending.append(account)
-    answers = _ask_all(pending, deadline)
-    fresh = {}
-    for account in pending:
-        answer, identity = answers[account.name]
-        usage = _expire(answer, time.time())
-        if usage.error is not None:
-            usage = _fallback(account, identity, entries.get(account.name), usage)
-        elif identity != "":
-            fresh[account.name] = _entry(account, identity, usage)
-        results[account.name] = usage
+    _ask_all(pending, deadline, children or Children(), answered)
     _save(store, fresh)
     return results
