@@ -10,11 +10,27 @@ import shlex
 from cerberus.adapters import adapter_for
 from cerberus.models import Account, Label, Tool
 from cerberus.past_use import count_other
+from cerberus.policy import account_label
 from cerberus.store import Store
 
 # Not work|personal, which a shell would take for a pipe and label as work.
 LABEL_TO_CHOOSE = "LABEL, with work or personal for LABEL"
 ID_SHOWN = 8  # characters, and the fewest that --identity accepts
+
+
+def label_now(account: Account, store: Store) -> Label:
+    """The label of whoever is signed in, unless only the tool can tell.
+
+    Then it is the stored one: starting the account checks it.
+    """
+    adapter = adapter_for(account.tool)
+    if adapter.slow_identity:
+        return account.label
+    return account_label(
+        account,
+        adapter.identity(account),
+        lambda found: store.identity_label(account.tool, found),
+    )
 
 
 def sign_in_command(account: Account) -> str:

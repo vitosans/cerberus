@@ -6,7 +6,8 @@ import math
 import shutil
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from dataclasses import replace
 from pathlib import Path
 
 from cerberus import account_commands
@@ -18,13 +19,16 @@ from cerberus.account_commands import (
     recognise,
     resolve_account,
 )
-from cerberus.adapters import NoAdapter
+from cerberus.adapters import NoAdapter, adapter_for
+from cerberus.confirm import confirm
 from cerberus.doctor import doctor
+from cerberus.labels import label_now
 from cerberus.launch import Seen, ToolMissing, login_key, start
 from cerberus.migrate_command import migrate_claude
 from cerberus.models import Account, Label, Session, Tool, Usage
 from cerberus.output import age_text, clean, say, warn
 from cerberus.picker_command import can_draw, choose
+from cerberus.pins import pin_question, unpin_question
 from cerberus.sessions import SessionIndex
 from cerberus.store import Store, StoreError
 from cerberus.usage import gather, table
@@ -52,13 +56,10 @@ def _start(
     cwd: Path,
     store: Store,
     seen: Seen,
-    *,
-    resume: Session | None = None,
-    content: Label | None = None,
+    **given: object,
 ) -> int:
-    given = {"resume": resume, "content": content, "seen": seen}
     try:
-        return start(account, args.rest, cwd, store, **given)
+        return start(account, args.rest, cwd, store, seen=seen, **given)
     except ValueError as error:
         raise CommandError(str(error)) from error
 
@@ -71,12 +72,28 @@ def _run(args: argparse.Namespace, store: Store) -> int:
     return _start(account, args, cwd, store, seen)
 
 
+def _name_older(
+    index: SessionIndex, account: Account, older: Sequence[Session], label: Label
+) -> None:
+    """After a no to the newest session: the next one that has this label."""
+    found = next((s for s in older if index.label(s, account) is label), None)
+    index.save()
+    if found is None:
+        return
+    age = age_text(max(0, time.time() - found.updated))
+    resume = " ".join(adapter_for(account.tool).resume_args(found.id))
+    warn(
+        f"An older session here is {label}, like the account, from {age} ago. To "
+        f"open it: cerberus run {account.name} -- {resume}"
+    )
+
+
 def _continue(args: argparse.Namespace, store: Store) -> int:
     cwd = _here()
     chosen, _ = resolve_account(store, args.account, cwd)
     index = SessionIndex(store)
     try:
-        session = next(iter(index.list(chosen, cwd)), None)
+        session, *older = index.list(chosen, cwd) or [None]
         since = session.updated if session else 0
         newer = index.latest_elsewhere(cwd, chosen, since)
     except OSError as error:
@@ -98,7 +115,13 @@ def _continue(args: argparse.Namespace, store: Store) -> int:
     # After recognise, which can give the login its label.
     content = index.label(session, account)
     index.save()
-    return _start(account, args, cwd, store, seen, resume=session, content=content)
+
+    def declined(label: Label) -> None:
+        if label is not Label.UNKNOWN:
+            _name_older(index, account, older, label)
+
+    given = {"resume": session, "content": content, "declined": declined}
+    return _start(account, args, cwd, store, seen, **given)
 
 
 def _usage_json(account: Account, usage: Usage) -> dict:
@@ -123,12 +146,17 @@ def _usage_json(account: Account, usage: Usage) -> dict:
     }
 
 
+def _with_labels_now(accounts: dict[str, Account], store: Store) -> dict[str, Account]:
+    return {n: replace(a, label=label_now(a, store)) for n, a in accounts.items()}
+
+
 def _usage(args: argparse.Namespace, store: Store) -> int:
     accounts = store.accounts()
     if not accounts and not args.json:
         say(HOW_TO_ADD)
         return 0
     usages = gather(accounts.values(), store)
+    accounts = _with_labels_now(accounts, store)
     if args.json:
         data = {n: _usage_json(a, usages[n]) for n, a in accounts.items()}
         print(json.dumps(data, indent=2, allow_nan=False))
@@ -146,11 +174,25 @@ def _show_pin(store: Store, cwd: Path) -> int:
     except NoChoice as error:
         say(str(error))
         return 0
-    say(f"A start here uses {account.name} ({account.tool}, {account.label}): {why}.")
+    label = label_now(account, store)
+    say(f"A start here uses {account.name} ({account.tool}, {label}): {why}.")
     return 0
 
 
+def _agree(question: Callable[[], str | None]) -> None:
+    """Ask, if there is a question. Raises CommandError without a yes, or if it
+    would be another one by then."""
+    asked = question()
+    if asked is None:
+        return
+    if not confirm([asked]):
+        raise CommandError("Nothing was changed.")
+    if question() != asked:
+        raise CommandError("The pins or labels changed meanwhile: try again.")
+
+
 def _clear_pin(store: Store, cwd: Path) -> int:
+    _agree(lambda: unpin_question(store, cwd))
     removed = store.unpin(cwd)
     say(f"Unpinned {cwd}." if removed else "This folder has no pin of its own.")
     if pin := store.pin_for(cwd):
@@ -165,8 +207,9 @@ def _pin(args: argparse.Namespace, store: Store) -> int:
     if args.account is None:
         return _show_pin(store, cwd)
     account = find_account(store, args.account)
+    _agree(lambda: pin_question(store, cwd, account.name))
     store.pin(cwd, account.name)
-    say(f"Pinned {cwd} to {account.name} ({account.label}).")
+    say(f"Pinned {cwd} to {account.name} ({label_now(account, store)}).")
     return 0
 
 

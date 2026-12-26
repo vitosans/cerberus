@@ -273,6 +273,8 @@ def _state(account: Account) -> str:
     identity = read_login(account)
     if identity == "":
         return "login cannot be read"
+    if account.tool is Tool.AGY:
+        return "agy names no login"
     if identity is None and adapter_for(account.tool).slow_identity:
         return "not signed in"
     if account.identity is None:

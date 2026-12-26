@@ -38,7 +38,7 @@ def test_anything_but_yes_is_no(answer):
     assert ask(answer)[0] is False
 
 
-@pytest.mark.parametrize("answer", ["y\n", "Y\n"])
+@pytest.mark.parametrize("answer", ["y\n", "Y\n", "yes\n", " YES \n"])
 def test_yes(answer):
     assert ask(answer)[0] is True
 

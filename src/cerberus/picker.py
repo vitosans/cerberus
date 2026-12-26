@@ -40,6 +40,7 @@ class Action(Enum):
     START = auto()
     CONTINUE = auto()
     PIN = auto()
+    PIN_AGREED = auto()  # after a question about it
     DEFAULT = auto()
     QUIT = auto()
 
@@ -60,6 +61,7 @@ class State:
     selected: int
     message: str = ""
     folder: str = ""
+    asking: bool = False  # whether the message is a question that y agrees to
 
 
 _MOVES = {"up": -1, "k": -1, "down": 1, "j": 1}
@@ -72,6 +74,10 @@ _ACTIONS = {
 
 
 def on_key(state: State, key: str) -> tuple[State, Action | None]:
+    if state.asking:
+        if key == "y":
+            return replace(state, asking=False), Action.PIN_AGREED
+        return replace(state, asking=False, message="Nothing was changed."), None
     if key in ("q", "escape"):
         return state, Action.QUIT
     if not state.rows:
@@ -258,6 +264,8 @@ def _choose(
                 return action, state.rows[state.selected].account.name
             if action is not None:
                 state = change(state, action)
+            if state.asking:
+                break  # what was typed before the question is no answer to it
     return None
 
 
@@ -272,7 +280,7 @@ def pick(
     """START or CONTINUE and an account's name, or None to quit.
 
     refresh runs in the background, records the tools it starts and reports
-    each account's usage. change carries out PIN and DEFAULT and gives the new
+    each account's usage. change carries out the other actions and gives the new
     state. Ctrl-C raises KeyboardInterrupt.
     """
     asking = _Refresh(refresh, tty.wake)

@@ -382,6 +382,29 @@ def test_continue_with_work_session_on_personal_is_refused_without_terminal(
     assert "work → personal" in output and "needs a terminal" in output
 
 
+def test_continue_names_an_older_session_that_matches(
+    work, personal, folder, started, capsys
+):
+    claude_session(personal, folder, "oldest", HOME_ID, age=300)
+    claude_session(personal, folder, "older", HOME_ID, age=200)
+    claude_session(personal, folder, "unsure", "someone-else", age=100)
+    claude_session(personal, folder, "newest", WORK_ID, age=10)
+    assert main(["continue", personal.name]) == 1
+    assert started.calls == []
+    error = capsys.readouterr().err
+    assert "older session here is personal" in error
+    assert f"cerberus run {personal.name} -- --resume older" in error
+
+
+def test_continue_names_no_older_session_that_does_not_match(
+    work, personal, folder, capsys
+):
+    claude_session(personal, folder, "unsure", "someone-else", age=100)
+    claude_session(personal, folder, "newest", WORK_ID, age=10)
+    assert main(["continue", personal.name]) == 1
+    assert "older" not in capsys.readouterr().err
+
+
 def test_continue_with_an_unknown_owner_asks(personal, folder, started, asked):
     claude_session(personal, folder, "s1", "someone-else")
     assert main(["continue", personal.name]) == 0
@@ -489,8 +512,8 @@ def test_changed_identity_is_unlabelled_until_relabelled(
     sign_in(personal.home, NEW_ID)
     assert main(["continue", personal.name]) == 1
     output = capsys.readouterr()
-    assert output.err.count("\n") == 1
-    assert "different login" in output.err
+    warning, refusal = output.err.splitlines()
+    assert "different login" in warning and refusal == "Not started."
     assert f"cerberus account label {personal.name}" in output.err
     assert "personal → unknown" in output.out
     assert store.accounts()[personal.name] == personal
@@ -636,7 +659,7 @@ def test_a_codex_login_that_cannot_be_read_is_asked_about(
     codex_session(codex.home, folder, owner=WORK_ID)
     codex_sign_in(codex.home, WORK_ID, on={"account/read": "sys.exit(1)"})
     assert main(["continue", "codex"]) == 0
-    assert "could not tell whether account codex" in asked[0]
+    assert "login of account codex could not be read" in asked[0]
     assert len(codex_starts(home)) == 2
 
 
@@ -852,6 +875,15 @@ def test_second_agy_account_is_refused(store, home, capsys):
     assert main(agy) == 1
     assert "reported suspensions" in one_error_line(capsys)
     assert set(store.accounts()) == {"agy"}
+
+
+def test_adding_agy_says_what_its_label_covers(capsys):
+    agy = ["account", "add", "agy", "--tool", "agy", "--label", "personal"]
+    assert main(agy) == 0
+    note = "past agy conversations now count as"
+    assert f"{note} personal too" in capsys.readouterr().out
+    assert main(ADD) == 0
+    assert note not in capsys.readouterr().out
 
 
 # account label
@@ -1085,6 +1117,7 @@ def test_list_shows_the_state_of_every_login(store, work, personal, home, capsys
     (broken.home / ".claude.json").write_text("{")
     add(store, "late", home=home / ".claude-late")
     add(store, "codex", Tool.CODEX, home=home / ".codex")
+    add(store, "agy", Tool.AGY, home=home / ".gemini")
     add(store, "out", Tool.CODEX, home=home / ".codex-b", identity=WORK_ID)
     assert main(["account", "list"]) == 0
     output = capsys.readouterr().out
@@ -1096,6 +1129,7 @@ def test_list_shows_the_state_of_every_login(store, work, personal, home, capsys
     assert "default" not in lines[personal.name]
     assert "login cannot be read" in lines["broken"]
     assert "not recorded" in lines["late"]
+    assert "agy names no login" in lines["agy"]
     assert "not signed in" in lines["codex"] and "not signed in" in lines["out"]
     for hidden in (WORK_ID, NEW_ID, HOME_ID, "a@b.example"):
         assert hidden not in output
@@ -1133,7 +1167,7 @@ def test_remove_keeps_the_tools_folder(store, work, capsys):
 
 
 def test_removed_account_leaves_its_pins_as_errors(
-    store, work, personal, folder, home, capsys, started
+    store, work, personal, folder, home, capsys, started, monkeypatch
 ):
     store.pin(folder, personal.name)
     store.pin(home / "other", personal.name)
@@ -1148,6 +1182,7 @@ def test_removed_account_leaves_its_pins_as_errors(
     error = one_error_line(capsys)
     assert "with that name again" in error and "cerberus pin --clear" in error
     assert started.calls == []
+    monkeypatch.setattr(cli, "confirm", lambda lines: True)
     assert main(["pin", "--clear"]) == 0
     assert store.pin_for(folder) is None
     assert main(["run"]) == 0
@@ -1194,6 +1229,96 @@ def test_pin_to_a_missing_account_is_an_error(store, work, folder, capsys):
     assert "gone" in capsys.readouterr().err
 
 
+@pytest.fixture
+def pin_answers(monkeypatch):
+    """Questions about a pin, answered with what is put in the list, or no."""
+    questions, answers = [], []
+
+    def confirm(lines, **options):
+        assert options.get("default", False) is False
+        questions.append("\n".join(lines))
+        return answers.pop() if answers else False
+
+    monkeypatch.setattr(cli, "confirm", confirm)
+    return questions, answers
+
+
+@pytest.mark.parametrize("place", ["here", "above"])
+def test_a_pin_to_the_other_label_is_asked_about(
+    store, work, personal, folder, pin_answers, place, capsys
+):
+    questions, answers = pin_answers
+    pinned = folder if place == "here" else folder.parent
+    store.pin(pinned, work.name)
+    assert main(["pin", personal.name]) == 1
+    assert "Nothing was changed" in one_error_line(capsys)
+    [question] = questions
+    assert "claude-work (work)" in question and "claude-home (personal)" in question
+    assert store.pin_for(folder) == (pinned, work.name)
+    answers.append(True)
+    assert main(["pin", personal.name]) == 0
+    assert store.pin_for(folder) == (folder, personal.name)
+
+
+def test_a_pin_goes_by_who_is_signed_in(store, work, personal, folder, pin_answers):
+    store.pin(folder, work.name)
+    sign_in(personal.home, WORK_ID)
+    assert main(["pin", personal.name]) == 0
+    assert pin_answers[0] == []
+
+
+def test_a_pin_of_or_to_the_unknown_is_asked_about(
+    store, work, personal, folder, pin_answers
+):
+    questions, _ = pin_answers
+    store.pin(folder, "gone")
+    assert main(["pin", work.name]) == 1
+    store.pin(folder, work.name)
+    sign_in(work.home, NEW_ID)
+    sign_in(personal.home, NEW_ID)
+    assert main(["pin", personal.name]) == 1
+    assert "gone (no such account)" in questions[0]
+    assert "claude-work (unknown)" in questions[1]
+    # The same account is no change, whoever it is.
+    assert main(["pin", work.name]) == 0
+
+
+def test_a_first_pin_is_not_asked_about(store, personal, folder, pin_answers):
+    assert main(["pin", personal.name]) == 0
+    assert pin_answers[0] == []
+
+
+def test_unpinning_names_what_applies_next(
+    store, work, personal, folder, pin_answers, capsys
+):
+    questions, answers = pin_answers
+    store.pin(folder, work.name)
+    assert main(["pin", "--clear"]) == 1
+    assert "the default account claude-work (work)" in questions[-1]
+    store.pin(folder.parent, personal.name)
+    assert main(["pin", "--clear"]) == 1
+    assert f"claude-home (personal), pinned at {folder.parent}" in questions[-1]
+    assert store.pin_for(folder) == (folder, work.name)
+    answers.append(True)
+    assert main(["pin", "--clear"]) == 0
+    assert store.pin_for(folder) == (folder.parent, personal.name)
+
+
+def test_a_pin_that_changes_during_the_question_is_left_alone(
+    store, work, personal, folder, monkeypatch, capsys
+):
+    store.pin(folder, work.name)
+
+    def confirm(lines):
+        store.pin(folder, "third")
+        return True
+
+    monkeypatch.setattr(cli, "confirm", confirm)
+    assert main(["pin", personal.name]) == 1
+    assert "changed meanwhile" in one_error_line(capsys)
+    assert store.pin_for(folder) == (folder, "third")
+
+
 def test_pin_clear_removes_only_this_folders_pin(store, work, folder, capsys):
     store.pin(folder, work.name)
     store.pin(folder.parent, work.name)
@@ -1234,6 +1359,36 @@ def test_usage_json_is_valid(work, personal, monkeypatch, capsys):
     assert data[personal.name]["error"] == "timed out"
     assert data[personal.name]["unlimited"] is False
     assert data[personal.name]["measured_at"] is None
+
+
+def test_usage_and_pin_show_the_label_of_who_is_signed_in(
+    store, work, personal, folder, monkeypatch, capsys
+):
+    sign_in(work.home, HOME_ID)
+    sign_in(personal.home, NEW_ID)
+    failed = Usage(error="timed out")
+    gives(monkeypatch, {work.name: failed, personal.name: failed})
+    assert main(["usage", "--json"]) == 0
+    data = strict(capsys.readouterr().out)
+    assert data[work.name]["label"] == "personal"
+    assert data[personal.name]["label"] == "unknown"
+    assert main(["usage"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert "personal" in lines[0] and "work " not in lines[0].replace("-work", "")
+    assert main(["pin", work.name]) == 0
+    assert f"{work.name} (personal)" in capsys.readouterr().out
+    assert main(["pin"]) == 0
+    assert "(claude, personal)" in capsys.readouterr().out
+
+
+def test_usage_and_pin_do_not_ask_codex_who_is_signed_in(
+    store, home, monkeypatch, capsys
+):
+    add(store, "codex", Tool.CODEX, identity=WORK_ID, home=home / ".codex")
+    gives(monkeypatch, {"codex": Usage(error="timed out")})
+    assert main(["usage"]) == main(["pin", "codex"]) == 0
+    assert "(work)" in capsys.readouterr().out
+    assert codex_starts(home) == []
 
 
 def test_usage_without_accounts(capsys):

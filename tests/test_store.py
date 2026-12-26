@@ -1,9 +1,11 @@
+import errno
 import json
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
+from cerberus import store as store_module
 from cerberus.models import Account, Label, Tool
 from cerberus.store import Store, StoreError
 
@@ -289,6 +291,9 @@ _USES = {
         (_ACCOUNTS, _bad_entry(extra_args=[3])),
         (_ACCOUNTS, _bad_entry(identity=3)),
         (_ACCOUNTS, _bad_entry(identity="")),
+        (_ACCOUNTS, _bad_entry(home="/a\0b")),
+        (_ACCOUNTS, _bad_entry(home="/a\ud800b")),
+        (_ACCOUNTS, _bad_entry(extra_args=["a\0b"])),
     ],
 )
 def test_wrong_value_type_is_reported_and_kept(store, home, file, values):
@@ -314,6 +319,7 @@ def test_wrong_value_type_is_reported_and_kept(store, home, file, values):
         {"extra_args": (3,)},
         {"identity": 3},
         {"identity": ""},
+        {"home": Path("/a\0b")},
     ],
 )
 def test_save_rejects_invalid_account(store, account, home, changes):
@@ -323,6 +329,33 @@ def test_save_rejects_invalid_account(store, account, home, changes):
     with pytest.raises(StoreError, match="claude-work"):
         store.save_account(replace(account, **changes))
     assert f.read_bytes() == before
+
+
+def test_an_invalid_account_is_named(store, home):
+    file = home / _ACCOUNTS
+    file.parent.mkdir(parents=True)
+    good, bad = json.dumps(_ENTRY), json.dumps({**_ENTRY, "label": "boss"})
+    file.write_text(f'{{"version": 1, "accounts": {{"good": {good}, "bad": {bad}}}}}')
+    with pytest.raises(StoreError, match="account 'bad'"):
+        store.accounts()
+
+
+@pytest.mark.parametrize("file", [_PINS, _CONSENTS, _IDENTITIES, _ACCOUNTS])
+def test_deep_nesting_is_reported(store, home, file):
+    path = home / file
+    path.parent.mkdir(parents=True)
+    path.write_text("[" * 200_000)
+    with pytest.raises(StoreError, match=path.name):
+        _USES[file][0](store, home)
+
+
+def test_a_lock_that_fails_is_reported(store, account, monkeypatch):
+    def fail(*_args):
+        raise OSError(errno.ENOLCK, "No locks available")
+
+    monkeypatch.setattr(store_module.fcntl, "flock", fail)
+    with pytest.raises(StoreError, match="cannot lock .*No locks available"):
+        store.save_account(account)
 
 
 def test_unidentified_login_gets_no_label(store, home):

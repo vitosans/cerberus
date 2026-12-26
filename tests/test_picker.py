@@ -461,10 +461,14 @@ def test_p_pins_and_unpins_and_stays_open(accounts, store, folder, launch):
     picker = launch()
     picker.until(lambda s: "▸ claude-home" in s.text and "by a parent folder" in s.text)
     picker.type("kp")
+    picker.until("[y/N] Pinned to claude-home (personal). Pin to claude-work (work)")
+    picker.type("y")
     picker.until("★ pinned here")
     picker.until("Pinned this folder to claude-work.")
     assert store.pin_for(folder) == (folder, "claude-work")
     picker.type("p")
+    picker.until("[y/N] Unpin from claude-work (work)?")
+    picker.type("y")
     text = picker.until("Removed this folder's pin.")
     assert "still applies" in text and "pinned by a parent folder" in text
     assert store.pin_for(folder) == (folder.parent, "claude-home")
@@ -473,6 +477,21 @@ def test_p_pins_and_unpins_and_stays_open(accounts, store, folder, launch):
     picker.type("jp")
     picker.until("Pinned this folder to claude-home.")
     assert store.pin_for(folder) == (folder, "claude-home")
+
+
+@pytest.mark.parametrize("key", ["n", "p", "\r", "q", "j"])
+def test_only_y_answers_a_question_about_a_pin(accounts, store, folder, launch, key):
+    store.pin(folder, "claude-work")
+    picker = launch()
+    picker.selected("claude-work")
+    # The y typed too early must not answer a question that was not shown yet.
+    picker.type("jpy")
+    picker.until("Pin to claude-home (personal) instead?")
+    picker.type(key)
+    picker.until("Nothing was changed.")
+    picker.selected("claude-home")
+    assert store.pin_for(folder) == (folder, "claude-work")
+    assert picker.process.poll() is None
 
 
 def test_d_sets_the_default_and_stays_open(accounts, store, launch):

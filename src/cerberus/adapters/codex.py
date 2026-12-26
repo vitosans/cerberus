@@ -49,6 +49,12 @@ def _first_meta(path: Path) -> dict:
         return _payload(parse_record(file.readline()), "session_meta")
 
 
+def _ran_by_itself(meta: dict) -> bool:
+    """Whether it was codex exec, or a sub-agent, whose source is no text."""
+    source = meta.get("source")
+    return source == "exec" or not isinstance(source, str | None)
+
+
 def _file_id(path: Path) -> str:
     """The session ID in the file name, for when its metadata is damaged."""
     named = _FILE_NAME.fullmatch(path.stem)
@@ -213,7 +219,13 @@ def _usage(answer: Answer) -> Usage:
 class CodexAdapter:
     tool = Tool.CODEX
     binary = "codex"
-    scrub = ("CODEX_HOME", "OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL")
+    scrub = (
+        "CODEX_HOME",
+        "OPENAI_API_KEY",
+        "CODEX_API_KEY",
+        "CODEX_ACCESS_TOKEN",
+        "OPENAI_BASE_URL",
+    )
     slow_identity = True
 
     def env(self, account: Account) -> dict[str, str]:
@@ -263,12 +275,12 @@ class CodexAdapter:
         return [path for path in paths if _is_in(path, wanted)]
 
     def read_session(self, path: Path) -> Session | None:
-        """None if nobody typed anything in it, or it is a codex exec run.
+        """None if nobody typed anything in it, or it ran by itself.
 
         Raises OSError if the file cannot be read.
         """
         meta = _first_meta(path)
-        if meta.get("source") == "exec":
+        if _ran_by_itself(meta):
             return None
         transcript = _CodexTranscript()
         transcript.read(path)
@@ -280,8 +292,8 @@ class CodexAdapter:
         return transcript.session(self.tool, path, session_id)
 
     def is_untyped(self, path: Path) -> bool:
-        """Also for a codex exec run, which is not a session to list."""
-        return _first_meta(path).get("source") == "exec" or only_untyped(path, _part)
+        """Also for one that ran by itself, which is not a session to list."""
+        return _ran_by_itself(_first_meta(path)) or only_untyped(path, _part)
 
     def usage(self, account: Account, timeout: float = USAGE_TIMEOUT) -> Usage:
         return self.usage_and_identity(account, timeout)[0]

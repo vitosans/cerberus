@@ -13,29 +13,14 @@ from cerberus.account_commands import (
     find_account,
     resolve_account,
 )
-from cerberus.adapters import adapter_for
-from cerberus.launch import read_login
-from cerberus.models import Account, Label
+from cerberus.labels import label_now
+from cerberus.models import Account
 from cerberus.output import say
 from cerberus.picker import Action, Row, State, folder_text, pick
-from cerberus.policy import account_label
+from cerberus.pins import pin_question, unpin_question
 from cerberus.store import Store, StoreError
 from cerberus.terminal import Terminal
 from cerberus.usage import cached, gather
-
-
-def _label_now(account: Account, store: Store) -> Label:
-    """The label of whoever is signed in, unless only the tool can tell.
-
-    Then it is the stored one: starting the account checks it.
-    """
-    if adapter_for(account.tool).slow_identity:
-        return account.label
-    return account_label(
-        account,
-        read_login(account),
-        lambda found: store.identity_label(account.tool, found),
-    )
 
 
 def _mark(rows: Sequence[Row], store: Store, cwd: Path) -> tuple[Row, ...]:
@@ -57,7 +42,7 @@ def _picker_state(accounts: Sequence[Account], store: Store, cwd: Path) -> State
     """As far as it is known without asking any tool."""
     usages = cached(store)
     rows = [
-        Row(a, _label_now(a, store), usages.get(a.name), pinned=False, default=False)
+        Row(a, label_now(a, store), usages.get(a.name), pinned=False, default=False)
         for a in accounts
     ]
     marked = _mark(rows, store, cwd)
@@ -75,9 +60,22 @@ def _picker_state(accounts: Sequence[Account], store: Store, cwd: Path) -> State
     return State(marked, selected, message, folder_text(cwd, Path.home()))
 
 
+def _is_own_pin(store: Store, cwd: Path, name: str) -> bool:
+    return store.pin_for(cwd) == (cwd.resolve(), name)
+
+
+def _question(store: Store, cwd: Path, name: str) -> str | None:
+    """What _toggle_pin has to be asked about first. A no is the default."""
+    if _is_own_pin(store, cwd, name):
+        question = unpin_question(store, cwd)
+    else:
+        question = pin_question(store, cwd, name)
+    return question and f"[y/N] {question}"
+
+
 def _toggle_pin(store: Store, cwd: Path, name: str) -> str:
     """Pin the folder, or unpin it if its own pin is this. Says what was done."""
-    if store.pin_for(cwd) != (cwd.resolve(), name):
+    if not _is_own_pin(store, cwd, name):
         store.pin(cwd, find_account(store, name).name)
         return f"Pinned this folder to {name}."
     store.unpin(cwd)
@@ -88,10 +86,18 @@ def _toggle_pin(store: Store, cwd: Path, name: str) -> str:
 
 
 def _change(state: State, action: Action, store: Store, cwd: Path) -> State:
-    """Carry out PIN or DEFAULT. What goes wrong becomes the message."""
+    """Carry out PIN or DEFAULT. What goes wrong becomes the message.
+
+    A pin may have to be asked about. The yes to that, PIN_AGREED, is only for
+    the question that was shown.
+    """
     name = state.rows[state.selected].account.name
     try:
-        if action is Action.PIN:
+        if action is not Action.DEFAULT:
+            question = _question(store, cwd, find_account(store, name).name)
+            agreed = action is Action.PIN_AGREED and question == state.message
+            if question and not agreed:
+                return replace(state, asking=True, message=question)
             message = _toggle_pin(store, cwd, name)
         else:
             store.set_default(find_account(store, name).name)

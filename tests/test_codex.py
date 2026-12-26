@@ -63,6 +63,7 @@ def test_arguments_and_scrubbed_variables(adapter, codex):
         "OPENAI_API_KEY",
         "CODEX_API_KEY",
         "OPENAI_BASE_URL",
+        "CODEX_ACCESS_TOKEN",
     }
 
 
@@ -116,7 +117,15 @@ def test_exec_sessions_are_skipped(adapter, codex):
     assert adapter.read_session(path) is None
 
 
-@pytest.mark.parametrize("source", [None, 3, ["exec"], {"subagent": {"x": 1}}])
+@pytest.mark.parametrize("source", [3, ["exec"], {"subagent": {"x": 1}}])
+def test_sessions_of_sub_agents_are_skipped(adapter, codex, source):
+    path = _session(codex, "s", codex_meta(source=source), codex_user("Hi"))
+
+    assert adapter.read_session(path) is None
+    assert adapter.is_untyped(path)
+
+
+@pytest.mark.parametrize("source", [None, "cli", "vscode"])
 def test_other_kinds_of_source_are_accepted(adapter, codex, source):
     path = _session(codex, "s", codex_meta(source=source), codex_user("Hi"))
 

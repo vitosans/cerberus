@@ -73,6 +73,18 @@ def test_scrubs_every_login_override(adapter):
         "CLAUDE_CODE_SESSION_ID",
         "CLAUDE_CODE_CHILD_SESSION",
         "CLAUDE_CODE_ENTRYPOINT",
+        "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+        "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+        "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
+        "CLAUDE_CODE_SESSION_ACCESS_TOKEN",
+        "CLAUDE_SECURESTORAGE_CONFIG_DIR",
+        "ANTHROPIC_CONFIG_DIR",
+        "ANTHROPIC_IDENTITY_TOKEN",
+        "ANTHROPIC_IDENTITY_TOKEN_FILE",
+        "ANTHROPIC_CUSTOM_HEADERS",
+        "ANTHROPIC_UNIX_SOCKET",
+        "CLAUDE_CODE_USE_GATEWAY",
+        "CLAUDE_CODE_USE_ANTHROPIC_AWS",
     }
 
 
@@ -156,8 +168,16 @@ def test_signed_in_is_false_on_timeout(adapter, account, home, monkeypatch):
     assert_stops(*read_pids(pids))
 
 
-def test_project_dir_name():
-    assert project_dir_name(Path("/a/b_c.d")) == "-a-b-c-d"
+@pytest.mark.parametrize(
+    ("folder", "name"),
+    [
+        ("/a/b_c.d", "-a-b-c-d"),
+        ("/é/漢", "----"),
+        ("/a\N{ROCKET}b", "-a--b"),  # two units to JavaScript
+    ],
+)
+def test_project_dir_name(folder, name):
+    assert project_dir_name(Path(folder)) == name
 
 
 def test_sessions_of_one_folder_or_all(adapter, account):

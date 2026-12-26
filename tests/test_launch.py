@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import signal
 import subprocess
 import sys
 from dataclasses import replace
@@ -263,6 +264,57 @@ def test_unreadable_login_is_asked_about(account, store, folder, session, adapte
     assert f"could not tell whether account {account.name}" in text
 
 
+def test_a_login_that_could_not_be_read_is_named_as_the_reason(
+    account, store, folder, session, adapter
+):
+    adapter.identities[account.name] = ""
+    _, _, ask = run(account, store, folder, resume=session, content=Label.WORK)
+    text = "\n".join(ask.calls[0])
+    assert f"The login of account {account.name} could not be read" in text
+    assert "could not tell" not in text
+
+
+def test_an_unreadable_login_is_named_for_a_pin_too(
+    account, store, folder, personal, adapter
+):
+    store.pin(folder, personal.name)
+    adapter.identities[account.name] = ""
+    _, _, ask = run(account, store, folder)
+    assert "could not be read" in ask.calls[0][0]
+
+
+def test_a_no_says_that_nothing_was_started(account, store, folder, personal, capsys):
+    store.pin(folder, personal.name)
+    run(account, store, folder)
+    assert capsys.readouterr().err == "Not started.\n"
+    run(account, store, folder, answer=True)
+    assert "Not started" not in capsys.readouterr().err
+
+
+def test_a_declined_session_is_reported_with_the_label_now(
+    account, store, folder, session, personal, adapter
+):
+    adapter.identities[account.name] = personal.identity
+    store.set_identity_label(Tool.CLAUDE, personal.identity, Label.PERSONAL)
+    declined = []
+    given = {"resume": session, "content": Label.WORK, "declined": declined.append}
+    run(account, store, folder, answer=True, **given)
+    assert declined == []
+    session = replace(session, id="s-2")
+    run(account, store, folder, **{**given, "resume": session})
+    assert declined == [Label.PERSONAL]
+
+
+def test_a_declined_pin_is_no_declined_session(
+    account, store, folder, session, personal
+):
+    store.pin(folder, personal.name)
+    declined = []
+    given = {"resume": session, "content": Label.WORK, "declined": declined.append}
+    code, _, _ = run(account, store, folder, **given)
+    assert code == 1 and declined == []
+
+
 def test_pin_and_crossing_are_one_prompt(account, store, folder, personal, session):
     store.pin(folder, personal.name)
     _, _, ask = run(account, store, folder, resume=session, content=Label.PERSONAL)
@@ -332,6 +384,24 @@ def test_real_exec_runs_the_tool_in_the_folder(home, account, folder):
     assert "ANTHROPIC_API_KEY" not in record["env"]
     assert record["env"]["PWD"] == str(folder.resolve())
     assert "OLDPWD" not in record["env"]
+
+
+@pytest.mark.parametrize("error", [None, OSError("no")])
+def test_the_tool_gets_the_usual_signals_back(account, store, folder, error):
+    """Python ignores these, and an ignored signal stays so in the tool."""
+    signals = (signal.SIGPIPE, signal.SIGXFSZ)
+    before = [signal.getsignal(each) for each in signals]
+    seen = []
+
+    def exec_(*_args):
+        seen.extend(signal.getsignal(each) for each in signals)
+        if error:
+            raise error
+
+    start(account, [], folder, store, exec_=exec_)
+
+    assert seen == [signal.SIG_DFL] * 2
+    assert [signal.getsignal(each) for each in signals] == before
 
 
 @pytest.mark.parametrize("policy", ["decide_resume", "decide_start"])

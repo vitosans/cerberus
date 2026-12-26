@@ -65,7 +65,7 @@ def _ask(view: str | None, default: bool, stdin: TextIO, stdout: TextIO) -> bool
         _say(prompt, stdout, end="")
         answer = stdin.readline().strip().lower()
         if answer != "v" or view is None:
-            return answer not in ("n", "no") if default else answer == "y"
+            return answer not in ("n", "no") if default else answer in ("y", "yes")
         _say(view, stdout)
 
 

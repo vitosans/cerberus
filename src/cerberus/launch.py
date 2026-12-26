@@ -2,8 +2,10 @@
 
 import os
 import shutil
+import signal
 import sys
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import MappingProxyType
@@ -20,6 +22,8 @@ Seen = Mapping[tuple[Tool, Path], str | None]
 _REFUSED = 1
 _CANNOT_EXEC = 126
 _MISSING = 127
+# Python ignores these for itself, and what is ignored stays so in the tool.
+_IGNORED_BY_PYTHON = (signal.SIGPIPE, signal.SIGXFSZ)
 
 
 @dataclass(frozen=True)
@@ -120,6 +124,15 @@ def _one_line(text: object) -> str:
     return " ".join(str(text).split())
 
 
+def _why_unknown(account: Account) -> str:
+    name = _one_line(account.name)
+    if account.identity == "":
+        return (
+            f"The login of account {name} could not be read, so it could be anyone's."
+        )
+    return f"Cerberus could not tell whether account {name} is work or personal."
+
+
 def _crossing_lines(
     account: Account, content: Label, resume: Session | None
 ) -> list[str]:
@@ -128,10 +141,6 @@ def _crossing_lines(
     lines = []
     if content is Label.UNKNOWN:
         lines.append(f"Could not tell whether {subject} is work or personal.")
-    if account.label is Label.UNKNOWN:
-        lines.append(
-            f"Cerberus could not tell whether account {name} is work or personal."
-        )
     lines.append(
         f"{content} → {account.label}: {subject} is {content}, "
         f"account {name} is {account.label}."
@@ -194,6 +203,8 @@ def _review(
         decisions.append(decide_start(current.label, pin.label))
         if decisions[-1] is not Decision.ALLOW:
             lines.append(_pin_line(current, pin))
+    if lines and current.label is Label.UNKNOWN:
+        lines = [_why_unknown(current), *lines]
     refused = Decision.REFUSE in decisions
     return _Review(current, pin, tuple(lines), crossing, refused)
 
@@ -206,6 +217,7 @@ def _approved(
     content: Label | None,
     ask: Callable[[Sequence[str]], bool],
     seen: Seen,
+    declined: Callable[[Label], object],
 ) -> bool:
     """Ask at most once about the pin and the crossing together."""
     if resume is None and content is None and store.pin_for(folder) is None:
@@ -217,6 +229,9 @@ def _approved(
     if not review.lines:
         return True
     if not ask([*review.lines, "Start anyway?"]):
+        _report("Not started.")
+        if resume and review.crossing is not None:
+            declined(review.account.label)
         return False
     # The yes covers the logins it was asked about, and no others.
     now = _look(account, folder, store, {}, quiet=True)
@@ -232,6 +247,17 @@ def _report(message: str) -> None:
     print(_one_line(message), file=sys.stderr, flush=True)
 
 
+@contextmanager
+def _usual_signals() -> Iterator[None]:
+    """For the moment of the start, as Cerberus goes on if that fails."""
+    before = {each: signal.signal(each, signal.SIG_DFL) for each in _IGNORED_BY_PYTHON}
+    try:
+        yield
+    finally:
+        for each, handler in before.items():
+            signal.signal(each, handler)
+
+
 def _replace_process(
     command: Command, program: str, folder: Path, exec_: Callable
 ) -> int:
@@ -244,7 +270,8 @@ def _replace_process(
         _report(f"cannot change folder: {error}")  # error quotes the path
         return _REFUSED
     try:
-        exec_(program, list(command.argv), env)
+        with _usual_signals():
+            exec_(program, list(command.argv), env)
     except OSError as error:
         _report(f"cannot start {command.argv[0]}: {error}")
         return _CANNOT_EXEC
@@ -260,12 +287,14 @@ def start(
     resume: Session | None = None,
     content: Label | None = None,
     seen: Seen = MappingProxyType({}),
+    declined: Callable[[Label], object] = lambda label: None,
     exec_: Callable = os.execvpe,
     ask: Callable[[Sequence[str]], bool] = confirm,
 ) -> int:
     """Replace this process with the tool, after any question it needs.
 
     A login in seen is not read again before the question, only after a yes.
+    declined is called after a no to the session, with the account's label now.
     Returns only if refused or the folder cannot be used (1), the program
     cannot be run (126) or it is missing (127). A stand-in exec_ that returns
     gives 0. Raises ValueError for a session of another tool.
@@ -282,7 +311,7 @@ def start(
     except ToolMissing as error:
         _report(str(error))
         return _MISSING
-    if not _approved(account, cwd, store, resume, content, ask, seen):
+    if not _approved(account, cwd, store, resume, content, ask, seen, declined):
         return _REFUSED
     if command.removed:
         _report(f"Removed inherited variables: {', '.join(command.removed)}")

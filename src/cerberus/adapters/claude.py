@@ -69,8 +69,13 @@ def state_file(account: Account) -> Path:
     return folder / ".claude.json"
 
 
+def _dashes(char: re.Match) -> str:
+    """One for each UTF-16 unit, as JavaScript replaces them."""
+    return "--" if ord(char[0]) > 0xFFFF else "-"
+
+
 def project_dir_name(cwd: Path) -> str:
-    return re.sub(r"[^A-Za-z0-9]", "-", str(cwd))
+    return re.sub(r"[^A-Za-z0-9]", _dashes, str(cwd))
 
 
 def shares_folder_name(recorded: Path | None, cwd: Path) -> bool:
@@ -371,10 +376,22 @@ class ClaudeAdapter:
         "ANTHROPIC_AUTH_TOKEN",
         "ANTHROPIC_BASE_URL",
         "ANTHROPIC_PROFILE",
+        "ANTHROPIC_CONFIG_DIR",
+        "ANTHROPIC_IDENTITY_TOKEN",
+        "ANTHROPIC_IDENTITY_TOKEN_FILE",
+        "ANTHROPIC_CUSTOM_HEADERS",
+        "ANTHROPIC_UNIX_SOCKET",
         "CLAUDE_CODE_OAUTH_TOKEN",
+        "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+        "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+        "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
+        "CLAUDE_CODE_SESSION_ACCESS_TOKEN",
+        "CLAUDE_SECURESTORAGE_CONFIG_DIR",
         "CLAUDE_CODE_USE_BEDROCK",
         "CLAUDE_CODE_USE_VERTEX",
         "CLAUDE_CODE_USE_FOUNDRY",
+        "CLAUDE_CODE_USE_GATEWAY",
+        "CLAUDE_CODE_USE_ANTHROPIC_AWS",
         "CLAUDECODE",
         "CLAUDE_CODE_SESSION_ID",
         "CLAUDE_CODE_CHILD_SESSION",

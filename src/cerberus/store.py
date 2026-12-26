@@ -51,6 +51,14 @@ def _private_folder(folder: Path) -> None:
     folder.chmod(0o700)
 
 
+def _can_be_passed_on(text: str) -> bool:
+    """Whether it can be a path or an argument."""
+    try:
+        return b"\0" not in os.fsencode(text)
+    except UnicodeEncodeError:
+        return False
+
+
 def _valid_entry(name: str, raw: object) -> bool:
     """Whether name and raw make an account, both on disk and before saving."""
     if not _NAME.fullmatch(name) or not isinstance(raw, dict):
@@ -61,8 +69,9 @@ def _valid_entry(name: str, raw: object) -> bool:
         and raw.get("label") in [label.value for label in Label]
         and isinstance(home, str)
         and Path(home).is_absolute()
+        and _can_be_passed_on(home)
         and isinstance(extra_args, list)
-        and all(isinstance(arg, str) for arg in extra_args)
+        and all(isinstance(arg, str) and _can_be_passed_on(arg) for arg in extra_args)
         and "identity" in raw
         and isinstance(raw["identity"], str | None)
         and raw["identity"] != ""
@@ -70,12 +79,14 @@ def _valid_entry(name: str, raw: object) -> bool:
 
 
 def _valid_accounts(data: dict) -> bool:
+    """Raises StoreError for an account that is not valid, to name it."""
     accounts, default = data["accounts"], data["default"]
-    return (
-        isinstance(accounts, dict)
-        and all(_valid_entry(name, raw) for name, raw in accounts.items())
-        and isinstance(default, str | None)
-    )
+    if not isinstance(accounts, dict) or not isinstance(default, str | None):
+        return False
+    for name, raw in accounts.items():
+        if not _valid_entry(name, raw):
+            raise StoreError(f"account {name!r} is not valid")
+    return True
 
 
 def _valid_pins(data: dict) -> bool:
@@ -118,7 +129,7 @@ def _read(path: Path, defaults: dict, is_valid: Callable[[dict], bool]) -> dict:
         data = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return {"version": _VERSION, **defaults}
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, RecursionError) as error:
         raise StoreError(f"cannot read {path}: {error}") from error
     version = data.get("version") if isinstance(data, dict) else None
     if not isinstance(version, int):
@@ -126,7 +137,11 @@ def _read(path: Path, defaults: dict, is_valid: Callable[[dict], bool]) -> dict:
     if version > _VERSION:
         raise StoreError(f"cannot read {path}: written by a newer Cerberus")
     merged = {**defaults, **data}
-    if not is_valid(merged):
+    try:
+        valid = is_valid(merged)
+    except StoreError as error:
+        raise StoreError(f"cannot read {path}: {error}") from error
+    if not valid:
         raise StoreError(f"cannot read {path}: it holds an invalid value")
     return merged
 
@@ -254,7 +269,10 @@ class Store:
         except OSError as error:
             raise StoreError(f"cannot lock {lock}: {error}") from error
         try:
-            fcntl.flock(handle, fcntl.LOCK_EX)
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX)
+            except OSError as error:
+                raise StoreError(f"cannot lock {lock}: {error}") from error
             yield
         finally:
             os.close(handle)

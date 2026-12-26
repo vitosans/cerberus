@@ -223,7 +223,15 @@ def test_a_server_that_ends_by_itself_is_not_killed(codex):
     assert os.path.exists(done)
 
 
-def test_ctrl_c_ends_the_server(codex):
+@pytest.fixture
+def interruptible():
+    """SIGINT is ignored in what a shell runs in the background, tests included."""
+    before = signal.signal(signal.SIGINT, signal.default_int_handler)
+    yield
+    signal.signal(signal.SIGINT, before)
+
+
+def test_ctrl_c_ends_the_server(codex, interruptible):
     on = {"account/read": f"{STAYS}\ntime.sleep(20)"}
     codex_sign_in(codex.home, "acct-a", on=on)
     pids = codex.home / "pids"
@@ -236,7 +244,7 @@ def test_ctrl_c_ends_the_server(codex):
     thread = threading.Thread(target=interrupt, daemon=True)
     thread.start()
     with pytest.raises(KeyboardInterrupt):
-        _ask(codex)
+        _ask(codex, timeout=60)  # so that a slow machine is no failure
 
     thread.join()
     _assert_ended(codex)
