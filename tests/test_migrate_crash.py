@@ -6,7 +6,7 @@ import os
 import shutil
 
 import pytest
-from migration import PROJECT, contents, key, no_claude, world, yes
+from migration import PROJECT, contents, everything, key, no_claude, world, yes
 
 from cerberus import migrate, migrate_undo
 from cerberus.migrate import MigrationError, archive, load, undo
@@ -181,9 +181,11 @@ def test_apply_can_die_anywhere_and_be_run_again(world, mortal, again):
     before = contents(world.home)
     for _ in each_death(mortal, again, world.apply):
         assert contents(world.home) >= before
+        stopped = everything(world)
         run_again(world)
         assert_separate(world)
         assert contents(world.home) >= before
+        assert everything(world) >= stopped
 
 
 def test_apply_can_die_anywhere_and_be_undone(world, mortal, again):
@@ -196,9 +198,40 @@ def test_apply_can_die_anywhere_and_be_undone(world, mortal, again):
                 undo(world.state)
             assert contents(world.personal.home) >= personal
             continue
+        found = everything(world)
         undo(world.state)
         assert_shared(world, personal)
+        assert everything(world) >= found
         assert contents(world.home) >= before
+
+
+@pytest.mark.parametrize("gone", [False, True])
+def test_clearing_unused_copies_can_die_anywhere(
+    world, mortal, again, monkeypatch, gone
+):
+    with monkeypatch.context() as patch:
+        patch.setattr(migrate, "move", stopped_move)
+        with pytest.raises(OSError, match="stopped"):
+            world.apply()
+    if gone:
+        world.original("w1").unlink()
+    before = everything(world)
+
+    def clear():
+        migrate.forget_unfinished(world.state, world.personal.home, world.work.home)
+
+    for _ in each_death(mortal, again, clear):
+        assert everything(world) >= before
+        clear()
+        assert everything(world) >= before
+        assert not list(world.work.home.glob("*.cerberus-staging"))
+        assert load(world.state) is None
+    assert bool(list(world.work.home.glob("projects.cerberus-kept-*"))) == gone
+    assert not list(world.work.home.glob("plugins.cerberus-kept-*"))
+
+
+def stopped_move(*args):
+    raise OSError(errno.EIO, "stopped")
 
 
 def test_undo_can_die_anywhere_and_be_run_again(world, mortal, again):
@@ -207,6 +240,7 @@ def test_undo_can_die_anywhere_and_be_run_again(world, mortal, again):
     copies = contents(world.work_projects)
     for _ in each_death(mortal, again, lambda: undo(world.state)):
         assert contents(world.home) >= personal | copies
+        stopped = everything(world)
         current = load(world.state)
         if current is not None:
             moved = list(world.work.home.glob("*.cerberus-undone-*"))
@@ -217,6 +251,7 @@ def test_undo_can_die_anywhere_and_be_run_again(world, mortal, again):
             undo(world.state)
         assert_shared(world, personal)
         assert contents(world.home) >= personal | copies
+        assert everything(world) >= stopped
 
 
 def go_on(world):
@@ -231,7 +266,9 @@ def test_new_work_after_a_stopped_apply_blocks_nothing(world, mortal, again):
     before = contents(world.home)
     for _ in each_death(mortal, again, world.apply):
         new = world.new_work()
+        stopped = everything(world)
         go_on(world)
+        assert everything(world) >= stopped
         assert contents(world.home) >= before | new
         current = load(world.state)
         assert current is None or current.state == "done"
@@ -243,6 +280,7 @@ def test_new_work_after_a_stopped_undo_blocks_nothing(world, mortal, again):
     before -= {world.manifest.read_bytes()}
     for _ in each_death(mortal, again, lambda: undo(world.state)):
         new = world.new_work()
+        stopped = everything(world)
         if load(world.state) is not None:
             try:
                 assert undo(world.state, yes)
@@ -252,6 +290,7 @@ def test_new_work_after_a_stopped_undo_blocks_nothing(world, mortal, again):
                 assert (current.state, current.undo) == ("done", None)
                 assert archive(world.state, [key("w1")]) == []
         assert contents(world.home) >= before | new
+        assert everything(world) >= stopped
 
 
 def test_a_part_done_later_can_die_anywhere(world, mortal, again):
@@ -265,6 +304,7 @@ def test_a_part_done_later_can_die_anywhere(world, mortal, again):
         return world.apply(plan=plan, items=("plugins",))
 
     for _ in each_death(mortal, again, later):
+        stopped = everything(world)
         current = load(world.state)
         assert "projects" in current.done
         if current.state == "staged" and migrate.started(current):
@@ -274,6 +314,7 @@ def test_a_part_done_later_can_die_anywhere(world, mortal, again):
         assert_separate(world)
         assert load(world.state).sessions == (key("w1"),)
         assert contents(world.home) >= before
+        assert everything(world) >= stopped
 
 
 def test_undo_of_the_plugins_after_an_archive_can_die_anywhere(world, mortal, again):
@@ -281,8 +322,10 @@ def test_undo_of_the_plugins_after_an_archive_can_die_anywhere(world, mortal, ag
     archive(world.state, [key("w1")])
     before = contents(world.home) - {world.manifest.read_bytes()}
     for _ in each_death(mortal, again, lambda: undo(world.state)):
+        stopped = everything(world)
         if "plugins" in load(world.state).items:
             assert undo(world.state)
+        assert everything(world) >= stopped
         assert os.readlink(world.work_plugins) == str(world.plugins)
         assert load(world.state).done == ("projects",)
         assert not world.work_projects.is_symlink()
@@ -328,14 +371,16 @@ def test_archive_can_die_anywhere_and_be_run_again(
     chosen = [key(name) for name in names]
     for _ in each_death(mortal, again, lambda: archive(world.state, chosen)):
         assert contents(world.home) >= before
+        stopped = everything(world)
         assert archive(world.state, chosen) == []
         assert contents(world.home) >= before
+        assert everything(world) >= stopped
         for name in names:
             assert not world.original(name).exists()
             assert (world.archived / PROJECT / f"{name}.jsonl").exists()
         assert (world.archived / PROJECT / "w1/subagents/a.jsonl").exists()
         assert not (world.projects / PROJECT / "w1").exists()
-        assert not list(world.archived.rglob("*.cerberus-*"))
+        assert not list(world.archived.rglob("*.cerberus-part"))
         assert world.original("p1").exists()
 
 

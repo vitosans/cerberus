@@ -9,7 +9,7 @@ import sys
 
 import pytest
 from fakes import not_root
-from migration import PROJECT, contents, key, no_claude, tree_hash, world
+from migration import PROJECT, contents, everything, key, no_claude, tree_hash, world
 
 from cerberus import (
     migrate,
@@ -158,7 +158,7 @@ def test_a_failed_apply_logs_no_crossing(world, run, monkeypatch):
     assert crossings(world) == []
     assert not world.store.has_consent("m1", world.work)
     assert "no luck" in output and "as it was" in output
-    assert "projects.cerberus-staging" in output and "deletes them" in output
+    assert "projects.cerberus-staging" in output and "keeps them aside" in output
 
 
 def test_crossings_that_could_not_be_logged_are_logged_later(world, run, monkeypatch):
@@ -674,15 +674,6 @@ def no_staging(world):
     return not list(world.work.home.glob("*.cerberus-staging"))
 
 
-def client_contents(world):
-    """What is in Claude's folders and the archive, without unused copies."""
-    found = contents(world.personal.home) | contents(world.archived)
-    for path in world.work.home.iterdir():
-        if not path.name.endswith(".cerberus-staging") and not path.is_symlink():
-            found |= contents(path) if path.is_dir() else {path.read_bytes()}
-    return found
-
-
 def check_separated(world, text):
     if "To finish it" in text:
         assert load(world.state).state != "staged"
@@ -738,7 +729,7 @@ def test_the_undo_hint_is_what_undo_does(
 ):
     make_state(world, monkeypatch, done, later, how, archived)
     text = migrate_status.state_text(world.store)
-    before = client_contents(world)
+    before = everything(world)
     assert ("originals were archived" in text) == WAS_ARCHIVED[archived]
     in_place = bool(done) or how == "renamed"
     assert ("your Claude data is as it was" in text) == (not in_place)
@@ -758,7 +749,7 @@ def test_the_undo_hint_is_what_undo_does(
         code, output = always(command)
         assert code == 0, (command, output)
         CHECKS[command](world, text)
-        assert contents(world.home) >= before
+        assert everything(world) >= before
 
 
 @pytest.mark.parametrize(
@@ -769,9 +760,11 @@ def test_declining_an_unfinished_part_forgets_it(
 ):
     make_state(world, monkeypatch, done, later, how, archived)
     links = {item: is_shared(world, item) for item in PARTS}
+    before = everything(world)
     code, output = always("cerberus migrate claude", "n")
     assert code == 0
     assert {item: is_shared(world, item) for item in PARTS} == links
+    assert everything(world) >= before
     current = load(world.state)
     if later == ("lists",):
         assert migrate.interrupted(current)  # it has begun, so it can only go on
@@ -797,13 +790,170 @@ def test_an_undo_discards_an_unfinished_copy(world, run, monkeypatch):
     assert is_shared(world, "projects")
 
 
-def test_an_undo_names_copies_without_a_manifest(world, run):
+def test_an_undo_names_copies_without_a_manifest(world, run, monkeypatch):
     world.apply(items=("projects",), lists=False)
-    world.put(world.work.home / "plugins.cerberus-staging/x", "half")
+    stop_after_copying(world, monkeypatch, ("plugins",))
     code, output = run("--undo", answers=["y"])
     assert code == 0
     assert "~/.claude-work/plugins.cerberus-staging" in output.split("[y]es")[0]
     assert no_staging(world)
+
+
+# Unused copies whose originals are gone, and folders of the user's own
+
+
+def stop_after_copying(world, monkeypatch, items, saved=False):
+    """All is copied, and the plan of what to do with it is saved or not."""
+    name, after = ("move", 0) if saved else ("check_copies", len(items) - 1)
+    options = {"plan": plan_of(world, *items), "items": items, "lists": False}
+    fail_with(monkeypatch, migrate, name, after, lambda: world.apply(**options))
+
+
+ANSWERS = {"decline": ("", "n"), "yes": ("", "y"), "undo": (" --undo", "y")}
+
+
+@pytest.mark.parametrize("saved", [False, True])
+@pytest.mark.parametrize("originals", ["there", "missing", "changed"])
+@pytest.mark.parametrize("command", ANSWERS)
+@pytest.mark.parametrize("done", [(), ("projects",), ("plugins",)])
+def test_the_last_copy_is_never_deleted(
+    world, always, monkeypatch, done, command, originals, saved
+):
+    if done:
+        world.apply(items=done, lists=False)
+    left = tuple(item for item in PARTS if item not in done)
+    stop_after_copying(world, monkeypatch, left, saved)
+    before = everything(world)
+    if left[0] == "projects":
+        original, what = world.original("w1"), "Work [2J plan (-repo/w1.jsonl)"
+    else:
+        original, what = world.plugins / "cache/tool/run.sh", "cache/tool/run.sh"
+    if originals == "missing":
+        original.unlink()
+    elif originals == "changed":
+        original.write_text("something else\n")
+    before |= everything(world)
+    option, answer = ANSWERS[command]
+    code, output = always(f"cerberus migrate claude{option}", answer)
+    assert everything(world) >= before
+    if command == "undo" and not done:
+        assert code == 1 and "othing to undo" in output
+        return
+    assert code == 0, output
+    assert no_staging(world)
+    kept = list(world.work.home.glob("*.cerberus-kept-*"))
+    if originals == "there":
+        assert kept == []
+        return
+    assert [path.name.split(".")[0] for path in kept] == [left[0]]
+    told = output.split(f"aside to ~/.claude-work/{kept[0].name}")[1]
+    assert "1 file " in told and what in told
+    assert "Claude does not list" in told
+    assert ("To bring" in told) == (left[0] == "projects")
+    assert ".cerberus-kept-TIMESTAMP" in output.split("[y]es")[0]
+
+
+@pytest.mark.parametrize("kind", ["folder", "empty", "file", "link"])
+@pytest.mark.parametrize("item", PARTS)
+@pytest.mark.parametrize("done", [(), ("projects",), PARTS])
+def test_a_folder_of_the_user_is_left_alone(
+    world, always, capsys, monkeypatch, done, item, kind
+):
+    if done:
+        world.apply(items=done, lists=False)
+    own = world.work.home / f"{item}.cerberus-staging"
+    if kind == "folder":
+        world.put(own / "notes.txt", "mine")
+    elif kind == "empty":
+        own.mkdir()
+    elif kind == "file":
+        world.put(own, "mine")
+    else:
+        own.symlink_to(world.projects)
+    before = client_files(world), world.manifest.exists() and world.saved()
+    commands = [("", "y"), ("", "n"), *([(" --undo", "y")] if done else [])]
+    for option, answer in commands:
+        code, output = always(f"cerberus migrate claude{option}", answer)
+        assert code == 1, output
+        assert f"{own.name}, but Cerberus did not make it" in output
+        assert "[y]es" not in output
+        after = client_files(world), world.manifest.exists() and world.saved()
+        assert after == before
+    assert main(["migrate", "claude"]) == 1
+    assert client_files(world) == before[0]
+    if "projects" in done:
+        assert always("cerberus migrate claude --archive")[0] == 0
+        assert client_files(world)[own] == before[0][own]
+
+
+def test_a_folder_the_user_makes_after_a_stopped_run_is_left_alone(
+    world, run, monkeypatch
+):
+    stop_after_copying(world, monkeypatch, PARTS, saved=True)
+    assert run(answers=["", ""])[0] == 0
+    own = world.put(world.work.home / "projects.cerberus-staging/x", "mine")
+    code, output = run()
+    assert code == 1 and "did not make it" in output
+    assert own.read_text() == "mine"
+
+
+@pytest.mark.parametrize("ask", [True, False])
+def test_without_questions_unused_copies_stay_and_are_named(
+    world, run, monkeypatch, capsys, ask
+):
+    stop_after_copying(world, monkeypatch, PARTS, saved=True)
+    world.put(world.plugins / "installed_plugins.json", "{")
+    world.history(world.work, "gone")
+    world.projects.rename(world.home / "away")
+    before = client_files(world)
+    if ask:
+        code, output = run()
+        assert code == 1
+    else:
+        assert main(["migrate", "claude"]) in (0, 1)
+        output = "".join(capsys.readouterr())
+    assert client_files(world) == before
+    assert "projects.cerberus-staging" in output and "stay for now" in output
+    assert "Once you have answered" not in output
+    assert "This changes files" not in output
+
+
+def test_a_plan_without_a_terminal_leaves_unused_copies(world, monkeypatch, capsys):
+    stop_after_copying(world, monkeypatch, PARTS, saved=True)
+    before = client_files(world)
+    assert main(["migrate", "claude"]) == 0
+    output = capsys.readouterr().out
+    assert client_files(world) == before
+    assert "projects.cerberus-staging" in output and "stay for now" in output
+    assert "Once you have answered" not in output
+
+
+def test_what_was_kept_aside_is_named_again(world, run, monkeypatch):
+    stop_after_copying(world, monkeypatch, PARTS, saved=True)
+    world.original("w1").unlink()
+    shutil.rmtree(world.projects / PROJECT / "w1")
+    assert "3 files there" in run(answers=["", ""])[1]
+    kept = next(world.work.home.glob("projects.cerberus-kept-*"))
+    output = run(answers=["", ""])[1]
+    assert f"~/.claude-work/{kept.name}" in output.split("[y]es")[0]
+    assert kept.exists()
+
+
+def test_a_cut_off_plugin_list_is_named_and_kept(world, run, monkeypatch):
+    world.apply(lists=False)
+    options = {"plan": plan_of(world), "items": (), "lists": True}
+    fail_with(
+        monkeypatch, migrate, "change_registries", 0, lambda: world.apply(**options)
+    )
+    new = world.put(world.plugins / "installed_plugins.json.cerberus-new", "{ my own")
+    before = everything(world)
+    code, output = run(answers=["y"])
+    assert code == 0
+    assert everything(world) >= before
+    assert not new.exists()
+    said, done = output.split("[y]es")
+    assert "installed_plugins.json.cerberus-kept-TIMESTAMP" in said
+    assert "installed_plugins.json.cerberus-kept-2" in done
 
 
 def test_an_archive_folder_that_cannot_be_made_changes_nothing(world, run):

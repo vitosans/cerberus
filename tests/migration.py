@@ -10,6 +10,7 @@ from fakes import write_records
 
 from cerberus import migrate_checks
 from cerberus.migrate import apply, make_plan
+from cerberus.migrate_registry import REGISTRIES
 from cerberus.models import Account, Label, Tool
 from cerberus.sessions import SessionIndex
 from cerberus.store import Store
@@ -33,6 +34,38 @@ def contents(root: Path) -> set[bytes]:
         for name in names
         if not (Path(folder) / name).is_symlink()
     }
+
+
+def _was_generated(path: Path) -> bool:
+    """A list Cerberus wrote, with the original beside it as a backup."""
+    name = path.name.removesuffix(".cerberus-new")
+    if name not in REGISTRIES or not list(path.parent.glob(f"{name}.cerberus-backup*")):
+        return False
+    try:
+        json.loads(path.read_bytes())
+    except ValueError:
+        return False  # cut off, so it is not what Cerberus would write
+    return True
+
+
+def everything(world) -> set[str]:
+    """Hashes of all that no command may make disappear from the home.
+
+    Only Cerberus's own state files are left out, and lists that it generated.
+    The backups of those are not left out.
+    """
+    found = set()
+    own_state = (world.state, world.manifest.parent)
+    for folder, folders, names in os.walk(world.home):
+        for path in (Path(folder) / name for name in (*folders, *names)):
+            if path.is_symlink():
+                if ".cerberus-staging" not in str(path):  # it may be retargeted there
+                    found.add(f"link:{os.readlink(path)}")
+            elif not path.is_file() or path.parent in own_state:
+                continue
+            elif not _was_generated(path):
+                found.add(hashlib.sha256(path.read_bytes()).hexdigest())
+    return found
 
 
 def key(name: str, project: str = PROJECT) -> str:

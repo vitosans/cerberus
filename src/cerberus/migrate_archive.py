@@ -14,7 +14,6 @@ from cerberus.migrate_files import (
     Tick,
     copy_path,
     differences,
-    discard,
     fingerprint,
     hash_file,
     inside,
@@ -25,9 +24,9 @@ from cerberus.migrate_files import (
     no_tick,
     scan_all,
     short,
-    sync_folder,
 )
 from cerberus.migrate_places import standing
+from cerberus.migrate_remove import is_copy, remove_files, remove_or_keep
 from cerberus.migrate_state import (
     Copied,
     Manifest,
@@ -131,29 +130,24 @@ def _has_copy(part: _Part) -> bool:
 
 
 def _remove_source(part: _Part) -> None:
-    """Delete an original whose checked copy is in the archive.
-
-    One file at a time, each compared once more, so nothing else can go.
-    """
-    tree = scan_all(part.source)
-    ordered = sorted(tree, key=lambda name: Path(name).parts, reverse=True)
-    for name in ordered:
-        path = inside(part.source, name)
-        entry = tree[name]
-        if entry.kind is Kind.FOLDER:
-            if not os.listdir(path):
-                os.rmdir(path)
-        elif name in part.hashes and fingerprint(path, entry) == part.hashes[name]:
-            os.unlink(path)
-    sync_folder(part.source.parent)
+    """Delete each original that is identical in the archive at that moment."""
+    remove_files(
+        part.source,
+        lambda name: is_copy(inside(part.source, name), inside(part.target, name)),
+    )
 
 
-def _move_across(part: _Part) -> None:
+def _move_across(part: _Part, report: Report) -> None:
     """Copy to the archive's file system and check that. The source stays."""
     partial = partial_path(part.target)
-    if partial.is_file():
-        os.unlink(partial)
-    discard(partial)
+    if kept := remove_or_keep(
+        partial,
+        lambda name: is_copy(inside(partial, name), inside(part.source, name)),
+    ):
+        report(
+            f"Moved an unfinished copy, which is not like its original, to "
+            f"{short(kept.folder)}"
+        )
     copy_path(part.source, partial, scan_all(part.source))
     if differences(partial, part.hashes):
         raise MigrationError(f"the copy of {part.source} is not like the original")
@@ -169,9 +163,14 @@ def _move(part: _Part, report: Report) -> None:
         except OSError as error:
             if error.errno != errno.EXDEV:
                 raise
-            _move_across(part)
+            _move_across(part, report)
     if os.path.lexists(part.source):
         _remove_source(part)
+    if os.path.lexists(part.source):
+        raise MigrationError(
+            f"not all of {short(part.source)} is the same in {short(part.target)}, so "
+            "the rest of it stays where it is"
+        )
     if found:
         report(f"Moved {short(part.source)} to {short(part.target)}")
 

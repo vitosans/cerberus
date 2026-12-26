@@ -19,6 +19,7 @@ from cerberus.migrate_files import short
 from cerberus.migrate_places import is_found, unused_copies
 from cerberus.migrate_plan import find_accounts
 from cerberus.migrate_progress import Progress
+from cerberus.migrate_staging import refuse_foreign
 from cerberus.migrate_state import ITEMS, Copied, archive_folder, save, settled
 from cerberus.migrate_status import state_text
 from cerberus.migrate_texts import COMMAND, count_text
@@ -210,6 +211,8 @@ def _finish(store: Store, manifest: Manifest) -> int:
 
 def _separate(store: Store) -> int:
     earlier = migrate.load(store.state_folder)
+    if earlier:
+        refuse_foreign(store.state_folder, earlier.work)
     if earlier and earlier.undo:
         raise MigrationError("an undo was interrupted")
     if earlier and migrate.interrupted(earlier):
@@ -217,6 +220,7 @@ def _separate(store: Store) -> int:
     base = settled(earlier) if earlier else None
     done = base.done if base else ()
     personal, work = accounts = find_accounts(store, base.work if base else None)
+    refuse_foreign(store.state_folder, work.home)
     left = tuple(item for item in ITEMS if item not in done)
     if can_ask() and left:
         refuse_while_claude_runs(*accounts)
@@ -225,16 +229,20 @@ def _separate(store: Store) -> int:
         say(f"Already separated: work has its own history in {short(work.home)}.")
         return 0
     _print(texts.plan_lines(plan, *accounts))
+    can_change = bool(_offered(plan)) or _offers_lists(plan)
+    unused = unused_copies(work.home, done)
+    if kept := texts.kept_lines(work):
+        _print(kept)
     _print(
         texts.changes_section(
-            _blocks(plan, work, base), personal, unused_copies(work.home, done)
+            _blocks(plan, work, base), personal, unused, can_ask() and can_change
         )
     )
     if not can_ask():
         say("Only the plan was made: going on needs a terminal.")
         _warn_if_running(accounts)
         return 0
-    if not _offered(plan) and not _offers_lists(plan):
+    if not can_change:
         raise MigrationError("nothing can be separated yet, for the reasons above")
     return _ask_and_apply(store, plan, accounts, base)
 
@@ -250,11 +258,15 @@ def _blocks(plan: Plan, work: Account, base: Manifest | None) -> list[texts.Bloc
     return blocks
 
 
-def _declined(store: Store, work: Account) -> int:
+def _declined(store: Store, accounts: tuple[Account, Account]) -> int:
     """Leave all of Claude's as it is, and clear up what is Cerberus's own."""
-    say("Nothing was changed.")
+    unused = unused_copies(accounts[1].home, ())
+    say("None of these changes was made." if unused else "Nothing was changed.")
+    homes = [account.home for account in accounts]
     with Progress() as progress:
-        migrate.forget_unfinished(store.state_folder, work.home, progress.report)
+        migrate.forget_unfinished(
+            store.state_folder, *homes, progress.report, progress.tick
+        )
     return 0
 
 
@@ -265,7 +277,7 @@ def _ask_and_apply(
     refuse_while_claude_runs(*accounts)
     choice = _choose(plan, work, base)
     if not choice.items and not choice.lists:
-        return _declined(store, work)
+        return _declined(store, accounts)
     _print(
         texts.summary_lines(
             plan,
@@ -278,7 +290,7 @@ def _ask_and_apply(
         )
     )
     if not _ask("Make these changes?"):
-        return _declined(store, work)
+        return _declined(store, accounts)
     with Progress() as progress:
         manifest = migrate.apply(
             plan,

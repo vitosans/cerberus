@@ -20,19 +20,23 @@ from cerberus.migrate_files import (
 from cerberus.migrate_places import (
     Place,
     aside_path,
-    forget_unfinished,
     found_path,
     found_text,
     is_folder,
     is_found,
     link_path,
-    remove_unused,
     staging_path,
     standing,
     unused_copies,
     where,
 )
-from cerberus.migrate_registry import clear_temporary
+from cerberus.migrate_registry import clear_temporary, temporary_path
+from cerberus.migrate_staging import (
+    forget_staging,
+    forget_unfinished,
+    refuse_foreign,
+    remove_unused,
+)
 from cerberus.migrate_state import (
     Manifest,
     account_homes,
@@ -57,7 +61,9 @@ class Review:
     only_copies: int  # history files whose original is gone, but not the copy
     backups: tuple[Path, ...]  # of the personal lists, which stay as they are
     keeps_history: bool = False  # as originals were archived
-    unused: tuple[Path, ...] = ()  # copies never put in place, to be deleted
+    unused: tuple[Path, ...] = ()  # copies never put in place, to be cleared
+    # New personal lists that were never put in place, to be cleared.
+    temporary: tuple[Path, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -144,6 +150,7 @@ def _review(manifest: Manifest, name: str, tick: Tick) -> Review:
     items = undo_items(manifest)
     renames = [r for item in items for r in _renames(manifest, item, name)]
     backups = [Path(registry.backup) for registry in manifest.registries]
+    temporary = [temporary_path(Path(r.path)) for r in manifest.registries]
     missing, lost, only = _history_counts(manifest, name)
     return Review(
         renames=tuple(renames),
@@ -154,6 +161,7 @@ def _review(manifest: Manifest, name: str, tick: Tick) -> Review:
         backups=tuple(path for path in backups if path.is_file()),
         keeps_history=manifest.archive_begun,
         unused=tuple(unused_copies(manifest.work, manifest.items)),
+        temporary=tuple(path for path in temporary if os.path.lexists(path)),
     )
 
 
@@ -217,6 +225,15 @@ def _restore(manifest: Manifest, item: str, name: str, report: Report) -> None:
             report(found_text(target))
 
 
+def _clear_unused(
+    manifest: Manifest, state_dir: Path, report: Report, tick: Tick
+) -> None:
+    """Of the parts that this undo is not about, whatever state they are in."""
+    homes = manifest.personal, manifest.work
+    forget_unfinished(state_dir, *homes, report, tick)
+    remove_unused(state_dir, *homes, manifest.items, report, tick)
+
+
 def undo(
     state_dir: Path,
     approve: Callable[[Review], bool] = _if_plugins_unchanged,
@@ -231,6 +248,7 @@ def undo(
     then on an undo that was interrupted can always be finished.
     """
     manifest = _undoable(state_dir)
+    refuse_foreign(state_dir, manifest.work)
     accounts = account_homes(manifest)
     refuse_while_claude_runs(*accounts)
     name = manifest.undo or _free_name(manifest, state_dir)
@@ -240,21 +258,22 @@ def undo(
         if not approve(review):
             _release(manifest, state_dir)
             return None
-        _refuse_new_work(manifest, tick)  # the answer may have taken a while
+        refuse_foreign(state_dir, manifest.work)  # the answer may have taken a while
+        _refuse_new_work(manifest, tick)
     except MigrationError:
         _release(manifest, state_dir)
         raise
     refuse_while_claude_runs(*accounts)
     if manifest.undo is None:
-        forget_unfinished(state_dir, manifest.work, report)
-        remove_unused(manifest.work, manifest.items, report)
+        _clear_unused(manifest, state_dir, report, tick)
         manifest = replace(manifest, undo=name)
         save(manifest, state_dir)
     items = undo_items(manifest)
     for item in items:
         _restore(manifest, item, name, report)
     for registry in manifest.registries:
-        clear_temporary(Path(registry.path))
+        clear_temporary(Path(registry.path), registry.changed, report)
+    forget_staging(state_dir)
     if left := after_undo(manifest):
         save(left, state_dir)
     else:

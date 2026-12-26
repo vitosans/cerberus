@@ -183,6 +183,10 @@ def _same_target(target: str) -> str:
     return target
 
 
+def _is_empty_folder(path: Path) -> bool:
+    return path.is_dir() and not path.is_symlink() and not os.listdir(path)
+
+
 def copy_tree(
     source: Path,
     target: Path,
@@ -190,7 +194,7 @@ def copy_tree(
     tick: Tick = no_tick,
     link_target: Callable[[str], str] = _same_target,
 ) -> dict[str, str]:
-    """Copy what tree lists to a new place, and give the hash of each file.
+    """Copy what tree lists to a new or empty folder, and give each file's hash.
 
     New folders are private. Special files are left out. The caller still has
     to check the copies, with differences.
@@ -203,7 +207,8 @@ def copy_tree(
         old, new = inside(source, relative), inside(target, relative)
         tick("Copying")
         if entry.kind is Kind.FOLDER:
-            os.mkdir(new, 0o700)
+            if relative or not _is_empty_folder(new):
+                os.mkdir(new, 0o700)
         elif entry.kind is Kind.LINK:
             wanted = link_target(entry.target)
             os.symlink(wanted, new)
@@ -273,14 +278,4 @@ def make_folder(folder: Path) -> None:
         return
     make_folder(folder.parent)
     os.mkdir(folder, 0o700)
-    sync_folder(folder.parent)
-
-
-def discard(folder: Path) -> None:
-    """Delete a folder of unused copies that Cerberus made."""
-    if not os.path.lexists(folder):
-        return
-    if folder.is_symlink() or not folder.is_dir():
-        raise MigrationError(f"{folder} is not a folder Cerberus made: move it away")
-    shutil.rmtree(folder)
     sync_folder(folder.parent)

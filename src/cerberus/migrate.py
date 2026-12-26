@@ -29,11 +29,9 @@ from cerberus.migrate_files import (
 )
 from cerberus.migrate_places import (
     Place,
-    forget_unfinished,
     found_path,
     found_text,
     link_path,
-    remove_unused,
     staging_path,
     started,
     unexpected,
@@ -52,6 +50,13 @@ from cerberus.migrate_registry import (
     rebase,
     rewrite_staged,
     with_current_changes,
+)
+from cerberus.migrate_staging import (
+    forget_staging,
+    forget_unfinished,
+    make_staging,
+    refuse_foreign,
+    remove_unused,
 )
 from cerberus.migrate_state import (
     ITEMS,
@@ -163,7 +168,6 @@ def _check_space(job: _Job) -> None:
 def _copy_projects(job: _Job, staging: Path, tick: Tick) -> dict[str, str]:
     """Copy transcripts, what goes with them, and memory. Gives their hashes."""
     projects = job.personal.home / "projects"
-    make_folder(staging)
     hashes = {}
     for source in job.history:
         place = source.relative_to(projects)
@@ -209,7 +213,7 @@ def _copied(session: Session, plan: Plan) -> Copied:
     )
 
 
-def _stage(job: _Job, base: Manifest | None, tick: Tick) -> Manifest:
+def _stage(job: _Job, base: Manifest | None, state_dir: Path, tick: Tick) -> Manifest:
     """Make and check the copies, away from the live folders.
 
     Gives base, what was separated earlier, with this added as pending.
@@ -218,6 +222,7 @@ def _stage(job: _Job, base: Manifest | None, tick: Tick) -> Manifest:
     work, hashes = job.work.home, {}
     for item in job.items:
         staging = staging_path(work, item)
+        make_staging(state_dir, staging)
         found = copy[item](job, staging, tick)
         check_copies(staging, found, tick)
         if item == "plugins":
@@ -283,6 +288,7 @@ def _put_in_place(manifest: Manifest, state_dir: Path, report: Report) -> Manife
     """Every rename and registry change. Each step is safe to repeat."""
     for item in manifest.pending:
         _place(manifest, item, report)
+        forget_staging(state_dir)
     if manifest.lists == "pending":
         current = with_current_changes(manifest)
         if current != manifest:
@@ -322,6 +328,7 @@ def finish(
     if manifest is None or not interrupted(manifest):
         raise MigrationError("there is no interrupted separation to finish")
     _refuse_during_undo(manifest)
+    refuse_foreign(state_dir, manifest.work)
     accounts = account_homes(manifest)
     refuse_while_claude_runs(*accounts)
     for item in manifest.pending:
@@ -357,6 +364,7 @@ def apply(
     correct the personal plugin lists. An earlier run that stopped among its
     renames is finished instead, with what was chosen then.
     """
+    refuse_foreign(state_dir, work.home)
     earlier = load(state_dir)
     if earlier is not None:
         _refuse_during_undo(earlier)
@@ -372,9 +380,9 @@ def apply(
     check_links(personal, work, job.items)
     refuse_while_claude_runs(personal, work)
     _refuse_if_changed(job)
-    remove_unused(work.home, done, report)
+    remove_unused(state_dir, personal.home, work.home, done, report, tick)
     _check_space(job)
-    manifest = _stage(job, base, tick)
+    manifest = _stage(job, base, state_dir, tick)
     save(manifest, state_dir)
     _refuse_if_changed(job)
     check_links(personal, work, job.items)

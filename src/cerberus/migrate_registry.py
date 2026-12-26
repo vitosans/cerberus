@@ -19,6 +19,7 @@ from cerberus.migrate_files import (
     short,
     sync_folder,
 )
+from cerberus.migrate_remove import is_copy, remove_or_keep
 from cerberus.migrate_state import Manifest, Registry
 
 INSTALLED = "installed_plugins.json"
@@ -116,31 +117,53 @@ def free_backup(path: Path, original: str) -> Path:
     return candidate
 
 
-def _temporary(path: Path) -> Path:
+def temporary_path(path: Path) -> Path:
+    """Where new content for the registry is prepared."""
     return path.with_name(f"{path.name}.cerberus-new")
 
 
-def clear_temporary(path: Path) -> None:
-    """Delete what a replace that was interrupted left behind."""
-    if os.path.lexists(_temporary(path)):
-        os.unlink(_temporary(path))
+def clear_temporary(path: Path, changed: str, report: Report = no_report) -> None:
+    """Clear what a replace that was interrupted left behind.
+
+    It is deleted if it is like the registry or like what that would become,
+    whose hash is changed. If not, it is kept aside.
+    """
+    temporary = temporary_path(path)
+
+    def spare(name: str) -> bool:
+        if name:
+            return False  # in a folder, which Cerberus never makes there
+        if is_copy(temporary, path):
+            return True
+        try:
+            return path.is_file() and hash_file(temporary) == changed
+        except OSError:
+            return False  # not sure, so it is not one
+
+    if kept := remove_or_keep(temporary, spare):
+        report(
+            f"Moved {short(temporary)}, which is not a plugin list that can be made "
+            f"again, aside to {short(kept.folder)}"
+        )
 
 
-def replace_registry(path: Path, new: bytes, backup: Path) -> None:
+def replace_registry(
+    path: Path, new: bytes, backup: Path, report: Report = no_report
+) -> None:
     """Put new content in place, once the old one is safely in backup."""
-    temporary = _temporary(path)
+    temporary, changed = temporary_path(path), hash_bytes(new)
     if not os.path.lexists(backup):
-        clear_temporary(path)
+        clear_temporary(path, changed, report)
         copy_file(path, temporary)
         move(temporary, backup)
-    if hash_file(backup) != hash_file(path):
-        raise MigrationError(f"{backup} is not a copy of {path}")
-    clear_temporary(path)
+    clear_temporary(path, changed, report)
     with open(temporary, "xb") as file:
         file.write(new)
         file.flush()
         shutil.copymode(path, temporary)
         os.fsync(file.fileno())
+    if not is_copy(path, backup):
+        raise MigrationError(f"{backup} is not a copy of {path}, so that is kept")
     os.replace(temporary, path)
     sync_folder(path.parent)
 
@@ -203,7 +226,7 @@ def change_registries(manifest: Manifest, report: Report = no_report) -> None:
         found = _rewrite_personal(path, manifest.personal, manifest.work)
         if found is None or hash_bytes(found.new) != registry.changed:
             raise MigrationError(f"{path} changed meanwhile: try again")
-        replace_registry(path, found.new, backup)
+        replace_registry(path, found.new, backup, report)
         count = len(registry.entries)
         report(
             f"Changed {count} {'path' if count == 1 else 'paths'} in {short(path)}. "

@@ -7,17 +7,12 @@ from pathlib import Path
 
 from cerberus.migrate_files import (
     MigrationError,
-    Report,
-    discard,
     free_name,
     short,
 )
 from cerberus.migrate_state import (
     ITEMS,
     Manifest,
-    load,
-    manifest_path,
-    save,
     settled,
 )
 
@@ -111,26 +106,6 @@ def unused_copies(work: Path, done: Sequence[str]) -> list[Path]:
     """Copies of parts that are not separate, left by a run that stopped."""
     folders = [staging_path(work, item) for item in ITEMS if item not in done]
     return [folder for folder in folders if os.path.lexists(folder)]
-
-
-def remove_unused(work: Path, done: Sequence[str], report: Report) -> None:
-    """Delete these. They are Cerberus's own, and were never in use."""
-    for folder in unused_copies(work, done):
-        discard(folder)
-        report(f"Removed the unused copies in {short(folder)}")
-
-
-def forget_unfinished(state_dir: Path, work: Path, report: Report) -> None:
-    """Delete copies that were never put in place, and what is known of them."""
-    manifest = load(state_dir)
-    if manifest is not None and (manifest.undo or started(manifest)):
-        return
-    base = standing(manifest) if manifest else None
-    remove_unused(work, base.done if base else (), report)
-    if base is not None and base != manifest:
-        save(base, state_dir)
-    elif base is None and manifest is not None:
-        os.unlink(manifest_path(state_dir))
 
 
 def started(manifest: Manifest) -> bool:

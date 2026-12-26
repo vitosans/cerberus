@@ -20,7 +20,8 @@ from cerberus.migrate_places import (
     unused_copies,
 )
 from cerberus.migrate_plan import Plan, file_count, tree_size
-from cerberus.migrate_registry import personal_changes
+from cerberus.migrate_registry import personal_changes, temporary_path
+from cerberus.migrate_remove import kept_before, kept_pattern
 from cerberus.migrate_state import (
     Copied,
     Manifest,
@@ -34,6 +35,7 @@ from cerberus.output import one_line
 
 COMMAND = "cerberus migrate claude"
 _NAMES = {"projects": "history", "plugins": "plugins"}
+_ANSWERED = "Once you have answered, whether yes or no:"
 _KEPT = "history stays separate, as originals were archived"
 Block = tuple[str, ...]
 
@@ -200,21 +202,47 @@ def lists_block(lists: Iterable[Registry]) -> Block:
             lines.append(f"    now:   {one_line(short(old))}")
             lines.append(f"    after: {one_line(short(new))}")
         lines.append(f"  Backup of the file: {path_text(registry.backup)}")
-        new = f"{registry.path}.cerberus-new"
+        new = temporary_path(Path(registry.path))
         lines.append(f"  The new file is prepared as: {path_text(new)}")
+        lines += temporary_lines([new] if os.path.lexists(new) else [])
     lines.append("  Undo: copy the backup over the file. --undo leaves the lists alone")
     return tuple(lines)
 
 
+def temporary_lines(paths: Iterable[Path]) -> Block:
+    """What happens to new lists that a run which stopped has left."""
+    return tuple(
+        f"  {path_text(path)} from before is removed if it is a list Cerberus can "
+        f"make again, otherwise kept aside as {path_text(kept_pattern(path))}"
+        for path in paths
+    )
+
+
+def kept_lines(work: Account) -> Block:
+    """What earlier runs moved aside, so that it is not forgotten."""
+    return tuple(
+        f"Kept aside by an earlier run, and never deleted by Cerberus: {path_text(path)}"
+        for path in kept_before(work.home)
+    )
+
+
+def _heading(blocks: Sequence[Block], asks: bool) -> str:
+    if not blocks:
+        return "Nothing that belongs to Claude can be changed now."
+    if not asks:
+        return "At a terminal, this would change files that belong to Claude:"
+    return "This changes files that belong to Claude:"
+
+
 def changes_section(
-    blocks: Sequence[Block], personal: Account, unused: Sequence[Path]
+    blocks: Sequence[Block], personal: Account, unused: Sequence[Path], asks: bool
 ) -> Block:
-    """All that would change, before the first question."""
-    lines = ["", "This changes files that belong to Claude:"]
+    """All that would change, before the first question, if any is asked."""
+    lines = ["", _heading(blocks, asks)]
     for block in blocks:
         lines += ["", *block]
     if unused:
-        lines += ["", "Whatever you answer:", *unused_lines(unused)]
+        lines += ["", *(unused_lines(unused, _ANSWERED) if asks else _staying(unused))]
     home = one_line(short(personal.home))
     return (
         *lines,
@@ -236,11 +264,23 @@ def leftovers(folders: Iterable[Path]) -> list[str]:
     ]
 
 
-def unused_lines(folders: Iterable[Path]) -> Block:
+def _staying(folders: Iterable[Path]) -> Block:
     return tuple(
-        f"  Unused copies from a run that stopped are deleted: {text}"
+        f"Unused copies from a run that stopped stay for now: {text}"
         for text in leftovers(folders)
     )
+
+
+def unused_lines(folders: Sequence[Path], start: str = "") -> Block:
+    """What happens to unused copies, which depends on the originals then."""
+    lines = [start] if start and folders else []
+    for folder, text in zip(folders, leftovers(folders), strict=True):
+        lines += [
+            f"  Unused copies from a run that stopped: {text}",
+            "    They are removed if their originals are all still there,",
+            f"    otherwise kept aside as {path_text(kept_pattern(folder))}",
+        ]
+    return tuple(lines)
 
 
 def summary_lines(
@@ -310,6 +350,7 @@ def undo_lines(review: Review) -> Block:
     for source, target in review.renames:
         lines += _rename_lines(source, target)
     lines += unused_lines(review.unused)
+    lines += temporary_lines(review.temporary)
     lines.append(f"  Nothing else is deleted. To separate them again: {COMMAND}")
     if review.keeps_history:
         lines.append(f"The {_KEPT}: the shared history would miss them.")
