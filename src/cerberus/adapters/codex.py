@@ -113,7 +113,7 @@ def _window(raw: object) -> Window | None:
         return None
     reset = number(raw.get("resets_at"))
     resets = None if reset is None else reset_text(reset)
-    return Window(_window_name(minutes), percent(100 - used), resets)
+    return Window(_window_name(minutes), percent(100 - used), resets, reset)
 
 
 def _credits(raw: object) -> float | None:

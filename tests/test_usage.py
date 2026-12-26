@@ -1,6 +1,10 @@
 import json
 import os
+import signal
 import stat
+import subprocess
+import sys
+import threading
 import time
 import unicodedata
 from dataclasses import replace
@@ -10,6 +14,7 @@ import pytest
 from fakes import codex_meta, fake_tool, write_records
 
 from cerberus.adapters import ADAPTERS
+from cerberus.adapters.query import Children, run_tool
 from cerberus.models import Account, Label, Tool, Usage, Window
 from cerberus.usage import (
     cached,
@@ -40,7 +45,7 @@ AGY = {
                             "name": "Weekly Limit",
                             "window": "weekly",
                             "remaining_fraction": 0.94,
-                            "reset_time": "2026-12-30T10:00:00Z",
+                            "reset_time": "2099-12-30T10:00:00Z",
                         }
                     ],
                 }
@@ -76,7 +81,8 @@ def _sign_in(account, identity):
     (account.home / ".claude.json").write_text(json.dumps(state))
 
 
-def _limits_record(used, when, resets=1_800_000_000):
+def _limits_record(used, when, resets=None):
+    resets = time.time() + 10**6 if resets is None else resets
     window = {"used_percent": used, "window_minutes": 300, "resets_at": resets}
     limits = {"primary": window, "secondary": None, "credits": None}
     return {
@@ -223,27 +229,30 @@ def test_child_stdin_is_closed(home, store, path):
 
 
 @pytest.mark.parametrize(
-    "script",
+    ("script", "reason", "timeout"),
     [
-        "print('secret-token', file=sys.stderr)\nsys.exit(1)",
-        "print('not json')",
-        "print('[1]')",
-        _claude_says("You are not logged in"),
-        _claude_says(is_error=True),
-        "import time\ntime.sleep(20)",
+        (
+            "print('secret-token', file=sys.stderr)\nsys.exit(1)",
+            "claude exited with status 1",
+            5,
+        ),
+        ("print('not json')", "could not read claude's answer", 5),
+        ("print('[1]')", "could not read claude's answer", 5),
+        (_claude_says("You are not logged in"), "no limits in claude's answer", 5),
+        (_claude_says(is_error=True), "claude reported an error", 5),
+        ("import time\ntime.sleep(20)", "timed out", 0.5),
     ],
 )
-def test_failure_is_unknown_not_zero(home, store, path, script):
+def test_failure_is_unknown_not_zero(home, store, path, script, reason, timeout):
     account = _account(home, store)
     fake_tool(home, "claude", script)
 
-    usage = gather([account], store, timeout=0.5)[account.name]
+    usage = gather([account], store, timeout=timeout)[account.name]
 
-    assert usage.error
-    assert "secret-token" not in usage.error
+    assert usage.error == reason
     assert (usage.windows, usage.credits) == ((), None)
     line = table([account], {account.name: usage}, time.time(), 200)
-    assert "unknown: " in line
+    assert f"unknown: {reason}" in line
     assert "%" not in line
 
 
@@ -266,13 +275,28 @@ def test_timeout_kills_the_whole_group(home, store, path):
         "time.sleep(20)",
     )
 
-    ADAPTERS[Tool.CLAUDE].usage(account, timeout=0.5)
+    query = threading.Thread(
+        target=ADAPTERS[Tool.CLAUDE].usage, args=(account,), kwargs={"timeout": 1}
+    )
+    query.start()
+    (pid,) = _pids(pid_file)
+    query.join()
 
-    pid = int(pid_file.read_text())
-    deadline = time.time() + 2
-    while _is_running(pid) and time.time() < deadline:
+    _assert_stops(pid)
+
+
+def _pids(path):
+    deadline = time.time() + 5
+    while not (path.exists() and path.read_text()) and time.time() < deadline:
         time.sleep(0.01)
-    assert not _is_running(pid)
+    return [int(pid) for pid in path.read_text().split()]
+
+
+def _assert_stops(*pids):
+    deadline = time.time() + 2
+    while any(map(_is_running, pids)) and time.time() < deadline:
+        time.sleep(0.01)
+    assert not any(map(_is_running, pids))
 
 
 def _is_running(pid):
@@ -300,19 +324,108 @@ def test_one_slow_account_does_not_block_others(home, store, path, monkeypatch):
     assert usages[agy.name].error == "timed out"
 
 
-def test_children_are_stopped_before_gather_gives_up(home, store, monkeypatch):
+SLEEPS_WITH_A_CHILD = """import subprocess, time
+child = subprocess.Popen(['sleep', '20'])
+with open({part!r}, 'w') as file:
+    file.write(f'{{os.getpid()}} {{child.pid}}')
+os.replace({part!r}, {pids!r})
+time.sleep(20)
+"""
+
+
+def _sleeping_claude(home):
+    pids = home / "pids"
+    script = SLEEPS_WITH_A_CHILD.format(part=str(home / "part"), pids=str(pids))
+    fake_tool(home, "claude", script)
+    return pids
+
+
+def test_gather_kills_children_at_its_deadline(home, store, path, monkeypatch):
     account = _account(home, store)
-    given = []
+    pids = _sleeping_claude(home)
+    env = dict(os.environ)
+    # Gives the child far longer than gather has.
+    monkeypatch.setattr(
+        ADAPTERS[Tool.CLAUDE],
+        "usage",
+        lambda account, timeout: run_tool(("claude",), env, 20),
+    )
 
-    def usage(account, timeout):
-        given.append(timeout)
-        return Usage(error="timed out")
+    usage = gather([account], store, timeout=0.6)[account.name]
 
-    monkeypatch.setattr(ADAPTERS[Tool.CLAUDE], "usage", usage)
+    assert usage.error == "timed out"
+    _assert_stops(*_pids(pids))
 
-    gather([account], store, timeout=10)
 
-    assert 9 < given[0] <= 9.8
+def test_a_child_started_after_the_kill_is_killed():
+    children = Children()
+    children.kill_all()
+
+    process = children.start(lambda: subprocess.Popen(["sleep", "20"], process_group=0))
+
+    assert process.wait(timeout=2) == -signal.SIGKILL
+
+
+GATHER = """
+import signal, sys, time
+from pathlib import Path
+signal.signal(signal.SIGINT, signal.default_int_handler)
+from cerberus.adapters import ADAPTERS
+from cerberus.models import Tool
+from cerberus.store import Store
+from cerberus.usage import gather
+
+def slow_read(account, timeout):
+    Path.home().joinpath("pids").write_text(" ")
+    time.sleep(20)
+
+if sys.argv[1] == "slow-read":
+    ADAPTERS[Tool.CLAUDE].usage = slow_read
+store = Store(Path.home())
+gather(store.accounts().values(), store)
+"""
+
+
+@pytest.mark.parametrize("mode", ["child", "slow-read"])
+@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM, signal.SIGHUP])
+def test_a_signal_ends_gather_and_its_children(home, store, path, signum, mode):
+    _account(home, store)
+    pids = _sleeping_claude(home)
+    command = [sys.executable, "-c", GATHER, mode]
+    with subprocess.Popen(command, stderr=subprocess.DEVNULL) as process:
+        try:
+            found = _pids(pids)
+            process.send_signal(signum)
+            code = process.wait(timeout=2)
+        finally:
+            process.kill()
+
+    assert code == -signum
+    _assert_stops(*found)
+
+
+def test_gather_puts_signal_handlers_back(home, store, path):
+    account = _account(home, store)
+    fake_tool(home, "claude", _claude_says())
+    signals = (signal.SIGTERM, signal.SIGHUP)
+    before = [signal.getsignal(signum) for signum in signals]
+
+    gather([account], store, timeout=5)
+
+    assert [signal.getsignal(signum) for signum in signals] == before
+
+
+def test_gather_works_outside_the_main_thread(home, store, path):
+    account = _account(home, store)
+    fake_tool(home, "claude", _claude_says())
+    found = {}
+    thread = threading.Thread(
+        target=lambda: found.update(gather([account], store, timeout=5))
+    )
+    thread.start()
+    thread.join()
+
+    assert found[account.name].error is None
 
 
 def test_an_adapter_that_breaks_is_unknown(home, store, monkeypatch):
@@ -455,11 +568,6 @@ def test_login_changed_while_read_is_not_trusted(home, store, path):
     [
         "not json",
         "[]",
-        (
-            '{"version": 1, "entries": {"claude-work": {"tool": "claude",'
-            ' "identity": "id-1", "usage": {"windows": [],'
-            ' "credits": null, "measured_at": 1}}}}'
-        ),
         '{"version": 1, "entries": []}',
         (
             '{"version": 1, "entries": {"claude-work": {"tool": "claude",'
@@ -536,3 +644,264 @@ def test_table_credits_small_numbers_and_missing(home):
     assert "<1% left" in c and "99% left" in c
     assert "unknown: not checked" in d
     assert "work" in d
+
+
+ENTERPRISE = """You are currently using your subscription to power your Claude Code usage
+
+What's contributing to your usage?
+  91%  Start fresh"""
+
+
+def _seed(store, account, *windows, age=0, identity="id-1", credits=None):
+    usage = {"windows": list(windows), "credits": credits}
+    usage["measured_at"] = time.time() - age
+    entry = {"tool": account.tool.value, "identity": identity, "usage": usage}
+    entry["home"] = str(account.home)
+    data = {"version": 1, "entries": {account.name: entry}}
+    store.state_folder.mkdir(parents=True, exist_ok=True)
+    (store.state_folder / "usage.json").write_text(json.dumps(data))
+
+
+def _future():
+    return time.time() + 10**6
+
+
+RESET = "limits have reset since the last reading"
+
+
+@pytest.mark.parametrize("ending", ["sys.exit(1)", _claude_says()])
+def test_no_numbers_of_the_login_before_the_change(home, store, path, ending):
+    account = _account(home, store)
+    _seed(store, account, ["old", 50, None, None], age=600)
+    state = str(account.home / ".claude.json")
+    change = json.dumps({"oauthAccount": {"accountUuid": "id-2"}})
+    fake_tool(home, "claude", f"open({state!r}, 'w').write({change!r})\n{ending}")
+
+    usage = gather([account], store, timeout=5)[account.name]
+
+    assert (usage.windows, bool(usage.error)) == ((), True)
+
+
+def test_codex_and_agy_say_when_a_window_resets():
+    window = {"used_percent": 1, "window_minutes": 300, "resets_at": 123}
+
+    assert parse_codex({"primary": window}).windows[0].resets_at == 123
+    assert (
+        parse_agy(AGY)[0].resets_at
+        == datetime(2099, 12, 30, 10, tzinfo=UTC).timestamp()
+    )
+
+
+def test_expired_windows_are_dropped_from_a_fresh_reading(home, store):
+    account = _account(home, store, Tool.CODEX)
+    now = time.time()
+    _rollout(account, 1, now, codex_meta(), _limits_record(40, now - 7300, now - 1))
+
+    usage = gather([account], store)[account.name]
+
+    assert (usage.windows, usage.error) == ((), RESET)
+    assert cached(store) == {}
+
+
+def test_expired_windows_are_dropped_from_the_cache(home, store, path):
+    account = _account(home, store)
+    past = ["gone", 3, None, time.time() - 1]
+    _seed(store, account, past, ["kept", 50, None, _future()])
+
+    assert [w.name for w in cached(store)[account.name].windows] == ["kept"]
+    fake_tool(home, "claude", "sys.exit(1)")
+    usage = gather([account], store, timeout=5)[account.name]
+    assert [w.name for w in usage.windows] == ["kept"]
+    assert usage.error == "claude exited with status 1"
+
+
+def test_only_expired_windows_is_an_error_unless_there_are_credits(home, store):
+    account = _account(home, store)
+    past = ["gone", 3, None, time.time() - 1]
+    _seed(store, account, past)
+    assert cached(store)[account.name] == Usage(error=RESET)
+
+    _seed(store, account, past, credits=4.5)
+    usage = cached(store)[account.name]
+    assert (usage.windows, usage.credits, usage.error) == ((), 4.5, None)
+
+
+@pytest.mark.parametrize(
+    ("tool", "resets_at", "age", "used"),
+    [
+        (Tool.CLAUDE, None, 3500, True),
+        (Tool.CLAUDE, None, 3700, False),
+        (Tool.AGY, _future(), 3500, True),
+        (Tool.AGY, _future(), 3700, False),
+    ],
+)
+def test_how_old_a_fallback_may_be(home, store, path, tool, resets_at, age, used):
+    identity = "id-1" if tool is Tool.CLAUDE else None
+    account = _account(home, store, tool)
+    _seed(store, account, ["w", 50, None, resets_at], age=age, identity=identity)
+    fake_tool(home, tool.value, "sys.exit(1)")
+
+    usage = gather([account], store, timeout=5)[account.name]
+
+    assert bool(usage.windows) is used
+    assert usage.error == f"{tool.value} exited with status 1"
+
+
+def test_enterprise_account_lists_no_limits(home, store, path):
+    account = _account(home, store)
+    fake_tool(home, "claude", _claude_says(ENTERPRISE))
+
+    usage = gather([account], store, timeout=5)[account.name]
+
+    assert (usage.windows, usage.error) == ((), None)
+    assert cached(store)[account.name] == usage
+    line = table([account], {account.name: usage}, time.time(), 80)
+    assert "no limits reported" in line
+    assert "%" not in line
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        ENTERPRISE + "\nCurrent session: lots% used",
+        ENTERPRISE + "\n  Current month: 5% used",
+        "You are currently using your subscription to power your Claude Code usage",
+        "What's contributing to your usage?",
+    ],
+)
+def test_other_text_without_limits_is_an_error(home, store, path, text):
+    account = _account(home, store)
+    fake_tool(home, "claude", _claude_says(text))
+
+    usage = gather([account], store, timeout=5)[account.name]
+
+    assert usage.error == "no limits in claude's answer"
+
+
+def test_cache_of_another_home_is_not_used(home, store, path):
+    account = _account(home, store)
+    _seed(store, account, ["w", 50, None, None])
+    moved = replace(account, home=home / ".elsewhere")
+    moved.home.mkdir()
+    _sign_in(moved, "id-1")
+    store.save_account(moved)
+
+    assert cached(store) == {}
+
+
+@pytest.mark.parametrize(
+    "window",
+    [["w", 10**400, None, None], ["w", 50, None, 10**400]],
+)
+def test_a_huge_number_in_the_cache_is_corrupt(home, store, window):
+    account = _account(home, store)
+    _seed(store, account, window)
+
+    assert cached(store) == {}
+
+
+@pytest.mark.parametrize("field", ["credits", "measured_at"])
+def test_a_huge_number_elsewhere_in_the_cache_is_corrupt(home, store, field):
+    account = _account(home, store)
+    _seed(store, account, ["w", 50, None, None])
+    path = store.state_folder / "usage.json"
+    data = json.loads(path.read_text())
+    data["entries"][account.name]["usage"][field] = 10**400
+    path.write_text(json.dumps(data))
+
+    assert cached(store) == {}
+
+
+def test_a_newer_cache_entry_is_not_replaced(home, store, path, monkeypatch):
+    account = _account(home, store)
+
+    def usage(account, timeout):
+        _seed(store, account, ["newer", 50, None, None])  # another process
+        return Usage((Window("older", 10, None),), measured_at=time.time() - 100)
+
+    monkeypatch.setattr(ADAPTERS[Tool.CLAUDE], "usage", usage)
+
+    gather([account], store, timeout=5)
+
+    assert [w.name for w in cached(store)[account.name].windows] == ["newer"]
+
+
+THREE = (
+    Window("session", 40, "3pm (America/Los_Angeles)"),
+    Window("week (all models)", 69, "Dec 26, 10pm (America/Los_Angeles)"),
+    Window("week (Fable)", 0, "Dec 27, 9am (America/Los_Angeles)"),
+)
+FOUR = (
+    Window("Gemini Models weekly", 80, "x", 4_100_000_000),
+    Window("Gemini Models 5h", 55, "x", 4_100_000_000),
+    Window("Claude and GPT models weekly", 90, "x", 4_100_000_000),
+    Window("Claude and GPT models 5h", 0, "x", 4_100_000_000),
+)
+
+
+@pytest.mark.parametrize("width", [60, 80, 100, 160])
+@pytest.mark.parametrize("error", [None, "claude exited with status 1"])
+@pytest.mark.parametrize(
+    ("windows", "tightest"),
+    [(THREE, "0% left"), (FOUR, "5h 0% left")],
+)
+def test_table_keeps_the_tightest_limit(home, width, error, windows, tightest):
+    usages = {"claude-work": Usage(windows, measured_at=0, error=error)}
+
+    line = table([_row(home)], usages, 7200, width)
+
+    assert _width(line) <= width
+    assert tightest in line
+    assert "Fable" in line or windows is FOUR
+    assert error is None or "unknown" in line
+    assert "as of 2h ago" in line
+    assert line.index("0% left") == line.index("% left") - 1
+
+
+def _line(home, windows, width):
+    usages = {"claude-work": Usage(windows, measured_at=1)}
+    return table([_row(home)], usages, 2, width)
+
+
+def test_table_shows_the_reset_of_the_tightest_window_only(home):
+    line = _line(home, THREE, 160)
+
+    assert line.count("resets") == 1
+    assert "week (Fable) 0% left, resets Dec 27, 9am · session 40% left" in line
+    assert "America" not in line
+
+
+def test_table_writes_a_reset_time_in_local_words(home):
+    when = datetime(2099, 12, 26, 22, 0).astimezone().timestamp()
+
+    line = _line(home, (Window("5h", 50, "anything", when),), 100)
+
+    assert "5h 50% left, resets Dec 26 22:00" in line
+
+
+def test_table_drops_the_reset_then_shortens_then_omits(home):
+    assert "week (all models)" in _line(home, THREE, 100)
+    assert "resets" not in _line(home, THREE, 90)
+    shortened = _line(home, THREE, 80)
+    assert "week 69% left" in shortened and "…" not in shortened
+    omitted = _line(home, THREE, 60)
+    assert "session 40% left" in omitted and "69%" not in omitted
+    assert omitted.endswith("…")
+
+
+def test_table_shortens_agy_names(home):
+    line = _line(home, FOUR, 120)
+
+    for name in ("Claude/GPT 5h 0%", "Gemini 5h 55%", "Gemini week 80%"):
+        assert name in line
+
+
+def test_table_shortens_a_long_account_name_before_losing_the_tightest(home):
+    account = Account("claude-personal-two", Tool.CLAUDE, Label.PERSONAL, home)
+    usage = Usage(THREE, measured_at=0, error="claude exited with status 1")
+
+    line = table([account], {account.name: usage}, 7200, 60)
+
+    assert _width(line) <= 60
+    assert "Fable 0% left" in line and "as of 2h ago" in line
+    assert "unknown" in line and "personal" in line

@@ -8,7 +8,9 @@ import math
 import os
 import signal
 import subprocess
-from collections.abc import Mapping, Sequence
+import threading
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
@@ -33,11 +35,80 @@ def usage_folder() -> Path:
     return folder
 
 
-def _kill_group(process: subprocess.Popen) -> None:
+def _signal_group(process: subprocess.Popen) -> None:
+    if process.returncode is not None:
+        return  # reaped, so its number may be someone else's by now
     try:
         os.killpg(process.pid, signal.SIGKILL)
     except ProcessLookupError:
-        return
+        pass
+
+
+class Children:
+    """The process groups of running tools, so that all can be killed at once."""
+
+    def __init__(self) -> None:
+        # Reentrant, as a signal can arrive while the main thread is in kill_all.
+        self._lock = threading.RLock()
+        self._live: set[subprocess.Popen] = set()
+        self._killing = False
+
+    def start(self, spawn: Callable[[], subprocess.Popen]) -> subprocess.Popen:
+        # Spawning under the lock leaves no moment at which a child is unknown.
+        with self._lock:
+            process = spawn()
+            self._live.add(process)
+            if self._killing:
+                _signal_group(process)
+        return process
+
+    def forget(self, process: subprocess.Popen) -> None:
+        with self._lock:
+            self._live.discard(process)
+
+    def kill_all(self) -> None:
+        with self._lock:
+            self._killing = True
+            for process in list(self._live):
+                _signal_group(process)
+
+
+_thread = threading.local()
+
+
+def track_in(children: Children) -> None:
+    """Record in children whatever this thread starts from now on."""
+    _thread.children = children
+
+
+@contextmanager
+def killed_on_signals(children: Children) -> Iterator[None]:
+    """Kill the children before SIGTERM or SIGHUP has its usual effect.
+
+    Only the main thread may set handlers. An ignored signal stays ignored.
+    """
+    previous = {}
+
+    def stop(signum: int, _frame: object) -> None:
+        children.kill_all()
+        signal.signal(signum, previous[signum])
+        signal.raise_signal(signum)
+
+    try:
+        if threading.current_thread() is threading.main_thread():
+            for signum in (signal.SIGTERM, signal.SIGHUP):
+                handler = signal.getsignal(signum)
+                if handler not in (signal.SIG_IGN, None):
+                    previous[signum] = handler
+                    signal.signal(signum, stop)
+        yield
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
+
+
+def _kill_group(process: subprocess.Popen) -> None:
+    _signal_group(process)
     try:
         process.communicate(timeout=_DRAIN_WAIT)
     except subprocess.TimeoutExpired:
@@ -45,12 +116,11 @@ def _kill_group(process: subprocess.Popen) -> None:
         process.kill()
 
 
-def run_tool(argv: Sequence[str], env: Mapping[str, str], timeout: float) -> bytes:
-    """What the program printed, if it exited with 0 in time."""
+def _spawn(argv: Sequence[str], env: Mapping[str, str]) -> subprocess.Popen:
     name, folder = argv[0], usage_folder()
     child_env = {k: v for k, v in env.items() if k != "OLDPWD"}
     try:
-        process = subprocess.Popen(
+        return subprocess.Popen(
             list(argv),
             env={**child_env, "PWD": str(folder)},
             cwd=folder,
@@ -63,17 +133,26 @@ def run_tool(argv: Sequence[str], env: Mapping[str, str], timeout: float) -> byt
         raise UsageError(f"{name} is not installed or not on PATH") from None
     except OSError:
         raise UsageError(f"cannot start {name}") from None
-    with process:
-        try:
-            output, _ = process.communicate(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            _kill_group(process)
-            raise UsageError("timed out") from None
-        except BaseException:
-            _kill_group(process)
-            raise
+
+
+def run_tool(argv: Sequence[str], env: Mapping[str, str], timeout: float) -> bytes:
+    """What the program printed, if it exited with 0 in time."""
+    children = getattr(_thread, "children", None) or Children()
+    process = children.start(lambda: _spawn(argv, env))
+    try:
+        with process:
+            try:
+                output, _ = process.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                _kill_group(process)
+                raise UsageError("timed out") from None
+            except BaseException:
+                _kill_group(process)
+                raise
+    finally:
+        children.forget(process)
     if process.returncode != 0:
-        raise UsageError(f"{name} exited with status {process.returncode}")
+        raise UsageError(f"{argv[0]} exited with status {process.returncode}")
     return output
 
 
@@ -81,7 +160,10 @@ def number(value: object) -> float | None:
     """The value if it is a finite number, which true and false are not."""
     if isinstance(value, bool) or not isinstance(value, int | float):
         return None
-    return value if math.isfinite(value) else None
+    try:
+        return value if math.isfinite(value) else None
+    except OverflowError:  # a whole number too large to be one of ours
+        return None
 
 
 def percent(value: float) -> float:
@@ -94,4 +176,4 @@ def reset_text(epoch: float) -> str | None:
         time = datetime.fromtimestamp(epoch).astimezone()
     except (OverflowError, OSError, ValueError):
         return None
-    return f"{time:%b} {time.day}, {time:%H:%M}"
+    return f"{time:%b} {time.day} {time:%H:%M}"

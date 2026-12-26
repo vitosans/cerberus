@@ -4,31 +4,30 @@ A number is only ever shown for the login it was measured for. A failure is
 "unknown" with a reason, never 0% or 100%.
 """
 
+import fcntl
 import json
 import math
-import re
+import os
+import threading
 import time
-import unicodedata
-from collections.abc import Iterable
-from concurrent.futures import ThreadPoolExecutor, wait
+from collections.abc import Iterable, Iterator
+from concurrent.futures import Future, wait
+from contextlib import contextmanager
 from dataclasses import asdict, replace
 
 from cerberus.adapters import adapter_for
 from cerberus.adapters.agy import parse_agy
 from cerberus.adapters.claude import parse_claude
 from cerberus.adapters.codex import parse_codex
-from cerberus.adapters.query import number
-from cerberus.models import Account, Usage, Window
+from cerberus.adapters.query import Children, killed_on_signals, number, track_in
+from cerberus.models import Account, Tool, Usage, Window
 from cerberus.store import Store, StoreError, write_private
+from cerberus.usage_table import table
 
 __all__ = ["cached", "gather", "parse_agy", "parse_claude", "parse_codex", "table"]
 
 _CACHE_VERSION = 1
-_SHOW_AGE_AFTER = 300
-# Children are stopped this long before gather's deadline, so that none is
-# still running if the caller replaces this process right after.
-_KILL_MARGIN = 0.2
-_EMAIL = re.compile(r"\S*@\S*")
+_FALLBACK_AGE = 3600
 
 
 def _usage_from_json(raw: dict) -> Usage:
@@ -42,10 +41,10 @@ def _usage_from_json(raw: dict) -> Usage:
             window.resets, str | None
         ):
             raise TypeError("not a window")
+        if window.resets_at is not None and number(window.resets_at) is None:
+            raise ValueError("not a reset time")
     credits, measured_at = raw["credits"], number(raw["measured_at"])
     unlimited = credits == math.inf
-    if not windows and credits is None:
-        raise ValueError("no numbers")
     if measured_at is None or not (
         credits is None or unlimited or number(credits) is not None
     ):
@@ -66,31 +65,64 @@ def _load(store: Store) -> dict[str, dict]:
 
 
 def _match(entry: object, account: Account, identity: str | None) -> Usage | None:
-    """The entry's result, if it was measured for this tool and login."""
+    """The entry's result, if it was measured for this tool, home and login."""
     if identity == "" or not isinstance(entry, dict):
         return None
     try:
-        if (entry["tool"], entry["identity"]) != (account.tool.value, identity):
+        measured_for = (entry["tool"], entry["home"], entry["identity"])
+        if measured_for != (account.tool.value, str(account.home), identity):
             return None
-        return _usage_from_json(entry["usage"])
+        usage = _usage_from_json(entry["usage"])
     except (KeyError, TypeError, ValueError):
         return None
+    # Only Claude can succeed with no numbers at all.
+    empty = not usage.windows and usage.credits is None
+    return None if empty and account.tool is not Tool.CLAUDE else usage
 
 
 def _entry(account: Account, identity: str | None, usage: Usage) -> dict:
-    windows = [[w.name, w.percent_left, w.resets] for w in usage.windows]
-    result = {**asdict(usage), "windows": windows}
-    return {"tool": account.tool.value, "identity": identity, "usage": result}
+    windows = [list(asdict(window).values()) for window in usage.windows]
+    return {
+        "tool": account.tool.value,
+        "home": str(account.home),
+        "identity": identity,
+        "usage": {**asdict(usage), "windows": windows},
+    }
+
+
+@contextmanager
+def _cache_lock(store: Store) -> Iterator[None]:
+    store.state_folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    lock = store.state_folder / "usage.lock"
+    handle = os.open(lock, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(handle)
+
+
+def _is_newer(old: object, new: dict) -> bool:
+    """Whether old was measured after new, and not in the future."""
+    try:
+        measured = _usage_from_json(old["usage"]).measured_at
+    except (KeyError, TypeError, ValueError):
+        return False
+    return new["usage"]["measured_at"] < measured <= time.time()
 
 
 def _save(store: Store, fresh: dict[str, dict]) -> None:
     if not fresh:
         return
-    entries = {**_load(store), **fresh}
     path = store.state_folder / "usage.json"
     try:
-        write_private(path, {"version": _CACHE_VERSION, "entries": entries})
-    except StoreError:
+        with _cache_lock(store):
+            entries = _load(store)
+            for name, entry in fresh.items():
+                if not _is_newer(entries.get(name), entry):
+                    entries[name] = entry
+            write_private(path, {"version": _CACHE_VERSION, "entries": entries})
+    except (OSError, StoreError):
         # Only speed and the fallback are lost: the results are still shown.
         pass
 
@@ -103,7 +135,7 @@ def cached(store: Store) -> dict[str, Usage]:
         if name in entries:
             identity = adapter_for(account.tool).identity(account)
             if usage := _match(entries[name], account, identity):
-                found[name] = usage
+                found[name] = _expire(usage, time.time())
     return found
 
 
@@ -119,25 +151,73 @@ def _ask(account: Account, identity: str | None, timeout: float) -> Usage:
     return usage
 
 
+def _start(
+    account: Account, identity: str | None, timeout: float, children: Children
+) -> Future:
+    """Ask in a daemon thread, which never keeps the program from ending."""
+    future = Future()
+
+    def work() -> None:
+        track_in(children)
+        future.set_result(_ask(account, identity, timeout))
+
+    threading.Thread(target=work, daemon=True).start()
+    return future
+
+
 def _ask_all(
     pending: list[tuple[Account, str | None]], deadline: float
 ) -> dict[str, Usage]:
-    """Ask at the same time, and leave behind whoever misses the deadline."""
-    if not pending:
-        return {}
-    pool = ThreadPoolExecutor(max_workers=len(pending))
-    try:
-        left = max(0, deadline - time.monotonic())
-        child = left - min(_KILL_MARGIN, left / 10)
-        futures = {
-            account.name: pool.submit(_ask, account, identity, child)
-            for account, identity in pending
-        }
-        done, _ = wait(futures.values(), timeout=left)
-    finally:
-        pool.shutdown(wait=False, cancel_futures=True)
+    """Ask at the same time, and kill whatever misses the deadline."""
+    children = Children()
+    with killed_on_signals(children):
+        try:
+            left = max(0, deadline - time.monotonic())
+            futures = {
+                account.name: _start(account, identity, left, children)
+                for account, identity in pending
+            }
+            done, _ = wait(futures.values(), timeout=left)
+        finally:
+            # Also on an interrupt. Those that finished have no child left.
+            children.kill_all()
     late = Usage(error="timed out")
     return {name: f.result() if f in done else late for name, f in futures.items()}
+
+
+def _expire(usage: Usage, now: float) -> Usage:
+    """Without the windows whose limits have reset since they were read."""
+    windows = tuple(
+        window
+        for window in usage.windows
+        if window.resets_at is None or window.resets_at > now
+    )
+    if len(windows) == len(usage.windows):
+        return usage
+    if not windows and usage.credits is None:
+        return Usage(error="limits have reset since the last reading")
+    return replace(usage, windows=windows)
+
+
+def _fallback(account: Account, entry: object, failed: Usage) -> Usage:
+    """The older numbers, if they are still this login's and not out of date."""
+    identity = adapter_for(account.tool).identity(account)
+    known = _match(entry, account, identity)
+    if known is None:
+        return failed
+    now = time.time()
+    if not 0 <= now - known.measured_at <= _FALLBACK_AGE:
+        # Without a reset time nothing says a window is still the same one, and
+        # agy has no login to match.
+        agy = account.tool is Tool.AGY
+        dated = tuple(w for w in known.windows if w.resets_at is not None)
+        known = replace(known, windows=() if agy else dated)
+    kept = _expire(known, now)
+    if kept.error is not None:
+        return kept
+    if not kept.windows and kept.credits is None:
+        return failed
+    return replace(kept, error=failed.error)
 
 
 def gather(
@@ -154,124 +234,24 @@ def gather(
     """
     deadline = time.monotonic() + timeout
     entries = _load(store)
-    results, older, pending = {}, {}, []
+    results, pending = {}, []
     for account in accounts:
         identity = adapter_for(account.tool).identity(account)
         known = _match(entries.get(account.name), account, identity)
-        if known and 0 <= time.time() - known.measured_at <= max_age:
+        now = time.time()
+        fresh_enough = known and 0 <= now - known.measured_at <= max_age
+        if fresh_enough and _expire(known, now) == known:
             results[account.name] = known
-            continue
-        older[account.name] = known
-        pending.append((account, identity))
+        else:
+            pending.append((account, identity))
     answers = _ask_all(pending, deadline)
     fresh = {}
     for account, identity in pending:
-        usage, known = answers[account.name], older[account.name]
-        if usage.error is None and identity != "":
+        usage = _expire(answers[account.name], time.time())
+        if usage.error is not None:
+            usage = _fallback(account, entries.get(account.name), usage)
+        elif identity != "":
             fresh[account.name] = _entry(account, identity, usage)
-        elif usage.error is not None and known:
-            usage = replace(known, error=usage.error)
         results[account.name] = usage
     _save(store, fresh)
     return results
-
-
-def _clean(text: str) -> str:
-    """Without addresses or control characters, which could redraw the screen."""
-    safe = "".join(
-        " " if unicodedata.category(char)[0] == "C" or char in "\u2028\u2029" else char
-        for char in text
-    )
-    return _EMAIL.sub("[hidden]", safe)
-
-
-def _char_width(char: str) -> int:
-    if unicodedata.category(char) in ("Mn", "Me"):
-        return 0
-    return 2 if unicodedata.east_asian_width(char) in "WF" else 1
-
-
-def _width(text: str) -> int:
-    return sum(map(_char_width, text))
-
-
-def _cut(text: str, width: int) -> str:
-    if _width(text) <= width:
-        return text
-    kept, used = [], 1  # for the "…"
-    for char in text:
-        used += _char_width(char)
-        if used > width:
-            break
-        kept.append(char)
-    return "".join(kept) + "…" if width > 0 else ""
-
-
-def _age(seconds: float) -> str:
-    if seconds < 3600:
-        return f"{int(seconds // 60)}m"
-    if seconds < 2 * 86400:
-        return f"{int(seconds // 3600)}h"
-    return f"{int(seconds // 86400)}d"
-
-
-def _percent(left: float) -> str:
-    """Rounded down, and never to 0% while something is left."""
-    return "<1%" if 0 < left < 1 else f"{math.floor(round(left, 6))}%"
-
-
-def _segments(usage: Usage, now: float, resets: bool) -> list[str]:
-    """The parts of a line. The age comes before the numbers it belongs to."""
-    parts = [] if usage.error is None else [f"unknown: {usage.error}"]
-    numbers = []
-    for window in usage.windows:
-        text = f"{window.name} {_percent(window.percent_left)} left"
-        if resets and window.resets:
-            text += f", resets {window.resets}"
-        numbers.append(text)
-    if usage.credits is not None:
-        amount = "unlimited" if usage.credits == math.inf else f"{usage.credits:.2f}"
-        numbers.append(f"{amount} credits")
-    age = now - usage.measured_at
-    if numbers and (age > _SHOW_AGE_AFTER or usage.error is not None):
-        parts.append(f"as of {_age(max(0, age))} ago")
-    return [_clean(part) for part in (*parts, *numbers)]
-
-
-def _join(head: str, parts: list[str], width: int) -> str:
-    """As many whole parts as fit, so that no number is ever cut short."""
-    line, separator = head, "  "
-    for index, part in enumerate(parts):
-        longer = f"{line}{separator}{part}"
-        room = width if index == len(parts) - 1 else width - 2
-        if _width(longer) > room:
-            # A reason may be cut. An age or a number is left out whole.
-            is_reason = part.startswith("unknown: ")
-            return _cut(longer if is_reason else f"{line} …", width)
-        line, separator = longer, " · "
-    return _cut(line, width)
-
-
-def _pad(text: str, width: int) -> str:
-    return text + " " * (width - _width(text))
-
-
-def table(
-    accounts: Iterable[Account],
-    usages: dict[str, Usage],
-    now: float,
-    width: int,
-) -> str:
-    """One line per account, no wider than width."""
-    rows = [(_clean(a.name), _clean(a.label.value), a.name) for a in accounts]
-    names = max((_width(row[0]) for row in rows), default=0)
-    names = min(names, width // 4)
-    labels = max((_width(row[1]) for row in rows), default=0)
-    lines = []
-    for name, label, key in rows:
-        usage = usages.get(key, Usage(error="not checked"))
-        head = f"{_pad(_cut(name, names), names)}  {_pad(label, labels)}"
-        line = _join(head, _segments(usage, now, resets=False), width)
-        full = "  ".join([head, " · ".join(_segments(usage, now, resets=True))])
-        lines.append(full if _width(full) <= width else line)
-    return "\n".join(lines)

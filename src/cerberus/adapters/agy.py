@@ -149,7 +149,7 @@ def _window(group: object, bucket: dict) -> Window | None:
     name = f"{group} {kind}" if isinstance(group, str) else kind
     reset = _timestamp(bucket.get("reset_time"))
     resets = None if reset is None else reset_text(reset)
-    return Window(name, percent(round(left * 100, 6)), resets)
+    return Window(name, percent(round(left * 100, 6)), resets, reset)
 
 
 def parse_agy(payload: dict) -> tuple[Window, ...]:

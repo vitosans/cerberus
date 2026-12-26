@@ -42,6 +42,10 @@ _LIMIT_LINE = re.compile(
     r"(?P<rest>[^\n]*)$",
     re.MULTILINE,
 )
+# How /usage starts where the organisation sets no limits to show.
+_SUBSCRIPTION = "You are currently using your subscription to power your Claude Code"
+_CONTRIBUTING = "What's contributing to your usage?"
+_ANY_LIMIT = re.compile(r"Current [^\n]*% used")
 _RESETS = re.compile(r"· resets (.+?)\s*$")
 # Not crossing a brace, so that an ID cut off by the next record ends there.
 _HISTORY_ID = re.compile(rb'"sessionId"\s*:\s*"([^"\\{},\s]+)')
@@ -177,6 +181,14 @@ def parse_claude(text: str) -> tuple[Window, ...]:
     return tuple(windows)
 
 
+def _lists_no_limits(text: str) -> bool:
+    return (
+        text.lstrip().startswith(_SUBSCRIPTION)
+        and _CONTRIBUTING in text
+        and not _ANY_LIMIT.search(text)
+    )
+
+
 def _usage_windows(output: bytes) -> tuple[Window, ...]:
     answer = parse_record(output)
     if answer is None or not isinstance(answer.get("result"), str):
@@ -184,7 +196,7 @@ def _usage_windows(output: bytes) -> tuple[Window, ...]:
     if answer.get("is_error") is not False:
         raise UsageError("claude reported an error")
     windows = parse_claude(answer["result"])
-    if not windows:
+    if not windows and not _lists_no_limits(answer["result"]):
         raise UsageError("no limits in claude's answer")
     return windows
 

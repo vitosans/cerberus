@@ -45,6 +45,7 @@ class Window:
     name: str
     percent_left: float
     resets: str | None
+    resets_at: float | None = None  # epoch seconds, where the tool gives it
 
 
 @dataclass(frozen=True)
