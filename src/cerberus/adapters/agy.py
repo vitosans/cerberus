@@ -1,20 +1,24 @@
 """agy (Antigravity): what its conversation list and transcripts say.
 
 Neither names the account, so nothing here can tell who is signed in. The login
-file is never looked at, and nothing is written.
+file is never looked at, and nothing is written in agy's folder. Its database is
+only ever copied, never opened, so that agy does not meet a lock of ours.
 """
 
+import errno
 import json
 import os
 import re
+import shutil
 import sqlite3
+import tempfile
 import time
-from collections.abc import Iterable
-from contextlib import closing
+from collections.abc import Iterable, Iterator
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from urllib.parse import quote, unquote
+from urllib.parse import unquote
 
 from cerberus.adapters.base import (
     Transcript,
@@ -33,17 +37,19 @@ from cerberus.adapters.query import (
     percent,
     reset_text,
     run_tool,
+    state_folder,
 )
 from cerberus.models import Account, Session, Tool, Usage, Window
 
-_LOCK_WAIT = 1.0  # seconds
+_COPY_TRIES = 2
+# The database, and what SQLite needs beside it to see exactly what is committed.
+_DATABASE_PARTS = ("", "-wal", "-journal")
 _QUERY = (
     "SELECT conversation_id, title, last_modified_time, workspace_uris"
     " FROM conversation_summaries"
 )
 _ID = re.compile(r"\w[\w-]*")
 _REQUEST = re.compile(r"<USER_REQUEST>(.*?)(?:</USER_REQUEST>|\Z)", re.DOTALL)
-_WAL_FORMAT = 2
 
 
 def _transcript(home: Path, conversation: str) -> Path:
@@ -51,19 +57,44 @@ def _transcript(home: Path, conversation: str) -> Path:
     return logs / "transcript.jsonl"
 
 
-def _database_uri(path: Path) -> str:
-    """A read-only address that leaves no files beside the database.
+def _version(path: Path) -> tuple[int, int, int] | None:
+    """What changes when the file does. None if there is none."""
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        return None
+    return info.st_ino, info.st_size, info.st_mtime_ns
 
-    Even a read-only reader creates -wal and -shm files for a database in
-    write-ahead mode that nobody has open. Without a -wal file the database is
-    complete by itself, so it can be read as a file that does not change.
+
+def _copy_unchanged(files: list[Path], folder: Path) -> bool:
+    """Copy the files that exist. False if any of them changed meanwhile."""
+    before = [_version(file) for file in files]
+    try:
+        for file, version in zip(files, before, strict=True):
+            if version is not None:
+                shutil.copyfile(file, folder / file.name)
+    except FileNotFoundError:
+        return False  # it was there a moment ago
+    return [_version(file) for file in files] == before
+
+
+@contextmanager
+def _copied(database: Path) -> Iterator[Path]:
+    """A private copy of the database, removed afterwards.
+
+    Raises OSError if it cannot be copied, or keeps changing.
     """
-    with open(path, "rb") as file:
-        header = file.read(20)
-    path = Path(os.path.realpath(path))  # where SQLite puts the -wal file
-    idle = not path.with_name(f"{path.name}-wal").exists()
-    unchanging = header[19:20] == bytes([_WAL_FORMAT]) and idle
-    return f"file:{quote(str(path))}?mode=ro" + "&immutable=1" * unchanging
+    source = Path(os.path.realpath(database))  # where SQLite puts the other parts
+    source.stat()  # without a database there is nothing to make a folder for
+    files = [source.with_name(source.name + end) for end in _DATABASE_PARTS]
+    with tempfile.TemporaryDirectory(prefix="agy-", dir=state_folder()) as folder:
+        for attempt in range(_COPY_TRIES):
+            target = Path(folder, str(attempt))
+            target.mkdir(mode=0o700)
+            if _copy_unchanged(files, target):
+                yield target / source.name
+                return
+    raise OSError(errno.EBUSY, "keeps changing", str(database))
 
 
 def _timestamp(value: object) -> float | None:
@@ -103,14 +134,16 @@ class Conversation:
 def _conversations(home: Path, conversation: str | None = None) -> list[Conversation]:
     """The listed conversations, or one of them.
 
-    Empty if the database is missing, locked or not understood.
+    Empty if the database is missing, keeps changing or is not understood.
     """
     where, values = "", ()
     if conversation is not None:
         where, values = " WHERE conversation_id = ?", (conversation,)
     try:
-        uri = _database_uri(home / "conversation_summaries.db")
-        with closing(sqlite3.connect(uri, uri=True, timeout=_LOCK_WAIT)) as database:
+        with (
+            _copied(home / "conversation_summaries.db") as copy,
+            closing(sqlite3.connect(copy)) as database,
+        ):
             database.text_factory = lambda text: text.decode("utf-8", "replace")
             rows = database.execute(_QUERY + where, values).fetchall()
     except (OSError, sqlite3.Error):

@@ -22,14 +22,18 @@ class UsageError(Exception):
     """Why the limits could not be read, in words safe to show."""
 
 
+def state_folder() -> Path:
+    """Cerberus's own private folder, made if it is missing. Raises OSError."""
+    folder = Path.home() / ".local" / "state" / "cerberus"
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return folder
+
+
 def usage_folder() -> Path:
     """An empty folder of Cerberus's own to run the tools in."""
-    state = Path.home() / ".local" / "state" / "cerberus"
-    folder = state / "usage-cwd"
     try:
-        for private in (state, folder):
-            private.mkdir(mode=0o700, parents=True, exist_ok=True)
-            private.chmod(0o700)
+        folder = state_folder() / "usage-cwd"
+        folder.mkdir(mode=0o700, exist_ok=True)
     except OSError:
         raise UsageError("cannot make the folder to run in") from None
     return folder

@@ -3,7 +3,6 @@ import io
 import json
 import os
 import sqlite3
-from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 
@@ -558,17 +557,13 @@ def test_latest_elsewhere_needs_the_given_accounts_own_folder(
         index.latest_elsewhere(repo, accounts["work"], 1000)
 
 
-def test_agy_locked_or_missing_database_gives_empty_list(
-    index, accounts, repo, monkeypatch
-):
-    monkeypatch.setattr(agy, "_LOCK_WAIT", 0.01)
+def test_agy_missing_or_damaged_database_gives_empty_list(index, accounts, repo):
     assert index.list(accounts["agy"]) == []
 
     _agy(accounts["agy"], repo)
     database = accounts["agy"].home / "conversation_summaries.db"
-    with closing(sqlite3.connect(database, isolation_level=None)) as holder:
-        holder.execute("BEGIN EXCLUSIVE")
-        assert index.list(accounts["agy"]) == []
+    database.write_bytes(b"not a database" * 100)
+    assert index.list(accounts["agy"]) == []
 
 
 def test_agy_database_is_not_modified(index, accounts, repo):

@@ -1,6 +1,8 @@
 import json
 import os
+import shutil
 import sqlite3
+import stat
 from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
@@ -14,6 +16,7 @@ from fakes import (
     not_root,
     write_records,
 )
+from migration import tree_hash
 
 from cerberus.adapters import adapter_for, agy, build_env
 from cerberus.adapters.agy import AgyAdapter
@@ -246,12 +249,102 @@ def test_only_the_summaries_table_is_read(adapter, account):
     assert list(adapter.sessions(account, None)) == []
 
 
-def test_locked_database_gives_no_sessions(adapter, account, monkeypatch):
-    monkeypatch.setattr(agy, "_LOCK_WAIT", 0.01)
+def _copies(home):
+    """What is left of the copies that were read."""
+    state = home / ".local" / "state" / "cerberus"
+    return [path.name for path in state.iterdir()]
+
+
+def test_a_locked_database_is_read_without_waiting(adapter, account, home):
     path = agy_database(account.home, _row())
     with closing(sqlite3.connect(path, isolation_level=None)) as holder:
         holder.execute("BEGIN EXCLUSIVE")
-        assert list(adapter.sessions(account, None)) == []
+        assert len(list(adapter.sessions(account, None))) == 1
+
+    assert _copies(home) == []
+
+
+def test_a_live_writer_finds_its_folder_as_it_was(adapter, account, home):
+    path = agy_database(account.home, _row(), journal="wal")
+    transcript = agy_transcript(account.home, "a1", "Hi")
+    with closing(sqlite3.connect(path)) as writer:
+        writer.execute("UPDATE conversation_summaries SET title = 'New'")
+        writer.commit()
+        names = {entry.name for entry in account.home.iterdir()}
+        assert {f"{path.name}-wal", f"{path.name}-shm"} <= names
+        before = tree_hash(account.home)
+
+        assert adapter.read_session(transcript).title == "New"
+        assert list(adapter.sessions(account, None)) == [transcript]
+
+        assert tree_hash(account.home) == before
+    assert _copies(home) == []
+
+
+def test_only_a_private_copy_is_opened(adapter, account, home, monkeypatch):
+    agy_database(account.home, _row())
+    real, opened = sqlite3.connect, []
+
+    def recording(database, *args, **kwargs):
+        folder = Path(database).parent
+        opened.append((folder, stat.S_IMODE(folder.stat().st_mode)))
+        return real(database, *args, **kwargs)
+
+    monkeypatch.setattr(agy.sqlite3, "connect", recording)
+    assert len(list(adapter.sessions(account, None))) == 1
+
+    [(folder, mode)] = opened
+    assert folder.is_relative_to(home / ".local" / "state" / "cerberus")
+    assert mode == 0o700
+
+
+def test_what_is_not_committed_yet_is_not_read(adapter, account):
+    path = agy_database(account.home, *(_row(f"a{n}", "x" * 500) for n in range(300)))
+    with closing(sqlite3.connect(path, isolation_level=None)) as writer:
+        writer.execute("PRAGMA cache_size = 1")  # so that changes reach the file
+        before = path.read_bytes()
+        writer.execute("BEGIN")
+        writer.execute("UPDATE conversation_summaries SET title = 'half done'")
+        assert path.read_bytes() != before
+
+        rows = adapter.conversations(account, None).values()
+
+        assert len(rows) == 300
+        assert {row.title for row in rows} == {"x" * 80}
+        writer.execute("ROLLBACK")
+
+
+@pytest.mark.parametrize(("changes", "expected"), [(1, 1), (2, 0)])
+def test_copying_is_tried_again_once(
+    adapter, account, home, monkeypatch, changes, expected
+):
+    path = agy_database(account.home, _row())
+    real, copied = shutil.copyfile, []
+
+    def copyfile(source, target):
+        real(source, target)
+        copied.append(source)
+        if len(copied) <= changes:
+            os.utime(path, (len(copied), len(copied)))
+
+    monkeypatch.setattr(agy.shutil, "copyfile", copyfile)
+
+    assert len(list(adapter.sessions(account, None))) == expected
+    assert len(copied) == 2
+    assert _copies(home) == []
+
+
+def test_a_log_that_goes_while_copying_is_tried_again(adapter, account, monkeypatch):
+    path = agy_database(account.home, _row())
+    log = path.with_name(f"{path.name}-wal")
+    log.touch()
+    real = shutil.copyfile
+
+    def copyfile(source, target):
+        log.unlink(missing_ok=True)
+        real(source, target)
+
+    monkeypatch.setattr(agy.shutil, "copyfile", copyfile)
 
     assert len(list(adapter.sessions(account, None))) == 1
 
