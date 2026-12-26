@@ -10,7 +10,7 @@ import signal
 import subprocess
 import threading
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime
 from pathlib import Path
 
@@ -35,7 +35,8 @@ def usage_folder() -> Path:
     return folder
 
 
-def _signal_group(process: subprocess.Popen) -> None:
+def signal_group(process: subprocess.Popen) -> None:
+    """Kill the process and everything in its group, unless it was reaped."""
     if process.returncode is not None:
         return  # reaped, so its number may be someone else's by now
     try:
@@ -71,7 +72,7 @@ class Children:
         with self._lock:
             self._killing = True
             for process in list(self._live):
-                _signal_group(process)
+                signal_group(process)
 
 
 _thread = threading.local()
@@ -111,7 +112,7 @@ def killed_on_signals(children: Children) -> Iterator[None]:
 
 
 def _kill_group(process: subprocess.Popen) -> None:
-    _signal_group(process)
+    signal_group(process)
     try:
         process.communicate(timeout=_DRAIN_WAIT)
     except subprocess.TimeoutExpired:
@@ -119,7 +120,9 @@ def _kill_group(process: subprocess.Popen) -> None:
         process.kill()
 
 
-def _spawn(argv: Sequence[str], env: Mapping[str, str]) -> subprocess.Popen:
+def _spawn(
+    argv: Sequence[str], env: Mapping[str, str], pipes: dict
+) -> subprocess.Popen:
     name, folder = argv[0], usage_folder()
     child_env = {k: v for k, v in env.items() if k != "OLDPWD"}
     try:
@@ -127,10 +130,9 @@ def _spawn(argv: Sequence[str], env: Mapping[str, str]) -> subprocess.Popen:
             list(argv),
             env={**child_env, "PWD": str(folder)},
             cwd=folder,
-            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
             process_group=0,
+            **pipes,
         )
     except FileNotFoundError:
         raise UsageError(f"{name} is not installed or not on PATH") from None
@@ -138,22 +140,38 @@ def _spawn(argv: Sequence[str], env: Mapping[str, str]) -> subprocess.Popen:
         raise UsageError(f"cannot start {name}") from None
 
 
+@contextmanager
+def started(
+    argv: Sequence[str], env: Mapping[str, str], **pipes: int
+) -> Iterator[subprocess.Popen]:
+    """The program in its own group, among the children this thread records in.
+
+    pipes are options for Popen. The caller has to end the program. Where
+    nobody records children, a signal that ends Cerberus kills it too.
+    """
+    shared = getattr(_thread, "children", None)
+    children = shared or Children()
+    with nullcontext() if shared else killed_on_signals(children):
+        process = children.start(lambda: _spawn(argv, env, pipes))
+        try:
+            with process:
+                yield process
+        finally:
+            children.forget(process)
+
+
 def run_tool(argv: Sequence[str], env: Mapping[str, str], timeout: float) -> bytes:
     """What the program printed, if it exited with 0 in time."""
-    children = getattr(_thread, "children", None) or Children()
-    process = children.start(lambda: _spawn(argv, env))
-    try:
-        with process:
-            try:
-                output, _ = process.communicate(timeout=timeout)
-            except subprocess.TimeoutExpired:
-                _kill_group(process)
-                raise UsageError("timed out") from None
-            except BaseException:
-                _kill_group(process)
-                raise
-    finally:
-        children.forget(process)
+    pipes = {"stdin": subprocess.DEVNULL, "stderr": subprocess.PIPE}
+    with started(argv, env, **pipes) as process:
+        try:
+            output, _ = process.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _kill_group(process)
+            raise UsageError("timed out") from None
+        except BaseException:
+            _kill_group(process)
+            raise
     if process.returncode != 0:
         raise UsageError(f"{argv[0]} exited with status {process.returncode}")
     return output

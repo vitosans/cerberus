@@ -12,7 +12,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from cerberus.adapters import Adapter, adapter_for, build_env
-from cerberus.launch import find_program
+from cerberus.launch import Seen, find_program, login_key, read_login
 from cerberus.models import Account, Label, Tool
 from cerberus.output import one_line, say, warn
 from cerberus.store import Store, check_name
@@ -56,27 +56,39 @@ def find_account(store: Store, name: str) -> Account:
     return account
 
 
-def recognise(account: Account, store: Store) -> Account:
+def recognise(
+    account: Account, store: Store, *, needed: bool, seen: Seen | None = None
+) -> tuple[Account, Seen]:
     """Record the login of an account that never had one, before it starts.
+
+    Gives the account and the logins read, for launch.start. needed says that
+    the start will ask who is signed in. If not, a login that is slow to read
+    is only read to record it.
 
     Any other login that is not the recorded one is only mentioned, and
     launch.start works out its label. That includes a first login already known
     under another label: recorded, it would pass for the account's label.
     """
-    identity = adapter_for(account.tool).identity(account)
+    seen = seen or {}
+    slow = adapter_for(account.tool).slow_identity
+    if slow and not needed and account.identity is not None:
+        return account, seen
+    if login_key(account) not in seen:
+        seen = {**seen, login_key(account): read_login(account)}
+    identity = seen[login_key(account)]
     if not identity or identity == account.identity:
-        return account
+        return account, seen
     if account.identity is None:
         if store.record_login(account, identity):
-            return replace(account, identity=identity)
+            return replace(account, identity=identity), seen
         stored = find_account(store, account.name)
         if stored != account:  # changed meanwhile, so start again from that
-            return recognise(stored, store)
+            return recognise(stored, store, needed=needed, seen=seen)
     warn(
         f"A different login was found in {account.name}. To label it: "
         f"cerberus account label {account.name} work|personal"
     )
-    return account
+    return account, seen
 
 
 def _home(given: str | None, tool: Tool) -> Path:
@@ -148,7 +160,7 @@ def add(args: argparse.Namespace, store: Store) -> int:
     _check_new(account, store)
     adapter = adapter_for(tool)
     _sign_in(adapter, account, make_home=args.home is not None)
-    signed_in = replace(account, identity=adapter.identity(account))
+    signed_in = replace(account, identity=read_login(account))
     _check_login(signed_in, store)
 
     def check() -> None:
@@ -156,15 +168,19 @@ def add(args: argparse.Namespace, store: Store) -> int:
         _check_new(signed_in, store)
         _check_login(signed_in, store)
 
+    pinned = store.folders_pinned_to(account.name)
     first = store.add_account(signed_in, check)
     say(f"Added {account.name} ({tool}, {account.label}) in {home}.")
+    if pinned:
+        folders = ", ".join(map(str, pinned))
+        say(f"Folders already pinned to {account.name}: {folders}.")
     if first:
         say(f"{account.name} is now the default account.")
     return 0
 
 
 def _state(account: Account) -> str:
-    identity = adapter_for(account.tool).identity(account)
+    identity = read_login(account)
     if identity == "":
         return "login cannot be read"
     if account.identity is None:
@@ -218,7 +234,7 @@ def remove(args: argparse.Namespace, store: Store) -> int:
 
 def _label_account(store: Store, name: str, label: Label) -> int:
     account = find_account(store, name)
-    identity = adapter_for(account.tool).identity(account)
+    identity = read_login(account)
     if identity == "" or (identity is None and account.identity is not None):
         raise CommandError(
             f"The login of {name} cannot be read, so nothing was changed. "
@@ -239,6 +255,8 @@ def _full_identity(store: Store, tool: Tool, given: str) -> tuple[str, bool]:
     """The known login that given names, or starts, and whether there is one."""
     recorded = {a.identity for a in store.accounts().values() if a.tool is tool}
     known = store.identities(tool) | (recorded - {None})
+    if given in known:
+        return given, True
     found = [k for k in known if k.startswith(given)]
     if len(found) > 1:
         raise CommandError("More than one login starts like that. Give more of its ID.")

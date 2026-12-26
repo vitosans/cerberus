@@ -31,6 +31,8 @@ _FALLBACK_AGE = 3600
 # A signal that arrives just before a wait blocks is only seen once it returns.
 _WAIT_SLICE = 0.1
 
+_Reading = tuple[Usage, str | None]  # what is left, and for which login
+
 
 def _usage_from_json(raw: dict) -> Usage:
     """Raises KeyError, TypeError or ValueError if it is not a cached result."""
@@ -135,38 +137,47 @@ def _save(store: Store, fresh: dict[str, dict]) -> None:
 
 
 def cached(store: Store) -> dict[str, Usage]:
-    """The last results that still belong to each account's login. Asks no tool."""
+    """The last results that still belong to each account's login.
+
+    Asks no tool, so accounts whose tool has to be asked for the login are left
+    out.
+    """
     entries = _load(store)
     found = {}
     for name, account in store.accounts().items():
-        if name in entries:
-            identity = adapter_for(account.tool).identity(account)
+        adapter = adapter_for(account.tool)
+        if name in entries and not adapter.slow_identity:
+            identity = adapter.identity(account)
             if usage := _match(entries[name], account, identity):
                 found[name] = _expire(usage, time.time())
     return found
 
 
-def _ask(account: Account, identity: str | None, timeout: float) -> Usage:
+def _quick_identity(account: Account) -> str | None:
+    """Who is signed in, or "" if only running the tool would tell."""
     adapter = adapter_for(account.tool)
+    return "" if adapter.slow_identity else adapter.identity(account)
+
+
+def _failed(account: Account, reason: str) -> _Reading:
+    return Usage(error=reason), _quick_identity(account)
+
+
+def _ask(account: Account, timeout: float) -> _Reading:
     try:
-        usage = adapter.usage(account, timeout=timeout)
-        if usage.error is None and adapter.identity(account) != identity:
-            return Usage(error="the login changed while it was read")
+        return adapter_for(account.tool).usage_and_identity(account, timeout=timeout)
     except Exception:  # noqa: BLE001
         # One account must not take the others down, and it is shown as unknown.
-        return Usage(error="could not read usage")
-    return usage
+        return _failed(account, "could not read usage")
 
 
-def _start(
-    account: Account, identity: str | None, timeout: float, children: Children
-) -> Future:
+def _start(account: Account, timeout: float, children: Children) -> Future:
     """Ask in a daemon thread, which never keeps the program from ending."""
     future = Future()
 
     def work() -> None:
         track_in(children)
-        future.set_result(_ask(account, identity, timeout))
+        future.set_result(_ask(account, timeout))
 
     threading.Thread(target=work, daemon=True).start()
     return future
@@ -184,24 +195,27 @@ def _wait(futures: Iterable[Future], deadline: float) -> set[Future]:
     return done
 
 
-def _ask_all(
-    pending: list[tuple[Account, str | None]], deadline: float
-) -> dict[str, Usage]:
+def _ask_all(pending: list[Account], deadline: float) -> dict[str, _Reading]:
     """Ask at the same time, and kill whatever misses the deadline."""
     children = Children()
     with killed_on_signals(children):
         try:
             left = max(0, deadline - time.monotonic())
             futures = {
-                account.name: _start(account, identity, left, children)
-                for account, identity in pending
+                account.name: _start(account, left, children) for account in pending
             }
             done = _wait(futures.values(), deadline)
         finally:
             # Also on an interrupt. Those that finished have no child left.
             children.kill_all()
-    late = Usage(error="timed out")
-    return {name: f.result() if f in done else late for name, f in futures.items()}
+    answers = {}
+    for account in pending:
+        future = futures[account.name]
+        late = future not in done
+        answers[account.name] = (
+            _failed(account, "timed out") if late else future.result()
+        )
+    return answers
 
 
 def _expire(usage: Usage, now: float) -> Usage:
@@ -218,9 +232,10 @@ def _expire(usage: Usage, now: float) -> Usage:
     return replace(usage, windows=windows)
 
 
-def _fallback(account: Account, entry: object, failed: Usage) -> Usage:
+def _fallback(
+    account: Account, identity: str | None, entry: object, failed: Usage
+) -> Usage:
     """The older numbers, if they are still this login's and not out of date."""
-    identity = adapter_for(account.tool).identity(account)
     known = _match(entry, account, identity)
     if known is None:
         return failed
@@ -249,26 +264,28 @@ def gather(
     """What each account has left, taking no longer than timeout.
 
     A result younger than max_age is not asked for again. A failed query
-    gives the last numbers of the same login, with the reason in error.
+    gives the last numbers of the same login, with the reason in error. A tool
+    that has to be asked for the login is always asked for both.
     """
     deadline = time.monotonic() + timeout
     entries = _load(store)
     results, pending = {}, []
     for account in accounts:
-        identity = adapter_for(account.tool).identity(account)
+        identity = _quick_identity(account)
         known = _match(entries.get(account.name), account, identity)
         now = time.time()
         fresh_enough = known and 0 <= now - known.measured_at <= max_age
         if fresh_enough and _expire(known, now) == known:
             results[account.name] = known
         else:
-            pending.append((account, identity))
+            pending.append(account)
     answers = _ask_all(pending, deadline)
     fresh = {}
-    for account, identity in pending:
-        usage = _expire(answers[account.name], time.time())
+    for account in pending:
+        answer, identity = answers[account.name]
+        usage = _expire(answer, time.time())
         if usage.error is not None:
-            usage = _fallback(account, entries.get(account.name), usage)
+            usage = _fallback(account, identity, entries.get(account.name), usage)
         elif identity != "":
             fresh[account.name] = _entry(account, identity, usage)
         results[account.name] = usage

@@ -195,6 +195,7 @@ class Adapter(Protocol):
     tool: Tool
     binary: str
     scrub: tuple[str, ...]  # inherited variables to remove
+    slow_identity: bool  # whether identity() runs the tool, which takes seconds
 
     def env(self, account: Account) -> dict[str, str]:
         """Variables to set for this account."""
@@ -228,6 +229,12 @@ class Adapter(Protocol):
         """What the account has left. A failure is in Usage.error."""
         ...
 
+    def usage_and_identity(
+        self, account: Account, timeout: float = USAGE_TIMEOUT
+    ) -> tuple[Usage, str | None]:
+        """What is left, and the login that it is left for."""
+        ...
+
 
 def build_env(
     adapter: Adapter, account: Account, environ: Mapping[str, str]
@@ -236,6 +243,18 @@ def build_env(
     removed = tuple(name for name in adapter.scrub if name in environ)
     kept = {k: v for k, v in environ.items() if k not in adapter.scrub}
     return {**kept, **adapter.env(account)}, removed
+
+
+def usage_between_identities(
+    adapter: Adapter, account: Account, timeout: float
+) -> tuple[Usage, str | None]:
+    """usage_and_identity for a tool that does not say whose numbers it gives."""
+    before = adapter.identity(account)
+    usage = adapter.usage(account, timeout=timeout)
+    after = adapter.identity(account)
+    if usage.error is None and after != before:
+        usage = Usage(error="the login changed while it was read")
+    return usage, after
 
 
 def succeeds(adapter: Adapter, account: Account, args: Iterable[str]) -> bool:

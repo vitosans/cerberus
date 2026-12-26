@@ -11,7 +11,13 @@ from dataclasses import replace
 from datetime import UTC, datetime
 
 import pytest
-from fakes import codex_meta, fake_tool, write_records
+from fakes import (
+    CODEX_LIMITS,
+    codex_server,
+    codex_sign_in,
+    codex_starts,
+    fake_tool,
+)
 
 from cerberus.adapters import ADAPTERS
 from cerberus.adapters.query import Children, UsageError, run_tool
@@ -32,7 +38,7 @@ Last 24h · 2775 requests
 LIMITS = {
     "primary": None,
     "secondary": None,
-    "credits": {"has_credits": True, "unlimited": False, "balance": "406.27"},
+    "credits": {"hasCredits": True, "unlimited": False, "balance": "406.27"},
 }
 AGY = {
     "command": {
@@ -81,25 +87,6 @@ def _sign_in(account, identity):
     (account.home / ".claude.json").write_text(json.dumps(state))
 
 
-def _limits_record(used, when, resets=None):
-    resets = time.time() + 10**6 if resets is None else resets
-    window = {"used_percent": used, "window_minutes": 300, "resets_at": resets}
-    limits = {"primary": window, "secondary": None, "credits": None}
-    return {
-        "timestamp": datetime.fromtimestamp(when, UTC).isoformat(),
-        "type": "event_msg",
-        "payload": {"type": "token_count", "rate_limits": limits},
-    }
-
-
-def _rollout(account, number, mtime, *records):
-    folder = account.home / "sessions" / "2026" / "12" / "25"
-    name = f"rollout-2026-12-25T10-00-{number:02d}-s{number}.jsonl"
-    path = write_records(folder / name, *records)
-    os.utime(path, (mtime, mtime))
-    return path
-
-
 def _width(line):
     return sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in line)
 
@@ -133,12 +120,12 @@ def test_parse_codex_credits():
 @pytest.mark.parametrize(
     ("credits", "expected"),
     [
-        ({"has_credits": True, "unlimited": True, "balance": "0"}, float("inf")),
-        ({"has_credits": False, "unlimited": False, "balance": "0"}, None),
+        ({"hasCredits": True, "unlimited": True, "balance": "0"}, float("inf")),
+        ({"hasCredits": False, "unlimited": False, "balance": "0"}, None),
     ],
 )
 def test_parse_codex_unlimited_and_no_credits(credits, expected):
-    window = {"used_percent": 1, "window_minutes": 300}
+    window = {"usedPercent": 1, "windowDurationMins": 300}
 
     assert parse_codex({"primary": window, "credits": credits}).credits == expected
 
@@ -146,8 +133,8 @@ def test_parse_codex_unlimited_and_no_credits(credits, expected):
 def test_parse_codex_windows():
     usage = parse_codex(
         {
-            "primary": {"used_percent": 40, "window_minutes": 300, "resets_at": 0},
-            "secondary": {"used_percent": 1, "window_minutes": 10080},
+            "primary": {"usedPercent": 40, "windowDurationMins": 300, "resetsAt": 0},
+            "secondary": {"usedPercent": 1, "windowDurationMins": 10080},
         }
     )
 
@@ -161,17 +148,39 @@ def test_parse_codex_windows():
 
 @pytest.mark.parametrize(("minutes", "name"), [(120, "2h"), (4320, "3d")])
 def test_parse_codex_window_names(minutes, name):
-    window = {"used_percent": 5, "window_minutes": minutes}
+    window = {"usedPercent": 5, "windowDurationMins": minutes}
 
     assert parse_codex({"primary": window}).windows[0].name == name
 
 
 @pytest.mark.parametrize("used", [None, "40", True, float("nan")])
 def test_codex_without_a_usable_window_is_an_error(used):
-    usage = parse_codex({"primary": {"used_percent": used, "window_minutes": 300}})
+    usage = parse_codex({"primary": {"usedPercent": used, "windowDurationMins": 300}})
 
     assert usage.windows == ()
     assert usage.error
+
+
+def test_parse_codex_spending_limit():
+    (window,) = parse_codex(CODEX_LIMITS).windows
+
+    assert (window.name, window.percent_left) == ("spending", 23)
+    assert window.resets_at == 4_100_000_000 and window.resets
+
+
+def test_parse_codex_accepts_window_minutes():
+    window = {"usedPercent": 5, "windowMinutes": 300}
+
+    assert parse_codex({"primary": window}).windows[0].name == "5h"
+
+
+@pytest.mark.parametrize("key", ["secondary", "individualLimit"])
+def test_an_unreadable_codex_limit_is_never_left_out(key):
+    window = {"usedPercent": 5, "windowDurationMins": 300}
+
+    usage = parse_codex({"primary": window, key: {"remainingPercent": "1"}})
+
+    assert (usage.windows, bool(usage.error)) == ((), True)
 
 
 def test_parse_agy():
@@ -441,64 +450,75 @@ def test_an_adapter_that_breaks_is_unknown(home, store, monkeypatch):
     assert gather([account], store)[account.name].error == "could not read usage"
 
 
-def test_codex_reads_the_newest_session_of_the_login(home, store):
+@pytest.fixture
+def codex(home, store, path):
+    """An account on a fake codex that is signed in as acct-a."""
+    fake_tool(home, "codex", codex_server(home))
     account = _account(home, store, Tool.CODEX)
-    now = time.time()
-    # Created last, so it says who is signed in; it has no limits yet.
-    _rollout(account, 9, now - 500, codex_meta(owner="acct-a"))
-    _rollout(account, 1, now - 100, codex_meta(owner="acct-b"), _limits_record(1, now))
-    _rollout(
-        account,
-        2,
-        now - 200,
-        codex_meta(owner="acct-a"),
-        _limits_record(10, now - 7300),
-        _limits_record(40, now - 7200),
-    )
-    _rollout(account, 3, now - 300, codex_meta(owner="acct-a"), _limits_record(5, now))
-
-    usage = gather([account], store)[account.name]
-
-    assert [w.percent_left for w in usage.windows] == [60]
-    assert usage.measured_at == pytest.approx(now - 7200)
+    codex_sign_in(account.home, "acct-a")
+    return account
 
 
-def test_codex_skips_a_session_holding_another_logins_content(home, store):
-    account = _account(home, store, Tool.CODEX)
-    now = time.time()
-    _rollout(
-        account,
-        2,
-        now,
-        codex_meta(owner="acct-a"),
-        codex_meta(owner="acct-b"),
-        _limits_record(40, now),
-    )
+def test_codex_usage_is_current_and_takes_one_server(home, store, codex):
+    usage = gather([codex], store, timeout=5)[codex.name]
 
-    usage = gather([account], store)[account.name]
-
-    assert (usage.windows, usage.error) == ((), "no recent Codex session")
+    assert [(w.name, w.percent_left) for w in usage.windows] == [("spending", 23)]
+    assert (usage.credits, usage.error) == (342.29, None)
+    assert 0 <= time.time() - usage.measured_at < 5
+    assert codex_starts(home) == [str(codex.home)]
 
 
-def test_codex_looks_at_twenty_files_at_most(home, store):
-    account = _account(home, store, Tool.CODEX)
-    now = time.time()
-    _rollout(account, 0, now - 100, codex_meta(), _limits_record(40, now))
-    for number in range(1, 21):
-        _rollout(account, number, now, codex_meta())
+def test_codex_signed_out_is_an_error(home, store, codex):
+    (codex.home / "fake-login.json").unlink()
 
-    assert gather([account], store)[account.name].error == "no recent Codex session"
+    usage = gather([codex], store, timeout=5)[codex.name]
+
+    assert usage == Usage(error="not signed in")
 
 
-def test_codex_shows_age(home, store):
-    account = _account(home, store, Tool.CODEX)
-    now = time.time()
-    _rollout(account, 1, now, codex_meta(), _limits_record(40, now - 7300))
+@pytest.mark.parametrize("identity", ["acct-a", "acct-b"])
+def test_codex_falls_back_only_to_numbers_of_the_same_login(store, codex, identity):
+    gather([codex], store, timeout=5)
+    codex_sign_in(codex.home, identity, {"primary": "damaged"})
 
-    line = table([account], gather([account], store), now, 200)
+    usage = gather([codex], store, timeout=5)[codex.name]
 
-    assert "as of 2h ago" in line
-    assert "60% left" in line
+    assert usage.error == "could not read Codex's limits"
+    assert bool(usage.windows) is (identity == "acct-a")
+
+
+def test_codex_without_a_known_login_keeps_no_numbers(home, store, codex):
+    gather([codex], store, timeout=5)
+    fake_tool(home, "codex", "sys.exit(1)")
+
+    usage = gather([codex], store, timeout=5)[codex.name]
+
+    assert usage == Usage(error="codex ended without an answer")
+
+
+def test_codex_without_an_account_id_is_not_cached(store, codex):
+    codex_sign_in(codex.home, None)
+
+    assert gather([codex], store, timeout=5)[codex.name].credits == 342.29
+    assert not (store.state_folder / "usage.json").exists()
+
+
+def test_slow_codex_times_out_with_gather_and_is_killed(home, store, codex):
+    pids = home / "pids"
+    wait = f"open({str(pids)!r}, 'w').write(str(os.getpid())); time.sleep(20)"
+    codex_sign_in(codex.home, "acct-a", on={"account/read": wait})
+
+    usage = gather([codex], store, timeout=0.5)[codex.name]
+
+    assert usage == Usage(error="timed out")
+    _assert_stops(*_pids(pids))
+
+
+def test_cached_never_asks_a_slow_tool(home, store, codex):
+    gather([codex], store, timeout=5)
+
+    assert cached(store) == {}
+    assert len(codex_starts(home)) == 1
 
 
 def test_fresh_result_is_cached_privately(home, store, path):
@@ -685,7 +705,7 @@ def test_no_numbers_of_the_login_before_the_change(home, store, path, ending):
 
 
 def test_codex_and_agy_say_when_a_window_resets():
-    window = {"used_percent": 1, "window_minutes": 300, "resets_at": 123}
+    window = {"usedPercent": 1, "windowDurationMins": 300, "resetsAt": 123}
 
     assert parse_codex({"primary": window}).windows[0].resets_at == 123
     assert (
@@ -694,15 +714,15 @@ def test_codex_and_agy_say_when_a_window_resets():
     )
 
 
-def test_expired_windows_are_dropped_from_a_fresh_reading(home, store):
-    account = _account(home, store, Tool.CODEX)
-    now = time.time()
-    _rollout(account, 1, now, codex_meta(), _limits_record(40, now - 7300, now - 1))
+def test_expired_windows_are_dropped_from_a_fresh_reading(store, codex):
+    window = {"usedPercent": 40, "windowDurationMins": 300}
+    window["resetsAt"] = time.time() - 1
+    codex_sign_in(codex.home, "acct-a", {"primary": window})
 
-    usage = gather([account], store)[account.name]
+    usage = gather([codex], store, timeout=5)[codex.name]
 
     assert (usage.windows, usage.error) == ((), RESET)
-    assert cached(store) == {}
+    assert not (store.state_folder / "usage.json").exists()
 
 
 def test_expired_windows_are_dropped_from_the_cache(home, store, path):

@@ -12,6 +12,10 @@ from fakes import (
     agy_database,
     agy_transcript,
     codex_meta,
+    codex_plan,
+    codex_server,
+    codex_sign_in,
+    codex_starts,
     codex_user,
     fake_tool,
     not_root,
@@ -59,6 +63,8 @@ def tools(home, monkeypatch):
     """All three tools, signed in, alone on PATH. Nothing real can be reached."""
     for name, status in STATUS.items():
         script = SCRIPT.format(base=str(home / name), status=status, login=LOGIN[name])
+        if name == "codex":
+            script += codex_server(home)
         fake_tool(home, name, script)
         (home / f"{name}.in").touch()
         (home / f"{name}.plan").write_text("open(base + '.in', 'w').close()")
@@ -494,7 +500,128 @@ def test_first_seen_login_does_not_undo_a_change_made_meanwhile(
     assert store.identity_label(Tool.CLAUDE, NEW_ID) is Label.WORK
 
 
+# Codex, whose login takes a server to read
+
+
+@pytest.fixture
+def codex(home, store):
+    account = add(store, "codex", Tool.CODEX, home=home / ".codex", identity=WORK_ID)
+    codex_sign_in(account.home, WORK_ID)
+    return account
+
+
+@pytest.fixture
+def switched(home, store):
+    """A folder with only a personal login's sessions, signed in to a new one."""
+    store.set_identity_label(Tool.CODEX, HOME_ID, Label.PERSONAL)
+    codex_session(home / ".codex", home / "project", owner=HOME_ID)
+    codex_sign_in(home / ".codex", NEW_ID)
+
+
+def test_adding_codex_acts_on_who_is_signed_in_now(store, switched, capsys):
+    argv = ["account", "add", "codex", "--tool", "codex", "--label"]
+    assert main([*argv, "work"]) == 0
+    assert store.accounts()["codex"].identity == NEW_ID
+    assert store.identity_label(Tool.CODEX, NEW_ID) is Label.WORK
+    assert store.identity_label(Tool.CODEX, HOME_ID) is Label.PERSONAL
+    # So a personal account cannot be made of it.
+    assert main(["account", "remove", "codex"]) == 0
+    capsys.readouterr()
+    assert main([*argv, "personal"]) == 1
+    assert "already labelled work" in one_error_line(capsys)
+
+
+def test_adding_codex_reads_the_login_after_signing_in(store, home, switched):
+    codex_sign_in(home / ".codex", HOME_ID)
+    (home / "codex.in").unlink()
+    login, plan = home / ".codex" / "fake-login.json", json.dumps(codex_plan(NEW_ID))
+    (home / "codex.plan").write_text(
+        f"open(base + '.in', 'w').close(); open({str(login)!r}, 'w').write({plan!r})"
+    )
+    argv = ["account", "add", "codex", "--tool", "codex", "--label", "work"]
+    assert main(argv) == 0
+    assert store.accounts()["codex"].identity == NEW_ID
+
+
+def test_labelling_codex_acts_on_who_is_signed_in_now(store, home, switched):
+    add(store, "codex", Tool.CODEX, home=home / ".codex", identity=HOME_ID)
+    store.set_identity_label(Tool.CODEX, HOME_ID, Label.PERSONAL)
+    assert main(["account", "label", "codex", "work"]) == 0
+    assert store.accounts()["codex"].identity == NEW_ID
+    assert store.identity_label(Tool.CODEX, NEW_ID) is Label.WORK
+    assert store.identity_label(Tool.CODEX, HOME_ID) is Label.PERSONAL
+
+
+@pytest.mark.parametrize("command", ["run", "continue"])
+def test_first_codex_login_recorded_is_who_is_signed_in_now(
+    store, home, switched, command, asked
+):
+    add(store, "codex", Tool.CODEX, home=home / ".codex")
+    assert main([command, "codex"]) == 0
+    assert store.accounts()["codex"].identity == NEW_ID
+    assert store.identity_label(Tool.CODEX, NEW_ID) is Label.WORK
+    assert codex_starts(home) == [str(home / ".codex")] * (1 + len(asked))
+    assert len(asked) == (command == "continue")
+
+
+def test_codex_with_a_recorded_login_starts_without_a_check(home, codex, started):
+    assert main(["run", "codex"]) == 0
+    assert main(["continue", "codex"]) == 0  # nothing to resume
+    assert len(started.calls) == 2 and codex_starts(home) == []
+
+
+@pytest.mark.parametrize("command", ["run", "continue"])
+def test_codex_is_checked_once_for_a_pin_or_a_session(
+    store, home, folder, codex, started, command
+):
+    if command == "run":
+        store.pin(folder, "codex")
+    else:
+        codex_session(codex.home, folder, owner=WORK_ID)
+    assert main([command, "codex"]) == 0
+    assert len(started.calls) == 1 and len(codex_starts(home)) == 1
+
+
+def test_a_codex_login_that_cannot_be_read_is_asked_about(
+    home, folder, codex, started, asked
+):
+    codex_session(codex.home, folder, owner=WORK_ID)
+    codex_sign_in(codex.home, WORK_ID, on={"account/read": "sys.exit(1)"})
+    assert main(["continue", "codex"]) == 0
+    assert "could not tell whether account codex" in asked[0]
+    assert len(codex_starts(home)) == 2
+
+
+def test_a_codex_check_is_announced_once(home, folder, codex, monkeypatch, capsys):
+    codex_session(codex.home, folder, owner=WORK_ID)
+    monkeypatch.setattr(sys.stderr, "isatty", lambda: True)
+    assert main(["continue", "codex"]) == 0
+    expected = "Checking who is signed in to codex…\n"
+    assert capsys.readouterr().err == expected
+
+
+def test_nothing_codex_says_of_the_person_is_kept_or_shown(home, codex, capsys):
+    codex_session(codex.home, home / "project", owner=WORK_ID)
+    commands = (["usage"], ["usage", "--json"], ["account", "list"])
+    for argv in (*commands, ["continue", "codex"]):
+        assert main(argv) == 0
+    output = capsys.readouterr()
+    own = [home / ".config" / "cerberus", home / ".local" / "state" / "cerberus"]
+    files = [f for top in own for f in top.rglob("*") if f.is_file()]
+    texts = [output.out, output.err, *(f.read_text() for f in files)]
+    assert files and not any("secret.example" in text for text in texts)
+
+
 # account add
+
+
+def test_add_lists_folders_already_pinned_to_the_name(store, home, folder, capsys):
+    store.pin(folder, "new")
+    store.pin(home / "elsewhere", "other")
+    assert main(ADD) == 0
+    output = capsys.readouterr().out
+    assert f"already pinned to new: {folder}." in output
+    assert "elsewhere" not in output
 
 
 def test_add_runs_login_only_when_signed_out(store, home):
@@ -777,6 +904,15 @@ def test_ambiguous_short_identity_is_refused(store, capsys):
     assert store.identity_label(Tool.CLAUDE, "aaaaaaaa-1") is Label.WORK
 
 
+def test_an_exact_identity_wins_over_longer_ones(store):
+    store.set_identity_label(Tool.CLAUDE, "aaaaaaaa", Label.WORK)
+    store.set_identity_label(Tool.CLAUDE, "aaaaaaaa-2", Label.WORK)
+    argv = ["account", "label", "--identity", "claude:aaaaaaaa", "personal"]
+    assert main(argv) == 0
+    assert store.identity_label(Tool.CLAUDE, "aaaaaaaa") is Label.PERSONAL
+    assert store.identity_label(Tool.CLAUDE, "aaaaaaaa-2") is Label.WORK
+
+
 @pytest.mark.parametrize("given", ["aaaaaaa", "x", NEW_ID[:7]])
 def test_identity_under_8_characters_is_refused(store, work, given, capsys):
     before = store.identities(Tool.CLAUDE)
@@ -961,7 +1097,7 @@ def test_usage_table_fits_the_terminal(work, monkeypatch, capsys):
 def test_usage_asks_the_tools(store, home, capsys):
     add(store, "codex", Tool.CODEX, home=home / ".codex")
     assert main(["usage"]) == 0
-    assert "unknown: no recent Codex session" in capsys.readouterr().out
+    assert "unknown: not signed in" in capsys.readouterr().out
 
 
 # Errors

@@ -73,14 +73,17 @@ class FakeAdapter:
     tool = Tool.CLAUDE
     binary = "claude"
     scrub = ("ANTHROPIC_API_KEY", "CLAUDE_CONFIG_DIR")
+    slow_identity = False
 
     def __init__(self, identities=None):
         self.identities = {} if identities is None else identities
+        self.reads = []
 
     def env(self, account):
         return {"CLAUDE_CONFIG_DIR": str(account.home)}
 
     def identity(self, account):
+        self.reads.append(account.name)
         return self.identities.get(account.name, account.identity)
 
     def resume_args(self, session_id):
@@ -120,3 +123,87 @@ def fake_tool(home: Path, name: str, script: str = "") -> Path:
     )
     executable.chmod(0o755)
     return executable
+
+
+# Speaks the protocol of `codex app-server` for the login in the folder's
+# fake-login.json. "on" maps a method to Python run before it is answered.
+CODEX_SERVER = """
+def serve():
+    import time
+    default = os.path.join(os.environ['HOME'], '.codex')
+    folder = os.environ.get('CODEX_HOME', default)
+    with open({log!r} + '.starts', 'a') as file:
+        file.write(folder + chr(10))
+    plan = {{}}
+    if os.path.exists(os.path.join(folder, 'fake-login.json')):
+        with open(os.path.join(folder, 'fake-login.json')) as file:
+            plan = json.load(file)
+    def say(**message):
+        print(json.dumps(message), flush=True)
+    results = {{
+        'initialize': {{'userAgent': 'fake'}},
+        'account/read': {{'account': None, 'requiresOpenaiAuth': True}},
+        **plan.get('results', {{}}),
+    }}
+    for line in sys.stdin:
+        with open({log!r} + '.requests', 'a') as file:
+            file.write(line)
+        request = json.loads(line)
+        method = request['method']
+        exec(plan.get('on', {{}}).get(method, ''), {{**globals(), **locals()}})
+        if 'id' not in request:
+            continue
+        if method in results:
+            say(id=request['id'], result=results[method])
+        else:
+            say(id=request['id'], error={{'message': 'secret detail'}})
+    exec(plan.get('closed', ''), {{**globals(), **locals()}})
+if sys.argv[1:] == ['app-server']:
+    serve()
+"""
+
+
+def codex_server(home: Path) -> str:
+    """The script of a fake codex that logs to home/codex.starts and .requests."""
+    return CODEX_SERVER.format(log=str(home / "codex"))
+
+
+CODEX_CREDITS = {"hasCredits": True, "unlimited": False, "balance": "342.29"}
+CODEX_LIMITS = {
+    "limitId": "codex",
+    "primary": None,
+    "secondary": None,
+    "credits": CODEX_CREDITS,
+    "individualLimit": {
+        "unit": "usd",
+        "limit": "1500",
+        "used": "1157.70",
+        "remainingPercent": 23,
+        "resetsAt": 4_100_000_000,
+    },
+    "planType": "ent26",
+    "rateLimitReachedType": None,
+}
+
+
+def codex_plan(identity, limits=None, kind="chatgpt", **others) -> dict:
+    """What the fake server says when identity is signed in."""
+    person = {"type": kind, "planType": "ent26", "email": "someone@secret.example"}
+    limits = CODEX_LIMITS if limits is None else limits
+    results = {
+        "account/read": {"account": person, "requiresOpenaiAuth": True},
+        "account/rateLimits/read": {"accountId": identity, "rateLimits": limits},
+    }
+    return {"results": results, **others}
+
+
+def codex_sign_in(folder: Path, identity, limits=None, **others) -> None:
+    folder.mkdir(parents=True, exist_ok=True)
+    plan = codex_plan(identity, limits, **others)
+    (folder / "fake-login.json").write_text(json.dumps(plan))
+
+
+def codex_starts(home: Path) -> list[str]:
+    """The folder of each start of the fake server."""
+    log = home / "codex.starts"
+    return log.read_text().splitlines() if log.exists() else []

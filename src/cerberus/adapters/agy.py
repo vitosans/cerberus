@@ -24,6 +24,7 @@ from cerberus.adapters.base import (
     resolved,
     succeeds,
     title_line,
+    usage_between_identities,
 )
 from cerberus.adapters.query import (
     USAGE_TIMEOUT,
@@ -176,6 +177,7 @@ class _AgyTranscript(Transcript):
 class AgyAdapter:
     tool = Tool.AGY
     binary = "agy"
+    slow_identity = False
     scrub = ("GEMINI_API_KEY", "GOOGLE_API_KEY")
 
     def env(self, account: Account) -> dict[str, str]:
@@ -245,3 +247,8 @@ class AgyAdapter:
         except UsageError as error:
             return Usage(error=str(error))
         return Usage(windows, measured_at=time.time())
+
+    def usage_and_identity(
+        self, account: Account, timeout: float = USAGE_TIMEOUT
+    ) -> tuple[Usage, str | None]:
+        return usage_between_identities(self, account, timeout)

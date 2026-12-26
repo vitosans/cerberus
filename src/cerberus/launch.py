@@ -6,12 +6,16 @@ import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
+from types import MappingProxyType
 
 from cerberus.adapters import adapter_for, build_env
 from cerberus.confirm import confirm
-from cerberus.models import Account, Label, Session
+from cerberus.models import Account, Label, Session, Tool
 from cerberus.policy import Decision, account_label, decide_resume, decide_start
 from cerberus.store import Store
+
+# Logins already read, by login_key.
+Seen = Mapping[tuple[Tool, Path], str | None]
 
 _REFUSED = 1
 _CANNOT_EXEC = 126
@@ -63,25 +67,52 @@ def find_program(binary: str, env: Mapping[str, str]) -> str:
     return os.path.abspath(found)
 
 
-def _current(account: Account, store: Store) -> Account:
-    """The account as whoever is signed in to it now."""
-    identity = adapter_for(account.tool).identity(account)
+def login_key(account: Account) -> tuple[Tool, Path]:
+    return account.tool, account.home
+
+
+def read_login(account: Account, *, quiet: bool = False) -> str | None:
+    """Who is signed in to the account now, saying so if it takes a while."""
+    adapter = adapter_for(account.tool)
+    if adapter.slow_identity and not quiet and sys.stderr.isatty():
+        _report(f"Checking who is signed in to {account.name}…")
+    return adapter.identity(account)
+
+
+def _read_logins(
+    account: Account, pinned: Account | None, seen: Seen, *, quiet: bool = False
+) -> Seen:
+    """Both accounts' logins, each read once and not at all if already seen."""
+    found = dict(seen)
+    for each in filter(None, (account, pinned)):
+        if login_key(each) not in found:
+            found[login_key(each)] = read_login(each, quiet=quiet)
+    return found
+
+
+def _current(account: Account, store: Store, logins: Seen) -> Account:
+    """The account as whoever is signed in to it."""
+    identity = logins[login_key(account)]
     label = account_label(
         account, identity, lambda found: store.identity_label(account.tool, found)
     )
     return replace(account, identity=identity, label=label)
 
 
-def _pin(folder: Path, store: Store) -> _Pin | None:
+def _look(
+    account: Account, folder: Path, store: Store, seen: Seen, *, quiet: bool = False
+) -> tuple[Account, _Pin | None]:
+    """The account and the folder's pin, as whoever is signed in to them now."""
     found = store.pin_for(folder)
+    pinned = store.accounts().get(found[1]) if found else None
+    logins = _read_logins(account, pinned, seen, quiet=quiet)
+    current = _current(account, store, logins)
     if found is None:
-        return None
-    pinned_folder, name = found
-    pinned = store.accounts().get(name)
+        return current, None
     if pinned is None:
-        return _Pin(pinned_folder, name, Label.UNKNOWN, None, exists=False)
-    now = _current(pinned, store)
-    return _Pin(pinned_folder, name, now.label, now.identity, exists=True)
+        return current, _Pin(*found, Label.UNKNOWN, None, exists=False)
+    now = _current(pinned, store, logins)
+    return current, _Pin(*found, now.label, now.identity, exists=True)
 
 
 def _one_line(text: object) -> str:
@@ -145,9 +176,10 @@ def _review(
     store: Store,
     resume: Session | None,
     content: Label | None,
+    seen: Seen,
 ) -> _Review:
     """Apply the policy. Only ALLOW passes silently and REFUSE is never asked."""
-    current = _current(account, store)
+    current, pin = _look(account, folder, store, seen)
     decisions: list[Decision] = []
     lines: list[str] = []
     crossing = None
@@ -158,7 +190,6 @@ def _review(
         if decisions[-1] is not Decision.ALLOW:
             crossing = moving
             lines = _crossing_lines(current, moving, resume)
-    pin = _pin(folder, store)
     if pin:
         decisions.append(decide_start(current.label, pin.label))
         if decisions[-1] is not Decision.ALLOW:
@@ -174,9 +205,12 @@ def _approved(
     resume: Session | None,
     content: Label | None,
     ask: Callable[[Sequence[str]], bool],
+    seen: Seen,
 ) -> bool:
     """Ask at most once about the pin and the crossing together."""
-    review = _review(account, folder, store, resume, content)
+    if resume is None and content is None and store.pin_for(folder) is None:
+        return True  # nothing depends on who is signed in
+    review = _review(account, folder, store, resume, content, seen)
     if review.refused:
         _report("Refused: these labels may not be mixed.")
         return False
@@ -185,7 +219,8 @@ def _approved(
     if not ask([*review.lines, "Start anyway?"]):
         return False
     # The yes covers the logins it was asked about, and no others.
-    if (_current(account, store), _pin(folder, store)) != (review.account, review.pin):
+    now = _look(account, folder, store, {}, quiet=True)
+    if now != (review.account, review.pin):
         _report("Refused: the login changed while the question was open.")
         return False
     if review.crossing is not None:
@@ -224,11 +259,13 @@ def start(
     *,
     resume: Session | None = None,
     content: Label | None = None,
+    seen: Seen = MappingProxyType({}),
     exec_: Callable = os.execvpe,
     ask: Callable[[Sequence[str]], bool] = confirm,
 ) -> int:
     """Replace this process with the tool, after any question it needs.
 
+    A login in seen is not read again before the question, only after a yes.
     Returns only if refused or the folder cannot be used (1), the program
     cannot be run (126) or it is missing (127). A stand-in exec_ that returns
     gives 0. Raises ValueError for a session of another tool.
@@ -245,7 +282,7 @@ def start(
     except ToolMissing as error:
         _report(str(error))
         return _MISSING
-    if not _approved(account, cwd, store, resume, content, ask):
+    if not _approved(account, cwd, store, resume, content, ask, seen):
         return _REFUSED
     if command.removed:
         _report(f"Removed inherited variables: {', '.join(command.removed)}")

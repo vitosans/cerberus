@@ -10,7 +10,7 @@ import pytest
 from fakes import FakeAdapter, fake_tool
 
 from cerberus.adapters import ADAPTERS, NoAdapter, adapter_for
-from cerberus.launch import build, start
+from cerberus.launch import build, login_key, start
 from cerberus.models import Account, Label, Session, Tool
 from cerberus.policy import Decision
 
@@ -457,3 +457,58 @@ def test_yes_for_an_unidentified_login_is_not_remembered(
         assert len(crossings(home)) == times
     assert crossings(home)[0]["destination"] == "unknown"
     assert not (home / ".local/state/cerberus/consents.json").exists()
+
+
+def test_no_login_is_read_without_a_pin_or_content(account, store, folder, adapter):
+    code, _, _ = run(account, store, folder)
+    assert (code, adapter.reads) == (0, [])
+
+
+@pytest.mark.parametrize("answer", [True, False])
+def test_each_login_is_read_once_and_again_after_a_yes(
+    account, store, folder, personal, session, adapter, answer
+):
+    store.pin(folder, personal.name)
+    run(account, store, folder, resume=session, content=Label.PERSONAL, answer=answer)
+    assert sorted(adapter.reads) == sorted([account.name, personal.name] * (1 + answer))
+
+
+def test_a_folder_pinned_to_the_started_account_reads_it_once(
+    account, store, folder, session, adapter
+):
+    store.save_account(account)
+    store.pin(folder, account.name)
+    assert run(account, store, folder)[0] == 0
+    assert adapter.reads == [account.name]
+    adapter.reads.clear()
+    crossing = {"resume": session, "content": Label.PERSONAL, "answer": True}
+    assert run(account, store, folder, **crossing)[0] == 0
+    assert adapter.reads == [account.name] * 2
+
+
+def test_a_login_already_read_is_used_and_checked_after_a_yes(
+    account, store, folder, session, adapter
+):
+    store.set_identity_label(Tool.CLAUDE, "id-2", Label.PERSONAL)
+    adapter.identities[account.name] = "id-2"
+    seen = {login_key(account): "id-2"}
+    resume = {"resume": session, "seen": seen}
+    assert run(account, store, folder, content=Label.PERSONAL, **resume)[0] == 0
+    assert adapter.reads == []
+    # Someone else signed in since it was read.
+    adapter.identities[account.name] = "id-3"
+    code, exec_, _ = run(
+        account, store, folder, content=Label.WORK, answer=True, **resume
+    )
+    assert (code, exec_.calls, adapter.reads) == (1, [], [account.name])
+
+
+@pytest.mark.parametrize(("slow", "terminal"), [(1, 1), (1, 0), (0, 1)])
+def test_a_slow_check_is_announced_once_on_a_terminal(
+    account, store, folder, session, adapter, monkeypatch, capsys, slow, terminal
+):
+    adapter.slow_identity = bool(slow)
+    monkeypatch.setattr(sys.stderr, "isatty", lambda: bool(terminal))
+    run(account, store, folder, resume=session, content=Label.PERSONAL, answer=True)
+    message = f"Checking who is signed in to {account.name}…"
+    assert capsys.readouterr().err.count(message) == slow * terminal

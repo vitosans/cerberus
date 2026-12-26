@@ -1,16 +1,19 @@
-"""Codex: who made the sessions, and what their files say.
+"""Codex: who it says is signed in, and what its session files say.
 
-Only session files are looked at, never the login file, and nothing is written.
+A session file names who made it, which says nothing about who is signed in
+now. The login file is never looked at, and nothing is written.
 """
 
+import os
 import re
+import time
 from collections.abc import Iterable
 from dataclasses import replace
-from datetime import datetime
 from pathlib import Path
 
 from cerberus.adapters.base import (
     Transcript,
+    build_env,
     folder_entries,
     is_typed,
     parse_record,
@@ -18,17 +21,12 @@ from cerberus.adapters.base import (
     succeeds,
     text_value,
 )
-from cerberus.adapters.query import (
-    USAGE_TIMEOUT,
-    UsageError,
-    number,
-    percent,
-    reset_text,
-)
+from cerberus.adapters.codex_server import Answer, ServerError, ask
+from cerberus.adapters.query import USAGE_TIMEOUT, number, percent, reset_text
 from cerberus.models import Account, Session, Tool, Usage, Window
 
 _DATE_FOLDERS = 3  # year, month, day
-_USAGE_FILES = 20
+_IDENTITY_TIMEOUT = 15.0
 _NAMED_MINUTES = {300: "5h", 10080: "week"}
 _FILE_NAME = re.compile(r"rollout-\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-(.+)")
 
@@ -46,11 +44,6 @@ def _first_meta(path: Path) -> dict:
     """
     with open(path, "rb") as file:
         return _payload(parse_record(file.readline()), "session_meta")
-
-
-def _created(path: Path) -> tuple[str, ...]:
-    """Sorts by creation: the date folders, then the time in the file name."""
-    return path.parts[-_DATE_FOLDERS - 1 :]
 
 
 def _file_id(path: Path) -> str:
@@ -104,16 +97,25 @@ def _window_name(minutes: float) -> str:
     return f"{days:g}d" if days.is_integer() else f"{minutes / 60:g}h"
 
 
+def _limit(name: str, left: float, raw: dict) -> Window:
+    reset = number(raw.get("resetsAt"))
+    resets = None if reset is None else reset_text(reset)
+    return Window(name, percent(left), resets, reset)
+
+
 def _window(raw: object) -> Window | None:
     if not isinstance(raw, dict):
         return None
-    used = number(raw.get("used_percent"))
-    minutes = number(raw.get("window_minutes"))
+    used = number(raw.get("usedPercent"))
+    minutes = number(raw.get("windowDurationMins")) or number(raw.get("windowMinutes"))
     if used is None or minutes is None or minutes <= 0:
         return None
-    reset = number(raw.get("resets_at"))
-    resets = None if reset is None else reset_text(reset)
-    return Window(_window_name(minutes), percent(100 - used), resets, reset)
+    return _limit(_window_name(minutes), 100 - used, raw)
+
+
+def _spending(raw: object) -> Window | None:
+    left = number(raw.get("remainingPercent")) if isinstance(raw, dict) else None
+    return None if left is None else _limit("spending", left, raw)
 
 
 def _credits(raw: object) -> float | None:
@@ -122,7 +124,7 @@ def _credits(raw: object) -> float | None:
     if raw.get("unlimited") is True:
         return float("inf")
     balance = raw.get("balance")
-    if raw.get("has_credits") is not True or not isinstance(balance, str):
+    if raw.get("hasCredits") is not True or not isinstance(balance, str):
         return None
     try:
         found = number(float(balance))
@@ -132,65 +134,18 @@ def _credits(raw: object) -> float | None:
 
 
 def parse_codex(rate_limits: dict) -> Usage:
-    """The limits in one rate_limits record. When it was measured is not in it."""
-    raw = [rate_limits.get(key) for key in ("primary", "secondary")]
-    present = [item for item in raw if item is not None]
-    windows = tuple(window for window in map(_window, present) if window)
+    """The limits in Codex's answer, which does not say when it was measured.
+
+    One that cannot be read spoils the answer, as it could be the tightest.
+    """
+    readers = {"primary": _window, "secondary": _window, "individualLimit": _spending}
+    found = {key: rate_limits.get(key) for key in readers}
+    present = {key: raw for key, raw in found.items() if raw is not None}
+    windows = tuple(filter(None, (readers[key](raw) for key, raw in present.items())))
     credits = _credits(rate_limits.get("credits"))
-    if not windows and (present or credits is None):
+    if len(windows) < len(present) or not (windows or credits is not None):
         return Usage(error="could not read Codex's limits")
     return Usage(windows, credits)
-
-
-def _limits_in(path: Path, identity: str) -> tuple[dict, object] | None:
-    """The last rate limits and their time, if the whole file is this login's.
-
-    A session that continues another holds that one's records too.
-    """
-    found = None
-    with open(path, "rb") as file:
-        for line in file:
-            meta = b'"session_meta"' in line
-            if not meta and b'"token_count"' not in line:
-                continue
-            record = parse_record(line)
-            if meta and (record is None or record.get("type") == "session_meta"):
-                owner = _payload(record, "session_meta").get("creator_account_id")
-                if owner != identity:
-                    return None
-            payload = _payload(record, "event_msg")
-            limits = payload.get("rate_limits")
-            if payload.get("type") == "token_count" and isinstance(limits, dict):
-                found = limits, record.get("timestamp")
-    return found
-
-
-def _modified(path: Path) -> float:
-    try:
-        return path.stat().st_mtime
-    except OSError:
-        return 0
-
-
-def _latest_limits(paths: Iterable[Path], identity: str) -> tuple[dict, object]:
-    for path in sorted(paths, key=_modified, reverse=True)[:_USAGE_FILES]:
-        try:
-            # The first record is checked first: most other files end here.
-            if _first_meta(path).get("creator_account_id") != identity:
-                continue
-            found = _limits_in(path, identity)
-        except OSError:
-            continue  # an older one is shown with its age
-        if found:
-            return found
-    raise UsageError("no recent Codex session")
-
-
-def _measured(timestamp: object) -> float:
-    try:
-        return datetime.fromisoformat(str(timestamp)).timestamp()
-    except ValueError:
-        raise UsageError("Codex did not say when its limits were read") from None
 
 
 class _CodexTranscript(Transcript):
@@ -208,30 +163,40 @@ class _CodexTranscript(Transcript):
             self.first.take(message.get("content"), _user_text(message))
 
 
+def _identity(answer: Answer) -> str | None:
+    return (answer.account_id or "") if answer.signed_in else None
+
+
+def _usage(answer: Answer) -> Usage:
+    if not answer.signed_in:
+        return Usage(error="not signed in")
+    if answer.rate_limits is None:
+        return Usage(error="no limits in codex's answer")
+    usage = parse_codex(answer.rate_limits)
+    return usage if usage.error else replace(usage, measured_at=time.time())
+
+
 class CodexAdapter:
     tool = Tool.CODEX
     binary = "codex"
     scrub = ("CODEX_HOME", "OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL")
+    slow_identity = True
 
     def env(self, account: Account) -> dict[str, str]:
         if account.home == Path.home() / ".codex":
             return {}
         return {"CODEX_HOME": str(account.home)}
 
-    def identity(self, account: Account) -> str | None:
-        """Who made the session created last: no other file may be read.
+    def _ask(self, account: Account, timeout: float) -> Answer:
+        env, _ = build_env(self, account, os.environ)
+        return ask(account, env, timeout)
 
-        Its modification time is no guide, as resuming keeps the creator. ""
-        if that session does not say, since an older one may name someone else.
-        """
+    def identity(self, account: Account) -> str | None:
+        """As Codex itself says. "" for an API key too, which names nobody."""
         try:
-            newest = max(self.sessions(account, None), key=_created, default=None)
-            if newest is None:
-                return None
-            meta = _first_meta(newest)
-        except OSError:
+            return _identity(self._ask(account, _IDENTITY_TIMEOUT))
+        except ServerError:
             return ""
-        return text_value(meta.get("creator_account_id")) or ""
 
     def signed_in(self, account: Account) -> bool:
         return succeeds(self, account, ("login", "status"))
@@ -281,20 +246,14 @@ class CodexAdapter:
         return transcript.session(self.tool, path, session_id)
 
     def usage(self, account: Account, timeout: float = USAGE_TIMEOUT) -> Usage:
-        """From the session files: Codex is not run, so nothing can time out."""
-        identity = self.identity(account)
-        if identity == "":
-            return Usage(error="cannot tell which login is signed in")
+        return self.usage_and_identity(account, timeout)[0]
+
+    def usage_and_identity(
+        self, account: Account, timeout: float = USAGE_TIMEOUT
+    ) -> tuple[Usage, str | None]:
+        """From one answer, so the numbers are that login's."""
         try:
-            if identity is None:
-                raise UsageError("no recent Codex session")
-            paths = self.sessions(account, None)
-            limits, timestamp = _latest_limits(paths, identity)
-            usage = parse_codex(limits)
-            if usage.error:
-                return usage
-            return replace(usage, measured_at=_measured(timestamp))
-        except OSError:
-            return Usage(error="cannot read the Codex sessions")
-        except UsageError as error:
-            return Usage(error=str(error))
+            answer = self._ask(account, timeout)
+        except ServerError as error:
+            return Usage(error=str(error)), ""
+        return _usage(answer), _identity(answer)

@@ -20,6 +20,7 @@ from cerberus.adapters.base import (
     succeeds,
     text_value,
     title_line,
+    usage_between_identities,
 )
 from cerberus.adapters.query import (
     USAGE_TIMEOUT,
@@ -246,6 +247,7 @@ class _ClaudeTranscript(Transcript):
 class ClaudeAdapter:
     tool = Tool.CLAUDE
     binary = "claude"
+    slow_identity = False
     scrub = (
         "CLAUDE_CONFIG_DIR",
         "ANTHROPIC_API_KEY",
@@ -319,3 +321,8 @@ class ClaudeAdapter:
         except UsageError as error:
             return Usage(error=str(error))
         return Usage(windows, measured_at=time.time())
+
+    def usage_and_identity(
+        self, account: Account, timeout: float = USAGE_TIMEOUT
+    ) -> tuple[Usage, str | None]:
+        return usage_between_identities(self, account, timeout)

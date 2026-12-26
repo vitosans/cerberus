@@ -18,7 +18,7 @@ from cerberus.account_commands import (
     replace_missing,
 )
 from cerberus.adapters import NoAdapter
-from cerberus.launch import ToolMissing, start
+from cerberus.launch import Seen, ToolMissing, start
 from cerberus.models import Account, Label, Session, Tool, Usage
 from cerberus.output import age_text, clean, say, warn
 from cerberus.sessions import SessionIndex
@@ -86,26 +86,29 @@ def _start(
     args: argparse.Namespace,
     cwd: Path,
     store: Store,
+    seen: Seen,
     *,
     resume: Session | None = None,
     content: Label | None = None,
 ) -> int:
+    given = {"resume": resume, "content": content, "seen": seen}
     try:
-        return start(account, args.rest, cwd, store, resume=resume, content=content)
+        return start(account, args.rest, cwd, store, **given)
     except ValueError as error:
         raise CommandError(str(error)) from error
 
 
 def _run(args: argparse.Namespace, store: Store) -> int:
     cwd = _here()
-    account, _ = resolve_account(store, args.account, cwd)
-    return _start(recognise(account, store), args, cwd, store)
+    chosen, _ = resolve_account(store, args.account, cwd)
+    pinned = store.pin_for(cwd) is not None
+    account, seen = recognise(chosen, store, needed=pinned)
+    return _start(account, args, cwd, store, seen)
 
 
 def _continue(args: argparse.Namespace, store: Store) -> int:
     cwd = _here()
-    chosen, _ = resolve_account(store, args.account, cwd)
-    account = recognise(chosen, store)
+    account, _ = resolve_account(store, args.account, cwd)
     index = SessionIndex(store)
     try:
         session = next(iter(index.list(account, cwd)), None)
@@ -121,10 +124,13 @@ def _continue(args: argparse.Namespace, store: Store) -> int:
         other, found = newer
         age = age_text(max(0, time.time() - found.updated))
         warn(f"Newer session here: {other.tool}, account {other.name}, {age} ago.")
+    needed = session is not None or store.pin_for(cwd) is not None
+    account, seen = recognise(account, store, needed=needed)
     if session is None:
-        return _start(account, args, cwd, store)
+        return _start(account, args, cwd, store, seen)
+    # After recognise, which can give the login its label.
     content = index.label(session, account)
-    return _start(account, args, cwd, store, resume=session, content=content)
+    return _start(account, args, cwd, store, seen, resume=session, content=content)
 
 
 def _usage_json(account: Account, usage: Usage) -> dict:
