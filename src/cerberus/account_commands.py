@@ -12,6 +12,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from cerberus.adapters import Adapter, adapter_for, build_env
+from cerberus.adapters.claude import History, prompt_history
 from cerberus.adapters.codex import session_creators
 from cerberus.confirm import confirm
 from cerberus.labels import (
@@ -23,7 +24,8 @@ from cerberus.labels import (
 from cerberus.launch import Seen, find_program, login_key, read_login
 from cerberus.models import Account, Label, Tool
 from cerberus.output import one_line, say, warn
-from cerberus.store import Store, check_name
+from cerberus.past_use import departs
+from cerberus.store import HistoryUnreadable, Store, check_name
 
 HOW_TO_ADD = (
     "No accounts yet. Add one: cerberus account add NAME "
@@ -203,6 +205,41 @@ def _check_login(account: Account, store: Store) -> None:
         )
 
 
+def _history(account: Account) -> History | None:
+    """None if it cannot be read."""
+    try:
+        return prompt_history(account)
+    except OSError:
+        return None
+
+
+def _confirm_past(account: Account, store: Store) -> None:
+    """Ask if its folder may be the one that another account lost.
+
+    Raises CommandError without a yes.
+    """
+    if account.tool is not Tool.CLAUDE:
+        return
+    claude = [a for a in store.accounts().values() if a.tool is Tool.CLAUDE]
+    lost = [a.name for a in claude if _history(a) is None]
+    if not lost or not _history(account):
+        return
+    lines = (
+        f"The prompt history of {' and '.join(lost)} cannot be read.",
+        (
+            f"If it is the one in {one_line(account.home)}, moved there, its past "
+            f"sessions then count as {account.label}."
+        ),
+        f"Add {account.name}?",
+    )
+    if not confirm(lines):
+        raise CommandError("Nothing was saved.")
+
+
+def _say_agy_reach(label: Label) -> None:
+    say(f"agy names no login, so past agy conversations now count as {label} too.")
+
+
 def add(args: argparse.Namespace, store: Store) -> int:
     tool = Tool(args.tool)
     home = _home(args.home, tool)
@@ -212,6 +249,7 @@ def add(args: argparse.Namespace, store: Store) -> int:
     _sign_in(adapter, account, make_home=args.home is not None)
     signed_in = replace(account, identity=read_login(account))
     _check_login(signed_in, store)
+    _confirm_past(signed_in, store)
 
     def check() -> None:
         """Again, as signing in can take minutes."""
@@ -221,6 +259,8 @@ def add(args: argparse.Namespace, store: Store) -> int:
     pinned = store.folders_pinned_to(account.name)
     first = store.add_account(signed_in, check)
     say(f"Added {account.name} ({tool}, {account.label}) in {home}.")
+    if tool is Tool.AGY:
+        _say_agy_reach(account.label)
     if pinned:
         folders = ", ".join(map(str, pinned))
         say(f"Folders already pinned to {account.name}: {folders}.")
@@ -267,15 +307,46 @@ def set_default(args: argparse.Namespace, store: Store) -> int:
     return 0
 
 
+def _say_past(label: Label) -> None:
+    """What the sessions of a login that has gone count as."""
+    unsure = "" if label is Label.WORK else ", or unknown if they name no login"
+    say(f"The sessions it was prompted in until now stay {label}{unsure}.")
+
+
+def _remove(account: Account, store: Store) -> bool:
+    """Asking first if whose its past sessions are would be lost.
+
+    Whether that was kept.
+    """
+    try:
+        store.remove_account(account.name)
+        return account.tool is Tool.CLAUDE
+    except HistoryUnreadable as error:
+        lines = (
+            f"{one_line(error)}.",
+            (
+                "Without it, a session that only this history names as "
+                f"{account.label} can count as something else."
+            ),
+            f"Remove {account.name} all the same?",
+        )
+        if not confirm(lines):
+            raise CommandError("Nothing was changed.") from error
+        store.remove_account(account.name, without_history=True)
+        return False
+
+
 def remove(args: argparse.Namespace, store: Store) -> int:
     account = find_account(store, args.name)
     was_default = store.default() == account.name
     pinned = store.folders_pinned_to(account.name)
-    store.remove_account(account.name)
+    kept = _remove(account, store)
     say(
         f"Removed {account.name} from Cerberus. Its {account.tool} folder and "
         f"login were kept: {account.home}"
     )
+    if kept:
+        _say_past(account.label)
     if was_default:
         say("There is no default account now.")
     if pinned:
@@ -315,6 +386,22 @@ def _relabel(
     return store.label_login(tool, identity, label, account, check)
 
 
+def _agrees_without_login(account: Account, label: Label) -> bool:
+    """Whether a label may change that belongs to no login, so to all there is.
+
+    Only Claude's is asked about: agy's is always like that, and Codex says who
+    started each session.
+    """
+    if account.tool is not Tool.CLAUDE or account.label in (label, Label.UNKNOWN):
+        return True
+    lines = (
+        f"Nobody is signed in to {account.name}, so this is for all its sessions:",
+        f"  account {account.name}: {account.label} becomes {label}",
+        "Change it?",
+    )
+    return confirm(lines)
+
+
 def _label_account(store: Store, name: str, label: Label) -> int:
     account = find_account(store, name)
     identity = read_login(account)
@@ -323,14 +410,18 @@ def _label_account(store: Store, name: str, label: Label) -> int:
             f"The login of {name} cannot be read, so nothing was changed. "
             f"Sign in first: {sign_in_command(account)}"
         )
-    changed = [name]
+    changed, now = [name], replace(account, identity=identity, label=label)
     if identity:
         changed = _relabel(store, account.tool, identity, label, account)
-    elif not store.replace_account(account, replace(account, label=label)):
+    elif not _agrees_without_login(account, label):
+        raise CommandError("Nothing was changed.")
+    elif not store.replace_account(account, now):
         raise CommandError(f"Account {name} changed meanwhile: try again.")
     say(f"Labelled {label}: {', '.join(changed)}.")
+    if departs(account, now) and account.label is not label:
+        _say_past(account.label)
     if account.tool is Tool.AGY:
-        say(f"agy names no login, so past agy conversations now count as {label} too.")
+        _say_agy_reach(label)
     return 0
 
 

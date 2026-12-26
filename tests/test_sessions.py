@@ -47,6 +47,7 @@ def accounts(store, home):
         "agy": Account("agy", Tool.AGY, Label.PERSONAL, home / ".gemini"),
     }
     for account in found.values():
+        account.home.mkdir(parents=True, exist_ok=True)
         store.save_account(account)
     for tool in (Tool.CLAUDE, Tool.CODEX):
         store.set_identity_label(tool, "acct-w", Label.WORK)
@@ -213,9 +214,9 @@ def test_unreadable_history_is_unknown_evidence(index, accounts, repo):
 
 def test_each_history_is_read_once(index, accounts, repo, monkeypatch):
     read = []
-    real = sessions.prompt_history_ids
+    real = sessions.prompt_history
     monkeypatch.setattr(
-        sessions, "prompt_history_ids", lambda a: read.append(a.name) or real(a)
+        sessions, "prompt_history", lambda a: read.append(a.name) or real(a)
     )
     _claude(accounts["personal"], repo)
     (accounts["work"].home / "history.jsonl").mkdir(parents=True)

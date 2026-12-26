@@ -99,6 +99,7 @@ def test_unpin_says_whether_there_was_a_pin(store, tmp_path):
 
 
 def test_removing_account_drops_default_but_keeps_pins(store, home, account):
+    account.home.mkdir()
     other = replace(account, name="other")
     store.save_account(account)
     store.save_account(other)
@@ -206,6 +207,7 @@ def test_consent_is_lost_when_label_changes(store, account):
 
 
 def test_removing_account_drops_consents(store, account):
+    account.home.mkdir()
     other = replace(account, name="other")
     store.save_account(account)
     store.add_consent("s1", account)

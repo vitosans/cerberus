@@ -19,6 +19,7 @@ PROJECT = "-repo"
 @pytest.fixture
 def work(home, store):
     account = Account("work", Tool.CLAUDE, Label.WORK, home / ".claude-work")
+    account.home.mkdir()
     store.save_account(account)
     store.set_identity_label(Tool.CLAUDE, "acct-w", Label.WORK)
     return account
@@ -27,6 +28,7 @@ def work(home, store):
 @pytest.fixture
 def personal(home, store):
     account = Account("personal", Tool.CLAUDE, Label.PERSONAL, home / ".claude")
+    account.home.mkdir()
     store.save_account(account)
     store.set_identity_label(Tool.CLAUDE, "acct-p", Label.PERSONAL)
     return account
@@ -240,6 +242,8 @@ def test_a_folder_behind_a_dangling_link_is_unknown(index, work, personal, home,
     put(personal, "child", "acct-p", parents=["parent"])
     put(personal, "parent", "acct-p")
     place = work.home / name
+    if not name:
+        work.home.rmdir()
     place.parent.mkdir(parents=True, exist_ok=True)
     place.symlink_to(home / "not-mounted")
 
@@ -250,7 +254,7 @@ def test_a_folder_behind_a_dangling_link_is_unknown(index, work, personal, home,
 def test_an_account_without_projects_adds_nothing(index, personal, home, folder):
     put(personal, "child", "acct-p", parents=["parent"])
     put(personal, "parent", "acct-p")
-    (home / folder).mkdir(parents=True)
+    (home / folder).mkdir(parents=True, exist_ok=True)
 
     assert label(index, personal) is Label.PERSONAL
 
@@ -296,7 +300,6 @@ def test_no_file_is_read_twice_in_a_run(index, store, work, personal, opened):
     put(personal, "second", "acct-p", parents=["typed", "untyped"])
     put(personal, "typed", "acct-p")
     put(personal, "untyped", "acct-p", typed=False)
-    work.home.mkdir()
     (work.home / "projects").symlink_to(personal.home / "projects")
 
     for name in ("child", "second"):
@@ -409,7 +412,7 @@ def test_labelling_many_cached_sessions_looks_at_each_thing_once(
 
     count(sessions, "_load")
     count(sessions, "write_private")
-    count(sessions, "prompt_history_ids")
+    count(sessions, "prompt_history")
     count(ancestry, "transcripts_by_id")
     count(ancestry.Ancestry, "_look_at")
     fresh = SessionIndex(store)
@@ -418,7 +421,7 @@ def test_labelling_many_cached_sessions_looks_at_each_thing_once(
     assert labels == {Label.PERSONAL}
     assert opened == []
     assert calls["_load"] == 1 and calls["write_private"] == 0
-    assert calls["prompt_history_ids"] == calls["transcripts_by_id"] == 2  # accounts
+    assert calls["prompt_history"] == calls["transcripts_by_id"] == 2  # accounts
     assert calls["_look_at"] <= 300
 
 

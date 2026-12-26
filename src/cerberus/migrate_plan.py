@@ -6,7 +6,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from cerberus.adapters import adapter_for
-from cerberus.adapters.claude import prompt_history_ids
+from cerberus.adapters.claude import prompt_history
 from cerberus.labels import LABEL_TO_CHOOSE, sign_in_command
 from cerberus.migrate_files import Entry, Kind, MigrationError, Tree, scan
 from cerberus.migrate_places import link_path
@@ -183,7 +183,7 @@ def _untyped(
 def _check_histories(accounts: Iterable[Account], found: _Found) -> None:
     for account in accounts:
         try:
-            prompt_history_ids(account)
+            prompt_history(account)
         except OSError as error:
             history = account.home / "history.jsonl"
             found.problems.append(f"cannot read {history}: {error.strerror}")

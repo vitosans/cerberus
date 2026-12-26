@@ -54,6 +54,17 @@ def test_plan_asks_about_work_with_unknown_evidence(world):
     assert "x2" in ids(plan.unknown)
 
 
+def test_plan_knows_what_a_login_that_has_gone_was_prompted_in(world):
+    """The personal folder was used with a work login for a while."""
+    before = replace(world.personal, identity="w-before", label=Label.WORK)
+    world.store.save_account(before)
+    world.session("x1", title="Of that time")
+    world.history(world.personal, "m1", "p1", "x1")
+    world.store.save_account(world.personal)
+
+    assert "x1" in [session.id for session in world.plan().ask]
+
+
 def test_plan_changes_nothing(world):
     before = tree_hash(world.personal.home, world.work.home)
     plan = world.plan()

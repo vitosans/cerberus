@@ -9,6 +9,7 @@ import shlex
 
 from cerberus.adapters import adapter_for
 from cerberus.models import Account, Label, Tool
+from cerberus.past_use import count_other
 from cerberus.store import Store
 
 # Not work|personal, which a shell would take for a pipe and label as work.
@@ -89,10 +90,11 @@ def label_changes(
     """What labelling the login changes besides the account it was asked for.
 
     Empty if there is nothing to ask about. If not, the account's own change is
-    in it too.
+    in it too. That alone is asked about if the account had this login before.
     """
     known = store.identity_label(tool, identity)
     name = account.name if account else None
+    own = account is not None and account.label is not label
     lines = []
     if known not in (Label.UNKNOWN, label):
         lines.append(f"login {identity[:ID_SHOWN]}: {known} becomes {label}")
@@ -101,6 +103,13 @@ def label_changes(
         for user in _users(store, tool, identity)
         if user.name != name and user.label is not label
     ]
-    if lines and account and account.label is not label:
+    if tool is Tool.CLAUDE:
+        past = count_other(store.past_uses(), identity, label)
+        lines += [
+            f"{count} past session{'' if count == 1 else 's'}: {found} becomes {label}"
+            for found, count in past.items()
+        ]
+    same = own and account.identity == identity and account.label is not Label.UNKNOWN
+    if own and (lines or same):
         lines.append(f"account {name}: {account.label} becomes {label}")
     return tuple(lines)

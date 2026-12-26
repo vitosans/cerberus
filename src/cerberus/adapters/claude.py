@@ -33,6 +33,9 @@ from cerberus.adapters.query import (
 )
 from cerberus.models import Account, Session, Tool, Usage, Window
 
+# By session, when it was prompted, in milliseconds. None if a line does not say.
+History = dict[str, frozenset[float | None]]
+
 _PROC = Path("/proc")
 _UNTYPED = "(no typed message)"
 _USAGE_ARGS = (
@@ -81,30 +84,37 @@ def shares_folder_name(recorded: Path | None, cwd: Path) -> bool:
     return project_dir_name(recorded) == project_dir_name(cwd)
 
 
-def _history_line_ids(line: bytes) -> set[str]:
-    """The sessions a history line names, even if it is cut or run together."""
+def _history_line(line: bytes) -> tuple[set[str], float | None]:
+    """The sessions a history line names, even if it is cut or run together, and
+    when they were prompted, if that is certain."""
     if b'"sessionId"' not in line:
-        return set()
+        return set(), None
     if record := parse_record(line):
         found = text_value(record.get("sessionId"))
-        return {found} if found else set()
-    return {found.decode("utf-8", "replace") for found in _HISTORY_ID.findall(line)}
+        return {found} if found else set(), number(record.get("timestamp"))
+    ids = {found.decode("utf-8", "replace") for found in _HISTORY_ID.findall(line)}
+    return ids, None
 
 
-def prompt_history_ids(account: Account) -> frozenset[str]:
-    """Sessions this account was prompted in.
+def prompt_history(account: Account) -> History:
+    """The sessions this account was prompted in, and when.
 
-    A missing history is empty. One that cannot be read raises OSError, since
+    A folder without a history is a new account, so that is empty. If the folder
+    itself is missing, or the history cannot be read, this raises OSError, since
     taking it as empty would hide evidence of who used a session.
     """
-    ids = set()
+    history = account.home / "history.jsonl"
+    found: dict[str, set[float | None]] = {}
     try:
-        with open(account.home / "history.jsonl", "rb") as file:
+        with open(history, "rb") as file:
             for line in file:
-                ids |= _history_line_ids(line)
+                ids, when = _history_line(line)
+                for name in ids:
+                    found.setdefault(name, set()).add(when)
     except FileNotFoundError:
-        return frozenset()
-    return frozenset(ids)
+        if not account.home.is_dir() or _is_dangling(history):
+            raise
+    return {name: frozenset(times) for name, times in found.items()}
 
 
 def _alive(pid: int) -> bool:

@@ -9,13 +9,16 @@ import json
 import os
 import re
 import tempfile
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from contextlib import contextmanager, suppress
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 
+from cerberus import past_use
+from cerberus.adapters.claude import History, prompt_history
 from cerberus.models import Account, Label, Tool
+from cerberus.past_use import PastUse
 
 _VERSION = 1
 _NAME = re.compile(r"[a-z0-9][a-z0-9-]*")
@@ -23,6 +26,10 @@ _NAME = re.compile(r"[a-z0-9][a-z0-9-]*")
 
 class StoreError(Exception):
     """A stored file or a requested change cannot be used."""
+
+
+class HistoryUnreadable(StoreError):
+    """A prompt history that has to be kept cannot be read."""
 
 
 def check_name(name: str) -> None:
@@ -83,6 +90,11 @@ def _valid_identities(data: dict) -> bool:
         isinstance(per_tool, dict) and all(v in known for v in per_tool.values())
         for per_tool in labels.values()
     )
+
+
+def _valid_past_uses(data: dict) -> bool:
+    uses = data["uses"]
+    return isinstance(uses, list) and all(map(past_use.is_valid, uses))
 
 
 def _is_consent(entry: object) -> bool:
@@ -172,6 +184,27 @@ def _account_from_json(name: str, raw: dict) -> Account:
     )
 
 
+def _history(account: Account) -> History:
+    """Raises HistoryUnreadable."""
+    try:
+        return prompt_history(account)
+    except OSError as error:
+        raise HistoryUnreadable(
+            f"cannot read the prompt history of {account.name}, which says whose "
+            f"its past sessions are, so nothing was changed: {error}"
+        ) from error
+
+
+def _histories(accounts: Iterable[Account]) -> dict[Account, History]:
+    """Of the Claude accounts. Those that cannot be read are left out."""
+    found = {}
+    for account in accounts:
+        if account.tool is Tool.CLAUDE:
+            with suppress(HistoryUnreadable):
+                found[account] = _history(account)
+    return found
+
+
 def _consent_key(session_id: str, account: Account) -> list:
     return [session_id, account.name, account.identity, account.label.value]
 
@@ -183,6 +216,8 @@ class Store:
         self._accounts_file = config / "accounts.json"
         self._pins_file = self._state / "pins.json"
         self._identities_file = self._state / "identities.json"
+        self._past_uses_file = self._state / "past-uses.json"
+        self._parsed_uses: tuple[tuple, list[PastUse]] | None = None
         self._consents_file = self._state / "consents.json"
         self._crossings_file = self._state / "crossings.jsonl"
 
@@ -201,6 +236,7 @@ class Store:
             self._read_accounts,
             self._read_pins,
             self._read_identities,
+            self._read_past_uses,
             self._read_consents,
         ):
             try:
@@ -237,6 +273,7 @@ class Store:
     def save_account(self, account: Account) -> None:
         entry = _checked_entry(account)
         with self._locked():
+            self._keep_past([account])
             self._write_entries({account.name: entry})
 
     def _write_entries(self, entries: dict[str, dict], **others: str) -> None:
@@ -255,6 +292,7 @@ class Store:
         entry = _checked_entry(account)
         with self._locked():
             check()
+            self._keep_past([account])
             first = not self._read_accounts()["accounts"]
             if account.identity is not None:
                 self._write_identity(account.tool, account.identity, account.label)
@@ -268,6 +306,7 @@ class Store:
         with self._locked():
             if self.accounts().get(old.name) != old:
                 return False
+            self._keep_past([new])
             self._write_entries({old.name: entry})
         return True
 
@@ -277,13 +316,15 @@ class Store:
         False, changing nothing, if the account is out of date or the login is
         known under another label.
         """
-        entry = _checked_entry(replace(account, identity=identity))
+        recorded = replace(account, identity=identity)
+        entry = _checked_entry(recorded)
         with self._locked():
             known = self.identity_label(account.tool, identity)
             if known not in (Label.UNKNOWN, account.label):
                 return False
             if self.accounts().get(account.name) != account:
                 return False
+            self._keep_past([recorded])
             if known is not account.label:
                 self._write_identity(account.tool, identity, account.label)
             self._write_entries({account.name: entry})
@@ -297,7 +338,8 @@ class Store:
         account: Account | None = None,
         check: Callable[[], object] = lambda: None,
     ) -> list[str]:
-        """Label a login and every account recorded with it. Returns their names.
+        """Label a login, every account recorded with it and its past sessions.
+        Returns the names of the accounts.
 
         With an account, the login is recorded on it too, unless it is out of
         date, when nothing is changed.
@@ -317,6 +359,8 @@ class Store:
                 if found == account
                 or (found.tool is tool and found.identity == identity)
             ]
+            corrected = (identity, label) if tool is Tool.CLAUDE else None
+            self._keep_past(owned, corrected)
             self._write_identity(tool, identity, label)
             if not owned:
                 return []
@@ -329,13 +373,73 @@ class Store:
                 ) from error
         return [found.name for found in owned]
 
-    def remove_account(self, name: str) -> None:
-        """Its pins stay, so that no other account is used in those folders."""
+    def _read_past_uses(self) -> dict:
+        return _read(self._past_uses_file, {"uses": []}, _valid_past_uses)
+
+    def past_uses(self) -> Sequence[PastUse]:
+        """What logins that have gone were prompted in. Parsed once per version."""
+        try:
+            info = self._past_uses_file.stat()
+            version = (info.st_ino, info.st_mtime_ns, info.st_size)
+        except OSError:
+            version = ()  # reading it says what is wrong, if anything
+        if self._parsed_uses is None or self._parsed_uses[0] != version:
+            raw = self._read_past_uses()["uses"]
+            self._parsed_uses = version, [past_use.from_json(each) for each in raw]
+        return self._parsed_uses[1]
+
+    def _write_past_uses(self, uses: Iterable[PastUse]) -> None:
+        """Under the lock."""
+        raw = [past_use.to_json(use) for use in uses]
+        write_private(self._past_uses_file, {**self._read_past_uses(), "uses": raw})
+
+    def _keep_past(
+        self, changed: Iterable[Account], corrected: tuple[str, Label] | None = None
+    ) -> None:
+        """Under the lock, before these accounts are saved: keep whose the past
+        sessions are where another login takes over.
+
+        corrected is a login and its new label, which is for its past too.
+        Raises HistoryUnreadable, having changed nothing.
+        """
+        accounts, uses = self.accounts(), self.past_uses()
+        now, found = past_use.now_ms(), []
+        for account in changed:
+            old = accounts.get(account.name)
+            if old is None or old.home != account.home:
+                found += self._arriving(account, accounts.values(), now)
+            if old is not None and past_use.departs(old, account):
+                found += past_use.leaving(old, _history(old), uses, now)
+        kept = past_use.relabelled(uses, *corrected) if corrected else list(uses)
+        if found or kept != uses:
+            self._write_past_uses([*kept, *found])
+
+    def _arriving(
+        self, account: Account, accounts: Iterable[Account], now: int
+    ) -> list[PastUse]:
+        if account.tool is not Tool.CLAUDE or not os.path.isdir(account.home):
+            return []
+        history = _history(account)
+        others = _histories(a for a in accounts if a.name != account.name)
+        return past_use.arriving(account, history, self.past_uses(), others, now)
+
+    def remove_account(self, name: str, *, without_history: bool = False) -> None:
+        """Its pins stay, so that no other account is used in those folders.
+
+        So does the label of what a Claude account was prompted in. Raises
+        HistoryUnreadable if that cannot be told, unless without_history.
+        """
         with self._locked():
             data = self._read_accounts()
             consents = self._read_consents()
             if name not in data["accounts"]:
                 raise StoreError(f"no account named {name!r}")
+            account = _account_from_json(name, data["accounts"][name])
+            if account.tool is Tool.CLAUDE and not without_history:
+                now, uses = past_use.now_ms(), self.past_uses()
+                found = past_use.leaving(account, _history(account), uses, now)
+                if found:
+                    self._write_past_uses([*uses, *found])
             kept_consents = [c for c in consents["consents"] if c[1] != name]
             accounts = {n: a for n, a in data["accounts"].items() if n != name}
             default = None if data["default"] == name else data["default"]

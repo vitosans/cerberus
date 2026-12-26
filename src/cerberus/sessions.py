@@ -10,12 +10,14 @@ from pathlib import Path
 from cerberus.adapters import adapter_for
 from cerberus.adapters.agy import AgyAdapter, Conversation, remove_stale_copies
 from cerberus.adapters.claude import (
-    prompt_history_ids,
+    History,
+    prompt_history,
     read_transcript,
     shares_folder_name,
 )
 from cerberus.ancestry import Ancestry
 from cerberus.models import Account, Label, Session, Tool
+from cerberus.past_use import labels_in
 from cerberus.policy import content_label
 from cerberus.store import Store, StoreError, write_private
 
@@ -184,7 +186,7 @@ class SessionIndex:
         self._cache_file = store.state_folder / "sessions.json"
         self._cache: dict[str, _Entry] | None = None
         self._unsaved = False
-        self._histories: dict[Path, frozenset[str] | None] = {}
+        self._histories: dict[Path, History | None] = {}
         self._ancestry = Ancestry(
             self._claude_accounts,
             self._read_any_path,
@@ -296,25 +298,37 @@ class SessionIndex:
             # Only speed is lost: every file is read again next time.
             pass
 
-    def _history(self, account: Account) -> frozenset[str] | None:
-        """The sessions the account was prompted in, or None if unreadable."""
+    def _history(self, account: Account) -> History | None:
+        """What the account was prompted in, or None if unreadable."""
         if account.home not in self._histories:
             try:
-                found = prompt_history_ids(account)
+                found = prompt_history(account)
             except OSError:
                 found = None
             self._histories[account.home] = found
         return self._histories[account.home]
 
     def _history_labels(self, session_id: str) -> tuple[Label, ...]:
-        labels = []
-        for account in self._claude_accounts():
+        """Of the accounts, and of the logins that they or others had before."""
+        accounts = self._claude_accounts()  # before what was kept: it is saved first
+        uses = self._store.past_uses()
+        labels = [use.label for use in uses if session_id in use.prompts]
+        for account in accounts:
             history = self._history(account)
             if history is None:
                 labels.append(Label.UNKNOWN)
             elif session_id in history:
-                labels.append(account.label)
+                times = history[session_id]
+                home = str(account.home)
+                labels += labels_in(home, account.label, session_id, times, uses)
         return tuple(labels)
+
+    def _may_be_later(self, session: Session) -> tuple[Label, ...]:
+        """UNKNOWN for a session of a past login that names no owner, as nobody
+        knows when exactly that login went."""
+        uses = self._store.past_uses()
+        past = any(session.id in use.prompts for use in uses)
+        return (Label.UNKNOWN,) if past and not session.owners else ()
 
     def _transcript_evidence(self, session: Session) -> tuple[Label, ...]:
         """What the file itself says: its owners and its marker."""
@@ -327,7 +341,8 @@ class SessionIndex:
 
     def _claude_evidence(self, session: Session) -> tuple[Label, ...]:
         histories = self._history_labels(session.id)
-        return (*self._transcript_evidence(session), *histories)
+        later = self._may_be_later(session)
+        return (*self._transcript_evidence(session), *histories, *later)
 
     def own_evidence(self, session: Session, account: Account) -> tuple[Label, ...]:
         """What says whose content it is, apart from the sessions it came from.

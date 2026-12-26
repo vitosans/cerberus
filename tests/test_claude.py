@@ -16,7 +16,7 @@ from cerberus.adapters.base import BRIEF_MARKER
 from cerberus.adapters.claude import (
     ClaudeAdapter,
     project_dir_name,
-    prompt_history_ids,
+    prompt_history,
     running,
     state_file,
 )
@@ -387,13 +387,14 @@ def test_finds_cwd_after_the_first_user_text(adapter, tmp_path):
     assert adapter.read_session(path).cwd == Path("/invented/late")
 
 
-def test_prompt_history_ids(account):
-    assert prompt_history_ids(account) == frozenset()
+def test_prompt_history_names_sessions_and_when(account):
+    account.home.mkdir()
+    assert prompt_history(account) == {}
 
     _write(
         account.home / "history.jsonl",
-        {"display": "a", "sessionId": "s1"},
-        {"display": "b", "sessionId": "s2"},
+        {"display": "a", "sessionId": "s1", "timestamp": 1700000000123},
+        {"display": "b", "sessionId": "s2", "timestamp": "today"},
         {"display": "c", "sessionId": "s1"},
         {"display": "d", "sessionId": 4},
         {"display": "e"},
@@ -401,7 +402,11 @@ def test_prompt_history_ids(account):
         '{"sessionId": "cut',
     )
 
-    assert prompt_history_ids(account) == {"s1", "s2", "cut"}
+    assert prompt_history(account) == {
+        "s1": {1700000000123, None},
+        "s2": {None},
+        "cut": {None},
+    }
 
 
 @pytest.mark.parametrize(
@@ -415,7 +420,7 @@ def test_prompt_history_ids(account):
 def test_run_together_history_lines_hide_no_id(account, line):
     _write(account.home / "history.jsonl", line)
 
-    assert prompt_history_ids(account) == {"s1", "s2"}
+    assert prompt_history(account).keys() == {"s1", "s2"}
 
 
 def test_quoted_history_text_is_not_an_id(account):
@@ -423,14 +428,22 @@ def test_quoted_history_text_is_not_an_id(account):
     line = json.dumps({"display": text, "sessionId": "s1"})
     _write(account.home / "history.jsonl", f"{line}{line}")
 
-    assert prompt_history_ids(account) == {"s1"}
+    assert prompt_history(account).keys() == {"s1"}
 
 
-def test_unreadable_prompt_history_is_not_taken_as_empty(account):
-    (account.home / "history.jsonl").mkdir(parents=True)
+@pytest.mark.parametrize("how", ["folder", "dangling", "no home", "dangling home"])
+def test_unreadable_prompt_history_is_not_taken_as_empty(account, how):
+    history = account.home / "history.jsonl"
+    if how == "folder":
+        history.mkdir(parents=True)
+    elif how == "dangling":
+        account.home.mkdir()
+        history.symlink_to("gone")
+    elif how == "dangling home":
+        account.home.symlink_to("gone")
 
     with pytest.raises(OSError):
-        prompt_history_ids(account)
+        prompt_history(account)
 
 
 def test_running_ignores_dead_pids(account):
@@ -483,7 +496,7 @@ def test_never_opens_credentials(adapter, account, home, monkeypatch):
     assert adapter.signed_in(account)
     assert list(adapter.sessions(account, None)) == [session]
     assert adapter.read_session(session).title == "hi"
-    assert prompt_history_ids(account) == {"s"}
+    assert prompt_history(account).keys() == {"s"}
     assert running(account) == [os.getpid()]
     assert opened
     assert str(credentials) not in opened
