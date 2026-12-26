@@ -54,12 +54,13 @@ class Children:
         self._killing = False
 
     def start(self, spawn: Callable[[], subprocess.Popen]) -> subprocess.Popen:
+        """Raises UsageError, having started nothing, once the kill has begun."""
         # Spawning under the lock leaves no moment at which a child is unknown.
         with self._lock:
+            if self._killing:
+                raise UsageError("timed out")
             process = spawn()
             self._live.add(process)
-            if self._killing:
-                _signal_group(process)
         return process
 
     def forget(self, process: subprocess.Popen) -> None:
@@ -83,9 +84,11 @@ def track_in(children: Children) -> None:
 
 @contextmanager
 def killed_on_signals(children: Children) -> Iterator[None]:
-    """Kill the children before SIGTERM or SIGHUP has its usual effect.
+    """Kill the children before a signal that ends the program has its effect.
 
-    Only the main thread may set handlers. An ignored signal stays ignored.
+    For SIGINT too: the KeyboardInterrupt it raises can surface anywhere, even
+    where it is lost. Only the main thread may set handlers. An ignored signal
+    stays ignored.
     """
     previous = {}
 
@@ -96,7 +99,7 @@ def killed_on_signals(children: Children) -> Iterator[None]:
 
     try:
         if threading.current_thread() is threading.main_thread():
-            for signum in (signal.SIGTERM, signal.SIGHUP):
+            for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
                 handler = signal.getsignal(signum)
                 if handler not in (signal.SIG_IGN, None):
                     previous[signum] = handler

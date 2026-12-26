@@ -11,8 +11,9 @@ from cerberus.models import Account, Usage, Window
 _SHOW_AGE_AFTER = 300
 _EMAIL = re.compile(r"\S*@\S*")
 _ZONE = re.compile(r"\s*\([^()]*\)\s*$")
-_SHORTEST_REASON = 8  # "unknown…"
-_SHORTEST_NAME = 4
+_SHORTEST_CUT_REASON = len("unknown: …")
+_SHORTEST_NAME = 8
+_SHORTEST_LABEL = 4
 
 
 def _clean(text: str) -> str:
@@ -106,48 +107,73 @@ def _notes(usage: Usage, now: float) -> list[str]:
     return [_clean(note) for note in notes]
 
 
-def _compose(head: str, parts: list[str]) -> str:
-    return f"{head}  {' · '.join(parts)}"
+def _compose(
+    name: str, label: str, parts: list[str], more: bool, compact: bool = False
+) -> str:
+    """more says that something after these parts was left out."""
+    gap, dot, end = (" ", "·", "…") if compact else ("  ", " · ", " …")
+    return f"{name}{gap}{label}{gap}{dot.join(parts)}{end if more else ''}"
 
 
-def _tightest_only(
+def _cut_window(number: str, width: int) -> str:
+    """Cuts the end off a window's name, and nothing off its percentage."""
+    name, percent, left = number.rsplit(" ", 2)
+    return f"{_cut(name, max(width, 1))} {percent} {left}"
+
+
+def _squeeze(
     name: str,
     label: str,
     usage: Usage,
     notes: list[str],
-    tightest: list[str],
+    number: str,
+    more: bool,
     width: int,
 ) -> str:
-    """Cuts the reason, then the name, and never a number or its age."""
-    head = f"{name}  {label}"
-    if not tightest:
-        return _cut(_compose(head, notes), width)
-    if usage.error is not None:
-        others = [*notes[1:], *tightest]
-        room = width - _width(_compose(head, others)) - _width(" · ")
-        notes = [_cut(notes[0], max(room, _SHORTEST_REASON)), *notes[1:]]
-    over = _width(_compose(head, [*notes, *tightest])) - width
-    if over > 0:
-        name = name.rstrip()
-        head = f"{_cut(name, max(_width(name) - over, _SHORTEST_NAME))}  {label}"
-    line = _compose(head, [*notes, *tightest])
-    return line if _width(line) <= width else _cut(f"{head} …", width)
+    """One limit only. Makes room without losing it or its age.
+
+    Shortens the reason, then the account name, then the label, then what
+    stands between them, then the window's name.
+    """
+    name, label, parts = name.rstrip(), label.rstrip(), [*notes, number]
+
+    def over(compact: bool = False) -> int:
+        return _width(_compose(name, label, parts, more, compact)) - width
+
+    if usage.error is not None and over() > 0:
+        room = _width(parts[0]) - over()
+        fits = room >= _SHORTEST_CUT_REASON
+        parts[0] = _cut(parts[0], room) if fits else "unknown"
+    if over() > 0:
+        name = _cut(name, max(_width(name) - over(), _SHORTEST_NAME))
+    if over() > 0:
+        label = label[:_SHORTEST_LABEL]
+    compact = over() > 0
+    if compact and over(compact) > 0 and usage.windows:
+        room = _width(number.rsplit(" ", 2)[0]) - over(compact)
+        parts[-1] = _cut_window(number, room)
+    line = _compose(name, label, parts, more, compact)
+    # Only far narrower than 60 columns: better no number than a cut one.
+    return line if _width(line) <= width else _cut(f"{name}  {label} …", width)
 
 
 def _line(name: str, label: str, usage: Usage, now: float, width: int) -> str:
     """Drops the reset, then shortens names, then omits the roomiest limits."""
-    head = f"{name}  {label}"
     notes = _notes(usage, now)
     for reset, short in ((True, False), (False, False), (False, True)):
-        line = _compose(head, [*notes, *_numbers(usage, reset, short)])
+        parts = [*notes, *_numbers(usage, reset, short)]
+        line = _compose(name, label, parts, more=False)
         if _width(line) <= width:
             return line
     numbers = _numbers(usage, reset=False, short=True)
     for keep in range(len(numbers) - 1, 0, -1):
-        line = _compose(head, [*notes, *numbers[:keep]]) + " …"
+        line = _compose(name, label, [*notes, *numbers[:keep]], more=True)
         if _width(line) <= width:
             return line
-    return _tightest_only(name, label, usage, notes, numbers[:1], width)
+    if not numbers:
+        return _cut(_compose(name, label, notes, more=False), width)
+    more = len(numbers) > 1
+    return _squeeze(name, label, usage, notes, numbers[0], more, width)
 
 
 def table(

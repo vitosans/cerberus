@@ -28,6 +28,8 @@ __all__ = ["cached", "gather", "parse_agy", "parse_claude", "parse_codex", "tabl
 
 _CACHE_VERSION = 1
 _FALLBACK_AGE = 3600
+# A signal that arrives just before a wait blocks is only seen once it returns.
+_WAIT_SLICE = 0.1
 
 
 def _usage_from_json(raw: dict) -> Usage:
@@ -103,8 +105,13 @@ def _cache_lock(store: Store) -> Iterator[None]:
 
 
 def _is_newer(old: object, new: dict) -> bool:
-    """Whether old was measured after new, and not in the future."""
+    """Whether old is for the same tool, home and login, and measured after new.
+
+    A time in the future does not count.
+    """
     try:
+        if any(old[key] != new[key] for key in ("tool", "home", "identity")):
+            return False
         measured = _usage_from_json(old["usage"]).measured_at
     except (KeyError, TypeError, ValueError):
         return False
@@ -165,6 +172,18 @@ def _start(
     return future
 
 
+def _wait(futures: Iterable[Future], deadline: float) -> set[Future]:
+    """Those that finished by the deadline, waiting a slice at a time."""
+    done, waiting = set(), set(futures)
+    while waiting:
+        left = max(0, deadline - time.monotonic())
+        finished, waiting = wait(waiting, timeout=min(_WAIT_SLICE, left))
+        done |= finished
+        if left <= _WAIT_SLICE:
+            break
+    return done
+
+
 def _ask_all(
     pending: list[tuple[Account, str | None]], deadline: float
 ) -> dict[str, Usage]:
@@ -177,7 +196,7 @@ def _ask_all(
                 account.name: _start(account, identity, left, children)
                 for account, identity in pending
             }
-            done, _ = wait(futures.values(), timeout=left)
+            done = _wait(futures.values(), deadline)
         finally:
             # Also on an interrupt. Those that finished have no child left.
             children.kill_all()

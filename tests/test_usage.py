@@ -14,7 +14,7 @@ import pytest
 from fakes import codex_meta, fake_tool, write_records
 
 from cerberus.adapters import ADAPTERS
-from cerberus.adapters.query import Children, run_tool
+from cerberus.adapters.query import Children, UsageError, run_tool
 from cerberus.models import Account, Label, Tool, Usage, Window
 from cerberus.usage import (
     cached,
@@ -357,13 +357,15 @@ def test_gather_kills_children_at_its_deadline(home, store, path, monkeypatch):
     _assert_stops(*_pids(pids))
 
 
-def test_a_child_started_after_the_kill_is_killed():
+def test_nothing_is_spawned_once_the_kill_has_begun():
     children = Children()
     children.kill_all()
+    spawned = []
 
-    process = children.start(lambda: subprocess.Popen(["sleep", "20"], process_group=0))
+    with pytest.raises(UsageError):
+        children.start(lambda: spawned.append(1))
 
-    assert process.wait(timeout=2) == -signal.SIGKILL
+    assert spawned == []
 
 
 GATHER = """
@@ -407,7 +409,7 @@ def test_a_signal_ends_gather_and_its_children(home, store, path, signum, mode):
 def test_gather_puts_signal_handlers_back(home, store, path):
     account = _account(home, store)
     fake_tool(home, "claude", _claude_says())
-    signals = (signal.SIGTERM, signal.SIGHUP)
+    signals = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
     before = [signal.getsignal(signum) for signum in signals]
 
     gather([account], store, timeout=5)
@@ -763,8 +765,7 @@ def test_enterprise_account_lists_no_limits(home, store, path):
 @pytest.mark.parametrize(
     "text",
     [
-        ENTERPRISE + "\nCurrent session: lots% used",
-        ENTERPRISE + "\n  Current month: 5% used",
+        ENTERPRISE + "\n  Current plan 5% used",
         "You are currently using your subscription to power your Claude Code usage",
         "What's contributing to your usage?",
     ],
@@ -905,3 +906,106 @@ def test_table_shortens_a_long_account_name_before_losing_the_tightest(home):
     assert _width(line) <= 60
     assert "Fable 0% left" in line and "as of 2h ago" in line
     assert "unknown" in line and "personal" in line
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "Current week (all models): lots% used",
+        "Current session: unavailable",
+        "Current month: 5% used",
+        "  Current session: 5% used",
+        "Current week (Fable): nan% used",
+    ],
+)
+@pytest.mark.parametrize("good", ["Current session: 12% used\n", ""])
+@pytest.mark.parametrize("before", ["", ENTERPRISE + "\n"])
+def test_an_unreadable_limit_line_spoils_the_answer(
+    home, store, path, bad, good, before
+):
+    account = _account(home, store)
+    fake_tool(home, "claude", _claude_says(before + good + bad))
+
+    usage = gather([account], store, timeout=5)[account.name]
+
+    assert (usage.windows, usage.error) == ((), "could not read claude's limits")
+    assert cached(store) == {}
+
+
+@pytest.mark.parametrize(
+    "other", [("tool", "codex"), ("home", "/elsewhere"), ("identity", "id-9")]
+)
+def test_a_newer_entry_of_another_login_or_home_is_replaced(
+    home, store, path, monkeypatch, other
+):
+    account = _account(home, store)
+
+    def usage(account, timeout):
+        _seed(store, account, ["newer", 50, None, None])
+        cache = store.state_folder / "usage.json"
+        data = json.loads(cache.read_text())
+        data["entries"][account.name][other[0]] = other[1]
+        cache.write_text(json.dumps(data))
+        return Usage((Window("older", 10, None),), measured_at=time.time() - 100)
+
+    monkeypatch.setattr(ADAPTERS[Tool.CLAUDE], "usage", usage)
+
+    gather([account], store, timeout=5)
+
+    assert [w.name for w in cached(store)[account.name].windows] == ["older"]
+
+
+def _agy_windows(tightest):
+    return (
+        Window("Gemini Models weekly", 99.9, None),
+        Window("Gemini Models 5h", 99.5, None),
+        Window("Claude and GPT models weekly", 99.7, None),
+        Window("Claude and GPT models 5h", tightest, "x", 4_100_000_000),
+    )
+
+
+def _claude_windows(tightest):
+    return (
+        Window("session", 99.5, "3pm (America/Los_Angeles)"),
+        Window("week (all models)", 99.9, None),
+        Window("week (Fable)", tightest, "Dec 27, 9am (America/Los_Angeles)"),
+    )
+
+
+@pytest.mark.parametrize("width", [60, 61, 64, 70, 80])
+@pytest.mark.parametrize("label", list(Label))
+@pytest.mark.parametrize("name", ["agy", "agy-work", "agy-personal-12", "a" * 20])
+@pytest.mark.parametrize("error", [None, "claude exited with status 1"])
+@pytest.mark.parametrize("age", [10, 7200, 400 * 86400])
+@pytest.mark.parametrize(
+    ("windows", "short"),
+    [(_agy_windows, "Claude/GPT 5h"), (_claude_windows, "Fable")],
+)
+@pytest.mark.parametrize("left", [0, 99])
+def test_table_never_loses_the_tightest_limit(
+    home, width, label, name, error, age, windows, short, left
+):
+    account = Account(name, Tool.AGY, label, home)
+    usage = Usage(windows(left), measured_at=1000, error=error)
+
+    line = table([account], {name: usage}, 1000 + age, width)
+
+    assert _width(line) <= width
+    assert f" {left}% left" in line
+    # An extreme age may cost the window name its end.
+    assert short in line or age > 7200
+    assert name[:7] in line and label.value[:4] in line
+    if error or age > 300:
+        assert "as of " in line
+    assert error is None or "unknown" in line
+    if line.count("% left") < len(usage.windows):
+        assert line.endswith("…")
+
+
+@pytest.mark.parametrize("width", range(1, 60))
+def test_table_never_exceeds_a_narrow_width(home, width):
+    usage = Usage(_agy_windows(0), measured_at=0, error="timed out")
+
+    line = table([_row(home, "a" * 20)], {"a" * 20: usage}, 7200, width)
+
+    assert _width(line) <= width

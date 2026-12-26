@@ -189,12 +189,22 @@ def _lists_no_limits(text: str) -> bool:
     )
 
 
+def _has_unread_limit(text: str) -> bool:
+    """Whether a line that names a limit gives none, which would hide it."""
+    return any(
+        line.lstrip().startswith("Current ") and ":" in line and not parse_claude(line)
+        for line in text.split("\n")
+    )
+
+
 def _usage_windows(output: bytes) -> tuple[Window, ...]:
     answer = parse_record(output)
     if answer is None or not isinstance(answer.get("result"), str):
         raise UsageError("could not read claude's answer")
     if answer.get("is_error") is not False:
         raise UsageError("claude reported an error")
+    if _has_unread_limit(answer["result"]):
+        raise UsageError("could not read claude's limits")
     windows = parse_claude(answer["result"])
     if not windows and not _lists_no_limits(answer["result"]):
         raise UsageError("no limits in claude's answer")
