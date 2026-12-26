@@ -13,6 +13,13 @@ from pathlib import Path
 
 from cerberus.adapters import Adapter, adapter_for, build_env
 from cerberus.adapters.codex import session_creators
+from cerberus.confirm import confirm
+from cerberus.labels import (
+    ID_SHOWN,
+    label_advice,
+    label_changes,
+    sign_in_command,
+)
 from cerberus.launch import Seen, find_program, login_key, read_login
 from cerberus.models import Account, Label, Tool
 from cerberus.output import one_line, say, warn
@@ -32,24 +39,7 @@ _ONE_AGY = (
     "Only one agy account is supported, in its default folder: users have "
     "reported suspensions after switching between agy accounts."
 )
-# Not work|personal, which a shell would take for a pipe and label as work.
-LABEL_TO_CHOOSE = "LABEL, with work or personal for LABEL"
-_ID_SHOWN = 8  # and the fewest that --identity accepts
 _FULL_ID = 36  # the length of an ID that is given in full
-
-
-def label_command(account: Account) -> str:
-    """With the label the account has, or else with how to fill it in."""
-    command = f"cerberus account label {account.name}"
-    if account.label is Label.UNKNOWN:
-        return f"{command} {LABEL_TO_CHOOSE}"
-    return f"{command} {account.label}"
-
-
-def sign_in_command(account: Account) -> str:
-    """The tool by itself would sign in to whatever account is its default."""
-    login = " ".join(adapter_for(account.tool).login_args())
-    return f"cerberus run {account.name} -- {login}"
 
 
 class CommandError(Exception):
@@ -143,8 +133,8 @@ def recognise(
         if stored != account:  # changed meanwhile, so start again from that
             return recognise(stored, store, needed=needed, seen=seen)
     warn(
-        f"A different login was found in {account.name}. To label it: "
-        f"{label_command(account)}"
+        f"A different login was found in {account.name}. "
+        f"{label_advice(account, identity, store)}"
     )
     return account, seen
 
@@ -208,9 +198,8 @@ def _check_login(account: Account, store: Store) -> None:
     known = store.identity_label(account.tool, account.identity)
     if known not in (Label.UNKNOWN, account.label):
         raise CommandError(
-            f"This login is already labelled {known}. Nothing was saved. "
-            "To change its label: cerberus account label --identity "
-            f"{account.tool}:{account.identity[:_ID_SHOWN]} {account.label}"
+            "This login already has another label. Nothing was saved. "
+            f"{label_advice(account, account.identity, store)}"
         )
 
 
@@ -295,6 +284,37 @@ def remove(args: argparse.Namespace, store: Store) -> int:
     return 0
 
 
+def _relabel(
+    store: Store,
+    tool: Tool,
+    identity: str,
+    label: Label,
+    account: Account | None = None,
+) -> list[str]:
+    """Label the login, asking first if that changes more than the account.
+
+    Raises CommandError without a yes, or if it would no longer change just what
+    was asked about.
+    """
+
+    def changes() -> tuple[str, ...]:
+        return label_changes(store, tool, identity, label, account)
+
+    def check() -> None:
+        if changes() != agreed:
+            raise CommandError("The labels changed meanwhile: try again.")
+
+    agreed = changes()
+    if agreed:
+        lines = ["This label belongs to the login, so it changes:"]
+        lines += [f"  {line}" for line in agreed]
+        if not confirm([*lines, "Change all of these?"]):
+            raise CommandError("Nothing was changed.")
+        if account and read_login(account) != identity:
+            raise CommandError(f"The login of {account.name} changed meanwhile.")
+    return store.label_login(tool, identity, label, account, check)
+
+
 def _label_account(store: Store, name: str, label: Label) -> int:
     account = find_account(store, name)
     identity = read_login(account)
@@ -305,7 +325,7 @@ def _label_account(store: Store, name: str, label: Label) -> int:
         )
     changed = [name]
     if identity:
-        changed = store.label_login(account.tool, identity, label, account)
+        changed = _relabel(store, account.tool, identity, label, account)
     elif not store.replace_account(account, replace(account, label=label)):
         raise CommandError(f"Account {name} changed meanwhile: try again.")
     say(f"Labelled {label}: {', '.join(changed)}.")
@@ -349,15 +369,13 @@ def _label_identity(store: Store, value: str, label: Label) -> int:
     given = given.strip()
     if name not in list(Tool) or not given:
         raise CommandError("--identity needs TOOL:ID, such as claude:1234abcd", 2)
-    if len(given) < _ID_SHOWN:
-        raise CommandError(
-            f"--identity needs at least {_ID_SHOWN} characters of ID.", 2
-        )
+    if len(given) < ID_SHOWN:
+        raise CommandError(f"--identity needs at least {ID_SHOWN} characters of ID.", 2)
     tool = Tool(name)
     identity, known = _full_identity(store, tool, given)
-    changed = store.label_login(tool, identity, label)
+    changed = _relabel(store, tool, identity, label)
     note = "" if known else " (not seen before)"
-    say(f"Labelled {tool} login {identity[:_ID_SHOWN]} as {label}{note}.")
+    say(f"Labelled {tool} login {identity[:ID_SHOWN]} as {label}{note}.")
     if changed:
         say(f"Accounts now {label}: {', '.join(changed)}.")
     return 0

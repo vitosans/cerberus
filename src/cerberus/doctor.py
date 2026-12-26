@@ -31,7 +31,7 @@ from cerberus.confirm import can_ask, confirm
 from cerberus.doctor_checks import Check, Login, reason
 from cerberus.launch import find_program, login_key
 from cerberus.models import Account, Tool
-from cerberus.output import clean, one_line, say, warn
+from cerberus.output import clean_advice, one_line, say, warn
 from cerberus.sessions import SessionIndex
 from cerberus.store import Store, StoreError
 
@@ -134,7 +134,7 @@ def _account_steps(
     found = [
         ("tool", lambda: checks.tool(account, lambda: answers.get(account.tool))),
         ("login", lambda: checks.login(account, login)),
-        ("identity", lambda: checks.identity(account, login)),
+        ("identity", lambda: checks.identity(account, login, store)),
         ("label", lambda: checks.label(account, login, store)),
         ("login file", lambda: checks.login_file(account)),
         ("sessions", lambda: checks.sessions(account, index)),
@@ -208,7 +208,7 @@ def _show(found: Sequence[Check], accounts: Sequence[Account]) -> None:
         if check.group != group:
             group = check.group
             print(_heading(group, by_name))
-        detail = one_line(clean(check.detail))
+        detail = one_line(clean_advice(check.detail))
         print(f"  {check.status:<4}  {check.name:<{width}}  {detail}")
     counts = Counter(check.status for check in found)
     print(", ".join(f"{counts[status]} {status}" for status in _STATUSES))

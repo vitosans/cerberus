@@ -290,15 +290,24 @@ class Store:
         return True
 
     def label_login(
-        self, tool: Tool, identity: str, label: Label, account: Account | None = None
+        self,
+        tool: Tool,
+        identity: str,
+        label: Label,
+        account: Account | None = None,
+        check: Callable[[], object] = lambda: None,
     ) -> list[str]:
         """Label a login and every account recorded with it. Returns their names.
 
         With an account, the login is recorded on it too, unless it is out of
         date, when nothing is changed.
+
+        check runs under the lock and raises if the login may not be labelled.
+        It may read the store, but not change it.
         """
         _check_identity(identity)
         with self._locked():
+            check()
             accounts = self.accounts()
             if account and accounts.get(account.name) != account:
                 raise StoreError(f"account {account.name} changed meanwhile: try again")

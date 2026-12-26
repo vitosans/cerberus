@@ -9,6 +9,10 @@ _BREAK = r"\s<>()\[\]\"',;:"
 _EMAIL = re.compile(rf"(?<![^{_BREAK}])[^{_BREAK}/@]+@[\w-]+(?:\.[\w-]+)+(?![\w@/-])")
 
 
+# As shlex.quote writes it, where a word can begin and end.
+_QUOTED = re.compile(r"""(?<!\S)('(?:[^']|'"'"')*')(?=[\s.,;]|$)""")
+
+
 def without_controls(text: str) -> str:
     """Without control characters, which could redraw the screen."""
     return "".join(
@@ -20,6 +24,15 @@ def without_controls(text: str) -> str:
 def clean(text: str) -> str:
     """Without addresses or control characters."""
     return _EMAIL.sub("[hidden]", without_controls(text))
+
+
+def clean_advice(text: str) -> str:
+    """Like clean, but a quoted path in a command stays as it is."""
+    parts = _QUOTED.split(text)  # every second one is quoted
+    return "".join(
+        without_controls(part) if number % 2 and "/" in part else clean(part)
+        for number, part in enumerate(parts)
+    )
 
 
 def one_line(text: object) -> str:

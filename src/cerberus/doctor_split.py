@@ -4,6 +4,7 @@ It goes by the migration's own record and rules, and by what is there now.
 """
 
 import os
+import re
 import shlex
 from pathlib import Path
 
@@ -12,6 +13,7 @@ from cerberus.migrate import interrupted
 from cerberus.migrate_files import MigrationError, short
 from cerberus.migrate_places import is_folder, is_link, link_path, standing
 from cerberus.migrate_plan import shares
+from cerberus.migrate_registry import REGISTRIES, personal_roots
 from cerberus.migrate_state import ITEMS, Manifest, load, manifest_path
 from cerberus.migrate_status import state_text
 from cerberus.migrate_texts import COMMAND, separate_text
@@ -53,10 +55,32 @@ def _as_undoable(manifest: Manifest, item: str) -> list[str]:
     return commands
 
 
+def _renaming(personal: Path, copy: Path) -> list[str]:
+    """What makes the copied plugin lists name the copy, if they need it.
+
+    The lists as they were stay beside them. Everything they name was copied.
+    """
+    names = [n for n in REGISTRIES if (personal / "plugins" / n).is_file()]
+    try:
+        content = [(personal / "plugins" / n).read_bytes() for n in names]
+    except OSError:
+        return []  # which the check of the plugin lists reports
+    text = b"".join(content).decode("utf-8", "replace")
+    old = [f'"{root}/' for root in personal_roots(personal)]
+    old = [start for start in old if start in text]
+    if not old:
+        return []
+    new = re.sub(r"([\\&#])", r"\\\1", f'"{copy}/')
+    scripts = [re.sub(r"([\\.*^$#\[\]])", r"\\\1", start) for start in old]
+    edits = " ".join(f"-e {shlex.quote(f's#{each}#{new}#g')}" for each in scripts)
+    files = " ".join(shlex.quote(str(copy / name)) for name in names)
+    return [f"sed -i.before {edits} {files}"]
+
+
 def _separate_again(
     manifest: Manifest, shared: list[str], personal: Account
-) -> tuple[list[str], str]:
-    """The commands, in order, and what to know before using them.
+) -> list[str]:
+    """The commands, in order.
 
     Undoing and starting again sorts what was added meanwhile. It is not
     possible for a history whose originals were archived, and not needed for
@@ -64,8 +88,8 @@ def _separate_again(
     """
     if "projects" in shared and not manifest.archive_begun:
         commands = [c for item in shared for c in _as_undoable(manifest, item)]
-        return [*commands, f"{COMMAND} --undo", COMMAND], ""
-    commands, note = [], ""
+        return [*commands, f"{COMMAND} --undo", COMMAND]
+    commands = []
     for item in shared:
         link = manifest.work / item
         commands.append(_again(link, link_path(manifest.work, item)))
@@ -73,22 +97,23 @@ def _separate_again(
         if item == "plugins":
             source = shlex.quote(f"{personal.home / item}/.")
             commands.append(f"cp -a {source} {folder}")
+            commands += _renaming(personal.home, link)
         else:
             commands.append(f"mkdir -m 700 {folder}")
-            note = (
-                " The work history that was there is not in the shared one: if you "
-                f"moved it aside, move its project folders into {short(link)} after."
-            )
-    return commands, note
+    return commands
 
 
 def _shared_again(manifest: Manifest, shared: list[str], personal: Account) -> Check:
-    commands, note = _separate_again(manifest, shared, personal)
-    effect = (
-        "work sessions go into the personal history"
-        if "projects" in shared
-        else "both accounts use the same plugins"
-    )
+    commands = _separate_again(manifest, shared, personal)
+    effect, note = "both accounts use the same plugins", ""
+    if "projects" in shared:
+        effect = "work sessions go into the personal history"
+        place = short(manifest.work / "projects")
+        note = (
+            " What was added to the work history before that is not in the shared "
+            f"one: if you moved it aside, move its project folders into {place} "
+            "afterwards, without replacing what is there."
+        )
     detail = (
         f"separated before, but shared with {personal.name} again: "
         f"{separate_text(shared)}. So {effect}.{note} To separate again, with Claude closed: "

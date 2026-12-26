@@ -29,9 +29,9 @@ from fakes import (
     sleeping_claude,
     write_records,
 )
-from migration import OLD, PROJECT, key, no_claude, world
+from migration import OLD, PROJECT, key, no_claude, sign_in, world
 
-from cerberus import cli, doctor
+from cerberus import cli, doctor, launch
 from cerberus.adapters import ADAPTERS
 from cerberus.adapters import agy as agy_adapter
 from cerberus.cli import main
@@ -434,10 +434,44 @@ def test_the_identity_is_the_recorded_one(healthy):
 
 def test_another_login_is_a_warning(healthy, codex):
     codex_sign_in(codex.home, OTHER_ID)
-    found = check(healthy, "identity", "codex")
-    assert found.status == "warn"
-    assert found.detail.endswith("cerberus account label codex work")
-    assert OTHER_ID not in found.detail
+    for name in ("identity", "label"):
+        found = check(healthy, name, "codex")
+        assert found.status == "warn"
+        again = found.detail.index("cerberus run codex -- login")
+        relabel = found.detail.index("cerberus account label codex LABEL, with work or")
+        assert (
+            again < found.detail.index("Only if this login is the right one") < relabel
+        )
+        assert OTHER_ID not in found.detail
+
+
+def test_a_login_of_another_account_is_named(healthy):
+    sign_in(healthy.personal.home, "w")
+    for name in ("identity", "label"):
+        detail = check(healthy, name, "claude-home").detail
+        assert "labelled work, and claude-work uses it" in detail
+        assert "changes claude-home and claude-work" in detail
+        assert "cerberus account label claude-home LABEL" in detail
+
+
+@pytest.mark.parametrize(
+    ("known", "recorded", "command"),
+    [
+        (Label.UNKNOWN, False, "cerberus account label claude-home personal"),
+        (Label.UNKNOWN, True, "cerberus account label claude-home personal"),
+        (Label.PERSONAL, False, "cerberus account label claude-home LABEL, with"),
+        (Label.WORK, False, "cerberus account label claude-home LABEL, with"),
+        (Label.WORK, True, "cerberus account label claude-home LABEL, with"),
+    ],
+)
+def test_when_the_label_is_filled_in(healthy, known, recorded, command):
+    sign_in(healthy.personal.home, "new-login")
+    if known is not Label.UNKNOWN:
+        healthy.store.set_identity_label(Tool.CLAUDE, "new-login", known)
+    identity = "new-login" if recorded else None
+    healthy.store.save_account(replace(healthy.personal, identity=identity))
+    name = "label" if recorded else "identity"
+    assert command in check(healthy, name, "claude-home").detail
 
 
 def test_an_unreadable_login_is_a_warning(healthy):
@@ -760,6 +794,7 @@ def share_again(world, items, how):
             folder.symlink_to(os.path.relpath(target, world.work.home))
 
 
+@pytest.mark.parametrize("home", ["", "odd me@home.example $&dir"], indirect=True)
 @pytest.mark.parametrize("archived", [False, True])
 @pytest.mark.parametrize("how", ["put back", "new link"])
 @pytest.mark.parametrize(
@@ -785,7 +820,11 @@ def test_shared_again_after_separating(healthy, fix, monkeypatch, items, how, ar
         else:
             subprocess.run(command, shell=True, check=True)
 
+    if "projects" in items:
+        assert "move its project folders into ~/.claude-work/projects" in found.detail
     assert check(healthy, "history and plugins").status == "ok"
+    for group in ("claude-home", "claude-work"):
+        assert check(healthy, "plugin lists", group).status == "ok"
     assert before <= transcripts(healthy.home)
 
 
@@ -1127,7 +1166,7 @@ def test_fix_makes_no_link_to_what_has_gone(healthy, fix):
 
 START = (
     r"(?:cerberus (?:account|continue|doctor|migrate|pin|run|usage)"
-    r"|chmod|cp|diff|ln|mkdir|mv|rm) "
+    r"|chmod|cp|diff|ln|mkdir|mv|rm|sed) "
 )
 END = r"(?=$|(?<!/)\. |; |, then |, with )"
 PLACEHOLDERS = {"LABEL": "work", "NAME": "some-name", "TOOL": "claude"}
@@ -1209,7 +1248,7 @@ STATES = {
 
 
 @pytest.mark.parametrize("state", STATES)
-@pytest.mark.parametrize("home", ["odd @home.example dir"], indirect=True)
+@pytest.mark.parametrize("home", ["odd me@home.example dir"], indirect=True)
 def test_every_printed_command_can_be_pasted(healthy, state, capsys):
     STATES[state](healthy)
     main(["doctor"])
@@ -1219,15 +1258,15 @@ def test_every_printed_command_can_be_pasted(healthy, state, capsys):
     commands = [command for line in lines for command in printed(line)]
     assert commands or state in ("healthy",)
     for line in lines:
-        assert "[hidden]" not in line
         assert not re.search(r"[A-Za-z]\|[a-z]", line)
     for command in commands:
+        assert "[hidden]" not in command
         lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
         lexer.whitespace_split = True
         assert not {"|", "||", "&", "&&", ";", "<", ">", "(", ")"} & set(lexer)
         words = shlex.split(command)
         for word in words:
-            if str(healthy.home.name) in word:
+            if str(healthy.home.name) in word and words[0] != "sed":
                 assert word.startswith(str(healthy.home))
         # A home with spaces in pieces would be an unquoted path.
         assert not {"odd", "dir"} & set(words)
@@ -1246,3 +1285,86 @@ def test_the_word_label_is_no_label(healthy, target, capsys):
     before = snapshot(healthy.home)
     assert main(["account", "label", *target, "LABEL"]) == 2
     assert snapshot(healthy.home) == before
+
+
+def record_none(world):
+    world.store.save_account(replace(world.personal, identity=None))
+
+
+def record_none_of_a_new_login(world):
+    record_none(world)
+    sign_in(world.personal.home, "new-login")
+
+
+def share_a_login(world):
+    sign_in(world.personal.home, "w")
+    world.store.save_account(replace(world.personal, identity="w"))
+
+
+LOGINS = {
+    "recorded": lambda world: None,
+    "not recorded": record_none,
+    "not recorded, new": record_none_of_a_new_login,
+    "different and unknown": lambda world: sign_in(world.personal.home, "new-login"),
+    "different and work": lambda world: sign_in(world.personal.home, "w"),
+    "shared by two": share_a_login,
+}
+
+
+def all_labels(store):
+    found = {name: account.label for name, account in store.accounts().items()}
+    for login in store.identities(Tool.CLAUDE):
+        found["login", login] = store.identity_label(Tool.CLAUDE, login)
+    return found
+
+
+@pytest.mark.parametrize("state", LOGINS)
+def test_pasting_what_is_printed_mixes_no_labels(healthy, state, monkeypatch, capsys):
+    started = []
+    monkeypatch.setitem(
+        launch.start.__kwdefaults__, "exec_", lambda *args: started.append(args)
+    )
+    LOGINS[state](healthy)
+    if state in ("recorded", "not recorded", "not recorded, new"):
+        sign_in(healthy.home / "third", "w")
+        main(
+            ["account", "add", "third", "--tool", "claude", "--label", "personal"]
+            + ["--home", str(healthy.home / "third")]
+        )
+        assert "third" not in healthy.store.accounts()
+    main(["doctor"])
+    main(["run", "claude-home"])
+    output = capsys.readouterr()
+    lines = (output.out + output.err).splitlines()
+    commands = [command for line in lines for command in printed(line)]
+    before = all_labels(healthy.store)
+
+    for command in commands:
+        main(shlex.split(command)[1:]) if command.startswith("cerberus") else None
+
+    after = all_labels(healthy.store)
+    flips = {
+        name
+        for name, label in before.items()
+        if {label, after[name]} == {Label.WORK, Label.PERSONAL}
+    }
+    assert flips == set()
+    if state.startswith("different"):
+        assert any(
+            command.startswith("cerberus run claude-home") for command in commands
+        )
+        assert "different login" in output.err
+
+
+def test_adding_with_the_wrong_label_says_what_to_do(healthy, capsys):
+    folder = healthy.home / "third one"
+    sign_in(folder, "w")
+    argv = ["account", "add", "third", "--tool", "claude", "--label", "personal"]
+    assert main([*argv, "--home", str(folder)]) == 1
+    error = capsys.readouterr().err
+    assert "labelled work, and claude-work uses it" in error
+    assert "cerberus run third" not in error  # there is no such account
+    add, relabel = printed(error)
+    assert "--label work" in add and relabel.startswith("cerberus account label --id")
+    assert main(shlex.split(add)[1:]) == 0
+    assert healthy.store.accounts()["third"].label is Label.WORK

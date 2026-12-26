@@ -529,7 +529,7 @@ def test_adding_codex_acts_on_who_is_signed_in_now(store, switched, capsys):
     assert main(["account", "remove", "codex"]) == 0
     capsys.readouterr()
     assert main([*argv, "personal"]) == 1
-    assert "already labelled work" in one_error_line(capsys)
+    assert "labelled work" in one_error_line(capsys)
 
 
 def test_adding_codex_reads_the_login_after_signing_in(store, home, switched):
@@ -724,7 +724,9 @@ def test_first_account_becomes_the_default(store, home, capsys):
     assert "default" not in capsys.readouterr().out
 
 
-def test_add_refuses_a_login_known_under_another_label(store, work, home, capsys):
+def test_add_refuses_a_login_known_under_another_label(
+    agreed, store, work, home, capsys
+):
     sign_in(home / ".claude", WORK_ID)
     argv = [*ADD[:-1], "personal"]
     assert main(argv) == 1
@@ -733,7 +735,8 @@ def test_add_refuses_a_login_known_under_another_label(store, work, home, capsys
     assert set(store.accounts()) == {work.name}
     assert store.identity_label(Tool.CLAUDE, WORK_ID) is Label.WORK
     # The command it names works as printed.
-    command = error[error.index("cerberus account label") :].split()[1:]
+    command = error[error.index("cerberus account label") :]
+    command = command.split(",")[0].replace("LABEL", "personal").split()[1:]
     assert main([word.strip("`.") for word in command]) == 0
     assert main(argv) == 0
 
@@ -841,13 +844,106 @@ def test_second_agy_account_is_refused(store, home, capsys):
 # account label
 
 
-def test_label_changes_the_account_and_its_login(store, work):
+@pytest.fixture
+def agreed(monkeypatch):
+    """What was asked about, all answered yes."""
+    questions = []
+
+    def confirm(lines, **options):
+        assert options.get("default", False) is False
+        questions.append("\n".join(lines))
+        return True
+
+    monkeypatch.setattr(account_commands, "confirm", confirm)
+    return questions
+
+
+def labels(store):
+    """Of every login and account."""
+    logins = {
+        (tool, login): store.identity_label(tool, login)
+        for tool in Tool
+        for login in store.identities(tool)
+    }
+    return logins, {a.name: a.label for a in store.accounts().values()}
+
+
+@pytest.mark.parametrize(
+    "target", [["claude-home"], ["--identity", f"claude:{WORK_ID}"]]
+)
+def test_relabelling_a_labelled_login_is_asked_about(
+    store, work, personal, target, monkeypatch, capsys
+):
+    sign_in(personal.home, WORK_ID)
+    before = labels(store)
+    argv = ["account", "label", *target, "personal"]
+
+    assert main(argv) == 1  # there is no terminal
+    output = capsys.readouterr().out
+    assert "login aaaaaaaa: work becomes personal" in output
+    assert "account claude-work: work becomes personal" in output
+    assert "account claude-home" not in output  # it is personal already
+    assert "terminal" in output and WORK_ID not in output
+    assert labels(store) == before
+
+    monkeypatch.setattr(account_commands, "confirm", lambda lines: False)
+    assert main(argv) == 1
+    assert "Nothing was changed" in one_error_line(capsys)
+    assert labels(store) == before
+
+
+def test_relabelling_after_a_yes(store, work, personal, agreed):
+    sign_in(personal.home, WORK_ID)
+    assert main(["account", "label", "claude-home", "personal"]) == 0
+    assert len(agreed) == 1
+    assert store.identity_label(Tool.CLAUDE, WORK_ID) is Label.PERSONAL
+    assert store.accounts()["claude-work"].label is Label.PERSONAL
+
+
+def test_labelling_another_account_too_is_asked_about(store, home, agreed):
+    for name in ("one", "two"):
+        add(store, name, label=Label.UNKNOWN, home=home / f".claude-{name}")
+        sign_in(home / f".claude-{name}", NEW_ID)
+        store.save_account(replace(store.accounts()[name], identity=NEW_ID))
+    assert main(["account", "label", "one", "work"]) == 0
+    [question] = agreed
+    assert "account two: unknown becomes work" in question
+
+
+def test_labelling_that_changes_nothing_else_is_not_asked_about(
+    store, work, personal, agreed
+):
+    assert main(["account", "label", "claude-work", "work"]) == 0
+    sign_in(personal.home, NEW_ID)
+    assert main(["account", "label", "claude-home", "work"]) == 0
+    assert agreed == []
+
+
+@pytest.mark.parametrize("change", ["login", "label"])
+def test_a_yes_covers_only_what_was_asked_about(
+    store, work, personal, monkeypatch, capsys, change
+):
+    def confirm(lines):
+        if change == "login":
+            sign_in(work.home, NEW_ID)
+        else:
+            store.save_account(replace(personal, identity=WORK_ID, label=Label.WORK))
+        return True
+
+    monkeypatch.setattr(account_commands, "confirm", confirm)
+    assert main(["account", "label", "claude-work", "personal"]) == 1
+    assert "changed meanwhile" in one_error_line(capsys)
+    assert store.identity_label(Tool.CLAUDE, WORK_ID) is Label.WORK
+    assert store.accounts()["claude-work"].label is Label.WORK
+
+
+def test_label_changes_the_account_and_its_login(agreed, store, work):
     assert main(["account", "label", work.name, "personal"]) == 0
     assert store.accounts()[work.name].label is Label.PERSONAL
     assert store.identity_label(Tool.CLAUDE, WORK_ID) is Label.PERSONAL
 
 
-def test_label_reaches_every_account_of_that_login(store, work, home):
+def test_label_reaches_every_account_of_that_login(agreed, store, work, home):
     add(store, "twin", identity=WORK_ID, home=home / ".claude-twin")
     add(store, "codex", Tool.CODEX, identity=WORK_ID, home=home / ".codex")
     assert main(["account", "label", work.name, "personal"]) == 0
@@ -867,7 +963,9 @@ def test_label_is_refused_when_the_login_cannot_be_read(store, work, capsys):
     assert store.identity_label(Tool.CLAUDE, WORK_ID) is Label.WORK
 
 
-def test_label_of_an_agy_account_covers_its_conversations(store, home, work, capsys):
+def test_label_of_an_agy_account_covers_its_conversations(
+    agreed, store, home, work, capsys
+):
     add(store, "agy", Tool.AGY, home=home / ".gemini" / "antigravity-cli")
     assert main(["account", "label", "agy", "personal"]) == 0
     assert store.accounts()["agy"].label is Label.PERSONAL
@@ -877,7 +975,9 @@ def test_label_of_an_agy_account_covers_its_conversations(store, home, work, cap
     assert "agy" not in capsys.readouterr().out
 
 
-def test_failed_login_label_leaves_the_account_alone(store, work, monkeypatch, capsys):
+def test_failed_login_label_leaves_the_account_alone(
+    agreed, store, work, monkeypatch, capsys
+):
     sign_in(work.home, NEW_ID)
     fail_writing(monkeypatch, "identities.json")
     assert main(["account", "label", work.name, "personal"]) == 1
@@ -889,7 +989,7 @@ def test_failed_login_label_leaves_the_account_alone(store, work, monkeypatch, c
     "target", [["claude-work"], ["--identity", "claude:" + WORK_ID]]
 )
 def test_failed_account_write_says_what_changed(
-    store, work, monkeypatch, capsys, target
+    agreed, store, work, monkeypatch, capsys, target
 ):
     fail_writing(monkeypatch, "accounts.json")
     assert main(["account", "label", *target, "personal"]) == 1
@@ -917,7 +1017,9 @@ def test_label_of_a_missing_account_is_an_error(work, capsys):
 
 
 @pytest.mark.parametrize("given", [WORK_ID, WORK_ID[:8]])
-def test_label_by_identity_updates_its_accounts(store, work, personal, given, capsys):
+def test_label_by_identity_updates_its_accounts(
+    agreed, store, work, personal, given, capsys
+):
     argv = ["account", "label", "--identity", f"claude:{given}", "personal"]
     assert main(argv) == 0
     assert store.identity_label(Tool.CLAUDE, WORK_ID) is Label.PERSONAL
@@ -943,7 +1045,7 @@ def test_ambiguous_short_identity_is_refused(store, capsys):
     assert store.identity_label(Tool.CLAUDE, "aaaaaaaa-1") is Label.WORK
 
 
-def test_an_exact_identity_wins_over_longer_ones(store):
+def test_an_exact_identity_wins_over_longer_ones(agreed, store):
     store.set_identity_label(Tool.CLAUDE, "aaaaaaaa", Label.WORK)
     store.set_identity_label(Tool.CLAUDE, "aaaaaaaa-2", Label.WORK)
     argv = ["account", "label", "--identity", "claude:aaaaaaaa", "personal"]

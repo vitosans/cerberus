@@ -11,14 +11,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from cerberus.account_commands import (
-    LABEL_TO_CHOOSE,
-    label_command,
-    sign_in_command,
-)
 from cerberus.adapters import adapter_for
 from cerberus.adapters.agy import has_transcripts
 from cerberus.adapters.codex import session_creators
+from cerberus.labels import (
+    ID_SHOWN,
+    LABEL_TO_CHOOSE,
+    label_advice,
+    sign_in_command,
+)
 from cerberus.launch import ToolMissing
 from cerberus.migrate_files import short
 from cerberus.migrate_texts import count_text
@@ -28,7 +29,6 @@ from cerberus.store import Store
 
 _TRIES = 5  # sessions read before the format counts as changed
 _SETTLED = 10.0  # seconds without a change after which a session is whole
-_ID_SHOWN = 8
 _ID_MOST_SHOWN = 16  # where logins start alike
 OTHERS = 0o077  # permissions of anyone but the owner
 _LOGIN_FILES = {
@@ -108,7 +108,9 @@ def _signed_in(ask: Callable[[], Login]) -> Login | None:
     return found if found.signed_in else None
 
 
-def identity(account: Account, ask: Callable[[], Login]) -> Check | list[Check]:
+def identity(
+    account: Account, ask: Callable[[], Login], store: Store
+) -> Check | list[Check]:
     """Nothing if nobody is signed in."""
     if account.tool is Tool.AGY:
         detail = "cannot verify: agy does not say who is signed in"
@@ -122,11 +124,11 @@ def identity(account: Account, ask: Callable[[], Login]) -> Check | list[Check]:
             f"again, not with an API key: {sign_in_command(account)}"
         )
     elif account.identity is None:
-        detail = f"not recorded yet. Record it: {label_command(account)}"
+        detail = f"not recorded yet. {label_advice(account, found.identity, store)}"
     elif found.identity != account.identity:
         detail = (
-            "a different login than the recorded one. If that is right: "
-            f"{label_command(account)}"
+            "a different login than the recorded one. "
+            f"{label_advice(account, found.identity, store)}"
         )
     else:
         return Check("identity", "ok", "the recorded login")
@@ -135,22 +137,22 @@ def identity(account: Account, ask: Callable[[], Login]) -> Check | list[Check]:
 
 def label(account: Account, ask: Callable[[], Login], store: Store) -> Check:
     """Of the login, or without one that can be read, of the recorded one."""
-    if account.label is Label.UNKNOWN:
-        detail = f"the account has no label. Set it: {label_command(account)}"
-        return Check("label", "warn", detail)
     found = _signed_in(ask)
     login = (found and found.identity) or account.identity
+    if account.label is Label.UNKNOWN:
+        detail = f"the account has no label. {label_advice(account, login, store)}"
+        return Check("label", "warn", detail)
     if login is None:
         whose = " for its folder" if account.tool is Tool.AGY else ""
         return Check("label", "ok", f"{account.label}{whose}")
     known = store.identity_label(account.tool, login)
     if known is Label.UNKNOWN:
-        detail = f"this login has no label. Set it: {label_command(account)}"
+        detail = f"this login has no label. {label_advice(account, login, store)}"
         return Check("label", "warn", detail)
     if known is not account.label:
         detail = (
-            f"this login is labelled {known}, but the account {account.label}. "
-            f"To make both {account.label}: {label_command(account)}"
+            f"the account is {account.label}, but this login is not. "
+            f"{label_advice(account, login, store)}"
         )
         return Check("label", "warn", detail)
     return Check("label", "ok", str(known))
@@ -212,11 +214,11 @@ def sessions(account: Account, index: SessionIndex) -> Check:
 
 def _unlabelled(account: Account, identity: str, count: int, others: set[str]) -> Check:
     """others are the logins that --identity could take for this one."""
-    lengths = range(_ID_SHOWN, _ID_MOST_SHOWN + 1)
+    lengths = range(ID_SHOWN, _ID_MOST_SHOWN + 1)
     starts = (identity[:length] for length in lengths)
     start = next((s for s in starts if not any(o.startswith(s) for o in others)), None)
     text = (
-        f"login {start or identity[:_ID_SHOWN]} started "
+        f"login {start or identity[:ID_SHOWN]} started "
         f"{count_text(count, 'past session')} but has no label"
     )
     if start:

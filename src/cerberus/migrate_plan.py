@@ -5,9 +5,9 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from cerberus.account_commands import sign_in_command
 from cerberus.adapters import adapter_for
 from cerberus.adapters.claude import prompt_history_ids, untyped_session
+from cerberus.labels import LABEL_TO_CHOOSE, sign_in_command
 from cerberus.migrate_files import Entry, Kind, MigrationError, Tree, scan
 from cerberus.migrate_places import link_path
 from cerberus.migrate_registry import personal_changes, personal_roots, plugins_folder
@@ -70,14 +70,15 @@ def _check_account(account: Account, label: Label) -> None:
     if account.label is not label:
         raise MigrationError(
             f"account {account.name} should be labelled {label}, not "
-            f"{account.label}. Use: cerberus account label {account.name} {label}"
+            f"{account.label}. If it is the right account: "
+            f"cerberus account label {account.name} {LABEL_TO_CHOOSE}"
         )
     identity = adapter_for(Tool.CLAUDE).identity(account)
     if not identity or identity != account.identity:
         raise MigrationError(
             f"the login of {account.name} is not readable or not the recorded "
-            f"one. Sign in: {sign_in_command(account)}, then use: "
-            f"cerberus account label {account.name} {label}"
+            f"one. Sign in: {sign_in_command(account)}. More about "
+            "it: cerberus doctor"
         )
 
 
