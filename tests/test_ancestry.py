@@ -2,11 +2,12 @@
 
 import json
 import os
-import time
+from collections import Counter
 
 import pytest
 from fakes import not_root, write_records
 
+from cerberus import ancestry, sessions
 from cerberus.adapters.base import Transcript
 from cerberus.models import Account, Label, Tool
 from cerberus.sessions import SessionIndex
@@ -147,7 +148,7 @@ def test_a_link_to_itself_is_ignored(index, personal):
     "named_by, expected",
     [
         ((), Label.UNKNOWN),
-        (("personal",), Label.PERSONAL),
+        (("personal",), Label.UNKNOWN),
         (("work",), Label.WORK),
         (("personal", "work"), Label.WORK),
     ],
@@ -160,6 +161,18 @@ def test_a_parent_without_a_file_goes_by_the_histories(
         history(account, *(["gone"] if account.name in named_by else []))
 
     assert label(index, personal) is expected
+
+
+def test_a_deleted_parent_does_not_make_a_child_personal(index, store, work, personal):
+    put(personal, "child", "acct-p", parents=["mid"])
+    mid = put(personal, "mid", "acct-p", parents=["origin"])
+    put(work, "origin", "acct-w")
+    history(personal, "child", "mid")
+    assert label(index, personal) is Label.WORK
+
+    mid.unlink()
+
+    assert label(SessionIndex(store), personal) is Label.UNKNOWN
 
 
 def test_a_parent_only_on_the_other_account_is_found(index, work, personal):
@@ -222,6 +235,42 @@ def test_an_unlistable_folder_does_not_hide_the_others(index, work, personal, lo
     assert label(index, personal) is Label.WORK
 
 
+@pytest.mark.parametrize("name", ["", "projects", "projects/-gone"])
+def test_a_folder_behind_a_dangling_link_is_unknown(index, work, personal, home, name):
+    put(personal, "child", "acct-p", parents=["parent"])
+    put(personal, "parent", "acct-p")
+    place = work.home / name
+    place.parent.mkdir(parents=True, exist_ok=True)
+    place.symlink_to(home / "not-mounted")
+
+    assert evidence(index, personal) == {Label.PERSONAL, Label.UNKNOWN}
+
+
+@pytest.mark.parametrize("folder", [".claude-work", ".claude-work/nothing"])
+def test_an_account_without_projects_adds_nothing(index, personal, home, folder):
+    put(personal, "child", "acct-p", parents=["parent"])
+    put(personal, "parent", "acct-p")
+    (home / folder).mkdir(parents=True)
+
+    assert label(index, personal) is Label.PERSONAL
+
+
+@not_root
+def test_a_link_into_a_locked_folder_does_not_hide_the_others(
+    index, work, personal, home, locked
+):
+    put(personal, "child", "acct-p", "never-seen", parents=["parent"])
+    put(personal, "second", "acct-p", parents=["other"])
+    put(work, "parent", "acct-w")
+    put(work, "other", "acct-p")
+    (home / "locked/inside").mkdir(parents=True)
+    (work.home / "projects/-link").symlink_to(home / "locked/inside")
+    locked(home / "locked")
+
+    assert label(index, personal) is Label.WORK
+    assert evidence(index, personal, "second") == {Label.PERSONAL, Label.UNKNOWN}
+
+
 def test_a_broken_link_for_a_parent_is_unknown(index, personal):
     path = put(personal, "child", "acct-p", parents=["parent"])
     path.with_name("parent.jsonl").symlink_to("nothing")
@@ -269,6 +318,47 @@ def test_a_parent_that_is_not_listed_is_read_once(index, work, personal, opened)
     assert opened.count("parent") == 1
 
 
+def test_a_parent_that_is_not_listed_is_cached(index, store, work, personal, opened):
+    put(personal, "child", "acct-p", parents=["parent"])
+    path = put(work, "parent", "acct-p", typed=False)
+    assert label(index, personal) is Label.PERSONAL
+    index.save()
+    opened.clear()
+
+    assert label(SessionIndex(store), personal) is Label.PERSONAL
+    assert opened == []
+
+    put(work, "parent", "acct-w")
+    os.utime(path, (1, 1))
+    assert label(SessionIndex(store), personal) is Label.WORK
+
+
+def test_a_cached_parent_that_is_gone_is_pruned(index, store, home, work, personal):
+    put(personal, "child", "acct-p", parents=["parent"])
+    path = put(work, "parent", "acct-p")
+    label(index, personal)
+    index.save()
+
+    def cached():
+        return str(path) in json.loads((home / CACHE).read_text())["entries"]
+
+    SessionIndex(store).list(personal)
+    assert cached()
+    path.unlink()
+    SessionIndex(store).list(work)
+    assert not cached()
+
+
+def test_nothing_is_saved_if_no_parent_was_read(index, personal, monkeypatch):
+    put(personal, "child", "acct-p", parents=["parent"])
+    put(personal, "parent", "acct-p")
+    index.list(personal)
+    monkeypatch.setattr("cerberus.sessions.write_private", None)
+
+    assert label(index, personal) is Label.PERSONAL
+    index.save()
+
+
 def test_evidence_does_not_need_a_listing_first(index, store, personal, opened):
     put(personal, "child", "acct-p", parents=["parent"])
     put(personal, "parent", "acct-w")
@@ -294,19 +384,42 @@ def test_a_cache_without_parents_is_read_again(index, store, home, personal, ope
     assert sorted(opened) == ["child", "parent"]
 
 
-def test_many_cached_sessions_are_labelled_quickly(index, store, work, personal):
-    for number in range(2250):
-        parents = [f"s{number // 2}", f"s{number - 1}"] if number > 850 else []
-        name = f"s{number}"
-        put(personal, name, "acct-p", parents=parents, project=f"-p{number % 40}")
+def test_labelling_many_cached_sessions_looks_at_each_thing_once(
+    index, store, work, personal, opened, monkeypatch
+):
+    """Counted rather than timed, so that a busy machine does not fail it."""
+    for number in range(300):
+        parents = [f"s{number // 2}", f"s{number - 1}"] if number > 100 else []
+        put(
+            personal, f"s{number}", "acct-p", parents=parents, project=f"-p{number % 9}"
+        )
+    put(work, "elsewhere", "acct-w")
     index.list(personal)
-    start = time.perf_counter()
+    opened.clear()
+    calls = Counter()
 
+    def count(place, name):
+        real = getattr(place, name)
+
+        def counting(*args, **kwargs):
+            calls[name] += 1
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(place, name, counting)
+
+    count(sessions, "_load")
+    count(sessions, "write_private")
+    count(sessions, "prompt_history_ids")
+    count(ancestry, "transcripts_by_id")
+    count(ancestry.Ancestry, "_look_at")
     fresh = SessionIndex(store)
     labels = {fresh.label(s, personal) for s in fresh.list(personal)}
 
     assert labels == {Label.PERSONAL}
-    assert time.perf_counter() - start < 3  # far more than it takes
+    assert opened == []
+    assert calls["_load"] == 1 and calls["write_private"] == 0
+    assert calls["prompt_history_ids"] == calls["transcripts_by_id"] == 2  # accounts
+    assert calls["_look_at"] <= 300
 
 
 def test_a_changed_parent_is_read_again(index, store, personal):

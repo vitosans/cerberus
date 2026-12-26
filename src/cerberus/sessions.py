@@ -13,7 +13,6 @@ from cerberus.adapters.claude import (
     prompt_history_ids,
     read_transcript,
     shares_folder_name,
-    untyped_session,
 )
 from cerberus.ancestry import Ancestry
 from cerberus.models import Account, Label, Session, Tool
@@ -184,12 +183,13 @@ class SessionIndex:
         self._store = store
         self._cache_file = store.state_folder / "sessions.json"
         self._cache: dict[str, _Entry] | None = None
+        self._unsaved = False
         self._histories: dict[Path, frozenset[str] | None] = {}
         self._ancestry = Ancestry(
             self._claude_accounts,
             self._read_any_path,
             lambda session: content_label(self._claude_evidence(session)),
-            lambda name: content_label(self._history_labels(name)),
+            lambda name: Label.WORK in self._history_labels(name),
         )
 
     def _claude_accounts(self) -> list[Account]:
@@ -225,9 +225,9 @@ class SessionIndex:
         if cwd is None:
             for name in _gone(entries, account):
                 del entries[name]
-        if entries != cached:
-            self._save(entries)
+        self._unsaved = self._unsaved or entries != cached
         self._cache = entries
+        self.save()
         return sorted(sessions, key=lambda session: session.updated, reverse=True)
 
     def read_any(self, path: Path) -> Session:
@@ -239,11 +239,15 @@ class SessionIndex:
 
     def _read_any_path(self, paths: Sequence[Path]) -> Session:
         """read_any for a file that the cache can hold under any of its paths."""
+        entries, key = self._entries(), _key(paths[0], None)
         for path in paths:
-            entry = self._entries().get(str(path))
-            if entry and entry.session and entry.key == _key(path, None):
+            entry = entries.get(str(path))
+            if entry and entry.session and entry.key == key:
                 return entry.session
-        return untyped_session(paths[0])
+        entry = _read_entry(Tool.CLAUDE, paths[0], None, key)
+        entries[str(paths[0])] = entry
+        self._unsaved = True
+        return entry.session
 
     def try_newest(self, account: Account, tries: int, settled: float) -> Tried:
         """Read the newest sessions, without the cache, until one can be read.
@@ -277,8 +281,15 @@ class SessionIndex:
             tried += 1
         return Tried(len(found), tried, untyped, False)
 
-    def _save(self, entries: dict[str, _Entry]) -> None:
-        raw = {name: _entry_to_json(entry) for name, entry in entries.items()}
+    def save(self) -> None:
+        """Keep what was read for the next run. list does this by itself.
+
+        evidence and label do not, as each save writes the whole cache.
+        """
+        if not self._unsaved:
+            return
+        self._unsaved = False
+        raw = {name: _entry_to_json(entry) for name, entry in self._entries().items()}
         try:
             write_private(self._cache_file, {"version": _CACHE_VERSION, "entries": raw})
         except StoreError:

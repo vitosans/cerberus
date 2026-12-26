@@ -93,17 +93,16 @@ def _choose_parts(plan: Plan, work: Account, base: Manifest | None) -> _Choice:
 def _choose_from_work(plan: Plan, work: Account) -> list[Session]:
     """Of the sessions started from work ones: all, some or none."""
     count = len(plan.from_work)
-    if not count:
-        return []
-    if _ask(texts.from_work_text(count), f"Copy all {count} to {work.name}?"):
-        return list(plan.from_work)
-    if not _ask("Choose one by one?"):
-        return []
+    if count > 1:
+        if _ask(texts.from_work_text(count), f"Copy all {count} to {work.name}?"):
+            return list(plan.from_work)
+        if not _ask("Choose one by one?"):
+            return []
     return [
         session
         for session in plan.from_work
         if _ask(
-            f"Started from a work session: {texts.describe(plan, session)}",
+            f"{texts.FROM_WORK}: {texts.describe(plan, session)}",
             f"Copy this session to {work.name}?",
         )
     ]
@@ -383,20 +382,18 @@ def _archives(session: Copied, moves: list[tuple[Path, Path]], what: str) -> boo
 def _archived_from_work(waiting_now: _Moves) -> list[Copied]:
     """Of the sessions started from work ones: all, some or none."""
     group = [session for session in waiting_now if session.from_work]
-    if not group:
-        return []
-    if _ask(
-        "",
-        texts.from_work_text(len(group)),
-        *(f"  {texts.describe_copied(session)}" for session in group),
-        *texts.archive_block([move for s in group for move in waiting_now[s]]),
-        f"Move the originals of all {len(group)}?",
-    ):
-        return group
-    if not _ask("Choose one by one?"):
-        return []
-    what = "Started from a work session"
-    return [s for s in group if _archives(s, waiting_now[s], what)]
+    if len(group) > 1:
+        if _ask(
+            "",
+            texts.from_work_text(len(group)),
+            *(f"  {texts.describe_copied(session)}" for session in group),
+            *texts.archive_block([move for s in group for move in waiting_now[s]]),
+            f"Move the originals of all {len(group)}?",
+        ):
+            return group
+        if not _ask("Choose one by one?"):
+            return []
+    return [s for s in group if _archives(s, waiting_now[s], texts.FROM_WORK)]
 
 
 def _choose_archived(waiting_now: _Moves) -> _Moves:

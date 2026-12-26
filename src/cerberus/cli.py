@@ -97,6 +97,7 @@ def _continue(args: argparse.Namespace, store: Store) -> int:
         return _start(account, args, cwd, store, seen)
     # After recognise, which can give the login its label.
     content = index.label(session, account)
+    index.save()
     return _start(account, args, cwd, store, seen, resume=session, content=content)
 
 

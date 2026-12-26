@@ -305,30 +305,44 @@ def _part(record: dict) -> Part | None:
     return Part.OTHER if kind in _BESIDE_MESSAGES else None
 
 
-def _project_folders(account: Account) -> list[Path]:
-    projects = folder_entries(account.home / "projects")
-    return [Path(entry.path) for entry in projects if entry.is_dir()]
+def _transcripts(entries: Iterable[os.DirEntry]) -> list[Path]:
+    return [Path(entry.path) for entry in entries if entry.name.endswith(".jsonl")]
 
 
-def _transcripts(project: Path) -> list[Path]:
-    return [
-        Path(entry.path)
-        for entry in folder_entries(project)
-        if entry.name.endswith(".jsonl")
-    ]
+def _listed(folder: Path) -> list[os.DirEntry]:
+    """What is in the folder. Raises OSError if it is not there."""
+    with os.scandir(folder) as entries:
+        return list(entries)
+
+
+def _is_dangling(path: Path) -> bool:
+    """Whether a missing path is so because a link on the way leads nowhere."""
+    return any(p.is_symlink() and not p.exists() for p in (path, *path.parents))
+
+
+def _in_project(entry: os.DirEntry) -> list[Path]:
+    """The transcripts in an entry of projects. Raises OSError if unknown."""
+    if entry.is_dir():
+        return _transcripts(_listed(Path(entry.path)))
+    if _is_dangling(Path(entry.path)):
+        raise FileNotFoundError(entry.path)
+    return []
 
 
 def transcripts_by_id(account: Account) -> tuple[dict[str, list[Path]], bool]:
-    """The account's session files, and whether every folder could be listed."""
+    """The account's session files, and whether that is certainly all of them."""
     found: dict[str, list[Path]] = {}
+    projects = account.home / "projects"
     try:
-        folders = _project_folders(account)
+        entries = _listed(projects)
+    except FileNotFoundError:
+        return found, not _is_dangling(projects)
     except OSError:
         return found, False
     complete = True
-    for folder in folders:
+    for entry in entries:
         try:
-            paths = _transcripts(folder)
+            paths = _in_project(entry)
         except OSError:
             complete = False
             continue
@@ -388,11 +402,14 @@ class ClaudeAdapter:
 
     def sessions(self, account: Account, cwd: Path | None) -> Iterable[Path]:
         """Raises OSError if a folder is there but cannot be listed."""
+        projects = account.home / "projects"
         if cwd is None:
-            folders = _project_folders(account)
+            folders = [Path(e.path) for e in folder_entries(projects) if e.is_dir()]
         else:
-            folders = [account.home / "projects" / project_dir_name(cwd)]
-        return [path for folder in folders for path in _transcripts(folder)]
+            folders = [projects / project_dir_name(cwd)]
+        return [
+            path for folder in folders for path in _transcripts(folder_entries(folder))
+        ]
 
     def read_session(self, path: Path) -> Session | None:
         """None if nobody typed anything in it. Raises OSError if unreadable."""

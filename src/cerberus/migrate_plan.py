@@ -303,6 +303,7 @@ def _plan_projects(
     sessions = _sort(index, personal, walked.transcripts, found)
     _check_histories((personal, work), found)
     _check_loose(index, personal, walked, found)
+    index.save()
     _add_leftovers(walked, found)
     for session in sessions.all:
         _add_session(session, walked.parts.get(session.path, ()), found)

@@ -36,6 +36,7 @@ from cerberus.output import one_line
 COMMAND = "cerberus migrate claude"
 _NAMES = {"projects": "history", "plugins": "plugins"}
 _ANSWERED = "Once you have answered, whether yes or no:"
+FROM_WORK = "Started from a work session, though it ran on the personal login"
 _KEPT = "history stays separate, as originals were archived"
 Block = tuple[str, ...]
 
@@ -80,11 +81,7 @@ def describe_copied(session: Copied) -> str:
 
 
 def from_work_text(count: int) -> str:
-    if count == 1:
-        return (
-            "1 session was started from a work session, though it ran on the "
-            "personal login."
-        )
+    """For more than one. FROM_WORK is for each by itself."""
     return (
         f"{count} sessions were started from work sessions, though they ran on the "
         "personal login."

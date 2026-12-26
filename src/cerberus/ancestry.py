@@ -21,8 +21,8 @@ class Ancestry:
     """Finds ancestors in the folders of all the accounts, each once.
 
     read gives the session in a file, which can have several paths, and raises
-    OSError if it is unreadable. own labels a session by its own evidence, and
-    named labels an ID by the prompt histories alone.
+    OSError if it is unreadable. own labels a session by its own evidence.
+    prompted_at_work says whether a prompt history labels an ID as work.
     """
 
     def __init__(
@@ -30,10 +30,11 @@ class Ancestry:
         accounts: Callable[[], Iterable[Account]],
         read: Callable[[Sequence[Path]], Session],
         own: Callable[[Session], Label],
-        named: Callable[[str], Label],
+        prompted_at_work: Callable[[str], bool],
     ):
         self._accounts = accounts
-        self._read, self._own, self._named = read, own, named
+        self._read, self._own = read, own
+        self._prompted_at_work = prompted_at_work
         self._files: dict[str, list[Path]] | None = None  # by ID, once needed
         self._complete = True  # whether every folder could be listed
         self._known: dict[str, _Ancestor] = {}
@@ -64,17 +65,21 @@ class Ancestry:
         files = self._files_of(name)
         labels = set() if self._complete else {Label.UNKNOWN}
         if not files:
-            labels.add(self._named(name))
+            labels.add(self._without_file(name))
         parents: dict[str, None] = {}
         for paths in files:
             try:
                 session = self._read(paths)
             except OSError:
-                labels |= {Label.UNKNOWN, self._named(name)}
+                labels |= {Label.UNKNOWN, self._without_file(name)}
                 continue
             labels.add(self._own(session))
             parents |= dict.fromkeys(session.parents)
         return _Ancestor(frozenset(labels), tuple(parents))
+
+    def _without_file(self, name: str) -> Label:
+        """Never PERSONAL: its own parents, owners and marker are not known."""
+        return Label.WORK if self._prompted_at_work(name) else Label.UNKNOWN
 
     def _files_of(self, name: str) -> list[list[Path]]:
         """The paths of each file with this ID. Accounts can share a folder."""

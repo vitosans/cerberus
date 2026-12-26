@@ -93,6 +93,16 @@ def test_plan_groups_personal_sessions_started_from_work(world):
     assert ids(plan.copy) == ["w1", "work"]
 
 
+def test_planning_keeps_the_parents_it_read_for_the_next_run(world):
+    third = replace(world.work, name="third", home=world.home / ".claude-3")
+    world.store.save_account(third)
+    path = world.session("far", "w", account=third)
+    world.session("c1", "p", parents=["far"])
+    assert ids(world.plan().from_work) == ["c1"]
+    cache = json.loads((world.state / "sessions.json").read_text())
+    assert str(path) in cache["entries"]
+
+
 def test_an_untyped_session_started_from_work_is_in_the_group(world):
     write_records(
         world.original("s1"),

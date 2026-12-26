@@ -205,10 +205,26 @@ def test_without_such_sessions_the_group_is_not_asked_about(world, run):
     assert "started from work sessions, though" not in output.lower()
 
 
-def test_one_session_started_from_work_is_named_in_the_singular(world, run):
-    world.session("c1", "p", parents=["w1"])
-    output = run(answers=["y", "", "", "y", "", "", "y"])[1]
-    assert "1 session was started from a work session" in output
+@pytest.mark.parametrize("answer", ["y", ""])
+def test_one_session_started_from_work_is_one_question(world, run, answer):
+    world.session("c1", "p", title="Only child", parents=["w1"])
+    output = run(answers=["y", "", "", answer, "", "", "y"])[1]
+    asked = "Started from a work session, though it ran on the personal login"
+    assert output.count(asked) == 1
+    assert "Only child" in output.split(asked)[1]
+    assert "Copy all" not in output and "one by one?" not in output
+    assert world.copy("c1").exists() == (answer == "y")
+
+
+@pytest.mark.parametrize("answer", ["y", ""])
+def test_one_session_started_from_work_is_archived_by_one_question(world, run, answer):
+    world.session("c1", "p", title="Only child", parents=["w1"])
+    world.apply("c1")
+    final = ["y"] if answer else []
+    output = run("--archive", answers=["", answer, *final])[1]
+    assert "Move this original too?" in output
+    assert "of all 1" not in output and "one by one?" not in output
+    assert world.original("c1").exists() == (answer == "")
 
 
 @pytest.mark.parametrize(
