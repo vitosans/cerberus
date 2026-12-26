@@ -6,7 +6,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from cerberus.adapters import adapter_for
-from cerberus.adapters.claude import prompt_history_ids, untyped_session
+from cerberus.adapters.claude import prompt_history_ids
 from cerberus.labels import LABEL_TO_CHOOSE, sign_in_command
 from cerberus.migrate_files import Entry, Kind, MigrationError, Tree, scan
 from cerberus.migrate_places import link_path
@@ -26,6 +26,8 @@ class Plan:
     ask: tuple[Session, ...]  # work, but not only
     memory: tuple[Path, ...]  # of the projects these sessions are in
     bytes_needed: int  # for what is copied whatever is answered
+    # The personal login ran them, but they were started from work sessions.
+    from_work: tuple[Session, ...] = ()
     unknown: tuple[Session, ...] = ()  # nothing says work, but it could be
     blocked: dict[str, tuple[str, ...]] = field(default_factory=dict)  # why, by item
     notes: tuple[str, ...] = ()  # what is left out
@@ -151,15 +153,19 @@ class _Found:
 class _Sorted:
     copy: list[Session] = field(default_factory=list)
     ask: list[Session] = field(default_factory=list)
+    from_work: list[Session] = field(default_factory=list)
     unknown: list[Session] = field(default_factory=list)
 
     @property
     def all(self) -> tuple[Session, ...]:
-        return (*self.copy, *self.ask, *self.unknown)
+        return (*self.copy, *self.ask, *self.from_work, *self.unknown)
 
 
 def _untyped(
-    paths: Iterable[Path], listed: Sequence[Session], found: _Found
+    index: SessionIndex,
+    paths: Iterable[Path],
+    listed: Sequence[Session],
+    found: _Found,
 ) -> list[Session]:
     """The sessions nobody typed in, which the index leaves out."""
     known = {session.path for session in listed}
@@ -168,7 +174,7 @@ def _untyped(
         if path in known:
             continue
         try:
-            sessions.append(untyped_session(path))
+            sessions.append(index.read_any(path))
         except OSError as error:
             found.problems.append(f"cannot read {path}: {error.strerror}")
     return sessions
@@ -188,12 +194,15 @@ def _sort(
 ) -> _Sorted:
     """Every session but the plainly personal ones."""
     listed = index.list(personal)
-    untyped = _untyped(paths, listed, found)
+    untyped = _untyped(index, paths, listed, found)
     result, left = _Sorted(), 0
     for session in (*listed, *untyped):
         evidence = set(index.evidence(session, personal))
-        if evidence == {Label.WORK}:
+        own = set(index.own_evidence(session, personal))
+        if own == evidence == {Label.WORK}:
             result.copy.append(session)
+        elif Label.WORK in evidence and own == {Label.PERSONAL}:
+            result.from_work.append(session)
         elif Label.WORK in evidence:
             result.ask.append(session)
         elif evidence != {Label.PERSONAL}:
@@ -211,13 +220,14 @@ def _sort(
 def _holds_work(
     index: SessionIndex, personal: Account, path: Path, projects: Path
 ) -> bool:
-    """Whether a transcript or any folder it is in names work. Raises OSError."""
-    session = untyped_session(path)
-    ids = (session.id, *path.relative_to(projects).parts[:-1])
-    return any(
-        Label.WORK in index.evidence(replace(session, id=name), personal)
-        for name in ids
-    )
+    """Whether a transcript or any folder it is in names work. Raises OSError.
+
+    A folder can bear the ID of the session that the transcript belongs to.
+    """
+    session = index.read_any(path)
+    folders = path.relative_to(projects).parts[:-1]
+    belonging = replace(session, parents=(*session.parents, *folders))
+    return Label.WORK in index.evidence(belonging, personal)
 
 
 def _check_loose(
@@ -365,6 +375,7 @@ def make_plan(
         ask=tuple(sessions.ask),
         memory=memory,
         bytes_needed=sum(tree_size(trees[path]) for path in certain),
+        from_work=tuple(sessions.from_work),
         unknown=tuple(sessions.unknown),
         blocked={
             "projects": tuple(dict.fromkeys(history.problems)),

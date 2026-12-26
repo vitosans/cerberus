@@ -77,6 +77,72 @@ def test_plan_finds_work_sessions_nobody_typed_in(world):
     assert any("1 session file" in n and "personal" in n for n in plan.notes)
 
 
+def test_plan_groups_personal_sessions_started_from_work(world):
+    world.session("c1", "p", parents=["w1"])
+    world.session("c2", "p", parents=["c1"])
+    world.session("both", "p", parents=["w1", "gone"])
+    world.session("plain", "p", parents=["p1"])
+    world.session("lost", "p", parents=["gone"])
+    world.session("nobody", parents=["w1"])
+    world.session("mixed", "p", "w", parents=["w1"])
+    world.session("work", "w", parents=["w1", "p1"])
+    plan = world.plan()
+    assert ids(plan.from_work) == ["both", "c1", "c2"]
+    assert ids(plan.ask) == ["m1", "mixed", "nobody"]
+    assert ids(plan.unknown) == ["lost", "u1"]
+    assert ids(plan.copy) == ["w1", "work"]
+
+
+def test_an_untyped_session_started_from_work_is_in_the_group(world):
+    write_records(
+        world.original("s1"),
+        {"type": "session-owner", "accountUuid": "p"},
+        {"type": "derived-from", "sessions": [{"id": "w1"}]},
+    )
+    plan = world.plan()
+    assert ids(plan.from_work) == ["s1"]
+    assert not noted(plan, "without a typed message")
+
+
+def test_the_group_brings_its_memory_and_size_but_is_not_certain(world):
+    before = world.plan().bytes_needed
+    world.session("c1", "p", parents=["w1"], project="-other")
+    memory = world.put(world.projects / "-other/memory/MEMORY.md", "x").parent
+    plan = world.plan()
+    assert memory in plan.memory
+    assert plan.size(plan.from_work[0]) == plan.from_work[0].size
+    assert plan.bytes_needed == before
+
+
+def test_a_session_of_the_group_is_copied_only_if_chosen(world):
+    world.session("c1", "p", parents=["w1"])
+    world.session("c2", "p", parents=["w1"])
+    manifest = world.apply("c1")
+    copied = {session.id: session for session in manifest.copied}
+    assert sorted(copied) == ["c1", "w1"]
+    assert (copied["c1"].asked, copied["c1"].from_work) == (True, True)
+    assert copied["c1"].content == "work"
+    assert not copied["w1"].from_work
+    assert not world.copy("c2").exists() and world.original("c2").exists()
+
+
+def test_a_change_to_a_session_of_the_group_is_noticed(world):
+    world.session("c1", "p", parents=["w1"])
+    plan = world.plan()
+    world.original("c1").write_text("more")
+    with pytest.raises(MigrationError, match="c1.jsonl"):
+        world.apply("c1", plan=plan)
+
+
+def test_a_manifest_from_before_the_group_can_be_used(world):
+    world.apply()
+    data = world.saved()
+    for session in data["sessions"]:
+        del session["from_work"]
+    world.manifest.write_text(json.dumps(data))
+    assert not load(world.state).copied[0].from_work
+
+
 # Every entry of projects/
 
 
@@ -97,6 +163,27 @@ def test_transcripts_in_odd_places_are_a_problem_if_they_hold_work(world, place)
     assert noted(plan, "odd-p")
     with pytest.raises(MigrationError, match="odd-w"):
         world.apply(plan=plan)
+
+
+def test_a_loose_transcript_started_from_work_is_a_problem(world):
+    for name, parent in (("odd-w", "w1"), ("odd-p", "p1")):
+        write_records(
+            world.projects / f"{name}.jsonl",
+            {"type": "session-owner", "accountUuid": "p"},
+            {"type": "derived-from", "sessions": [{"id": parent}]},
+        )
+    plan = world.plan()
+    assert any("odd-w" in problem for problem in plan.problems)
+    assert noted(plan, "odd-p")
+
+
+def test_a_loose_transcript_of_a_session_started_from_work_is_a_problem(world):
+    world.session("c1", "p", parents=["w1"])
+    write_records(
+        world.projects / "-other/c1/subagents/a.jsonl",
+        {"type": "session-owner", "accountUuid": "p"},
+    )
+    assert any("a.jsonl" in problem for problem in world.plan().problems)
 
 
 @not_root
@@ -996,6 +1083,9 @@ def damage(**changes):
         damage(sessions=[{"id": "../../x"}]),
         damage(sessions=[SESSION | {"id": "../../x"}]),
         damage(sessions=[SESSION | {"id": "never-copied"}]),
+        lambda data: json.dumps(
+            {**data, "sessions": [data["sessions"][0] | {"from_work": "yes"}]}
+        ),
         damage(work="relative"),
         damage(links={}),
         damage(done=["skills"]),

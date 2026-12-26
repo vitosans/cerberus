@@ -79,6 +79,18 @@ def describe_copied(session: Copied) -> str:
     return f"{when(session.updated)}  {project}  {one_line(session.title)}"
 
 
+def from_work_text(count: int) -> str:
+    if count == 1:
+        return (
+            "1 session was started from a work session, though it ran on the "
+            "personal login."
+        )
+    return (
+        f"{count} sessions were started from work sessions, though they ran on the "
+        "personal login."
+    )
+
+
 def memory_text(plan: Plan, memory: Path) -> str:
     files = count_text(file_count(plan.trees[memory]), "file")
     return f"{path_text(memory)} ({files})"
@@ -97,6 +109,9 @@ def _history_lines(plan: Plan) -> Block:
     return (
         *_sessions(plan, "Work, copied", plan.copy),
         *_sessions(plan, "Mixed evidence, asked one by one", plan.ask),
+        *_sessions(
+            plan, "Started from work sessions, asked about together", plan.from_work
+        ),
         *_sessions(plan, "Unknown, left on personal unless you choose", plan.unknown),
         "",
         f"Project memory, asked if a session there is copied: {len(plan.memory)}",

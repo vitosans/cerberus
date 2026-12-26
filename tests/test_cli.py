@@ -388,6 +388,18 @@ def test_continue_with_an_unknown_owner_asks(personal, folder, started, asked):
     assert len(asked) == 1 and "Could not tell" in asked[0]
 
 
+def test_continue_asks_about_a_session_started_from_a_work_session(
+    work, personal, folder, started, asked
+):
+    parents = {"type": "derived-from", "sessions": [{"id": "parent"}]}
+    path = claude_session(personal, folder, "s1", HOME_ID)
+    with open(path, "a") as file:
+        file.write(json.dumps(parents) + "\n")
+    claude_session(work, folder.parent, "parent", WORK_ID)
+    assert main(["continue", personal.name]) == 0
+    assert len(asked) == 1 and "work → personal" in asked[0]
+
+
 def test_continue_labels_agy_sessions_by_the_account(store, folder, home, started):
     agy = home / ".gemini" / "antigravity-cli"
     add(store, "agy", Tool.AGY, Label.PERSONAL, home=agy)

@@ -3,17 +3,24 @@
 import json
 import os
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 from cerberus.adapters import adapter_for
 from cerberus.adapters.agy import AgyAdapter, Conversation, remove_stale_copies
-from cerberus.adapters.claude import prompt_history_ids, shares_folder_name
+from cerberus.adapters.claude import (
+    prompt_history_ids,
+    read_transcript,
+    shares_folder_name,
+    untyped_session,
+)
+from cerberus.ancestry import Ancestry
 from cerberus.models import Account, Label, Session, Tool
 from cerberus.policy import content_label
 from cerberus.store import Store, StoreError, write_private
 
-_CACHE_VERSION = 2
+_CACHE_VERSION = 3
 _MOST_LOOKED_AT = 25  # files, by try_newest
 
 
@@ -30,6 +37,7 @@ class _Key:
 class _Entry:
     key: _Key
     session: Session | None
+    typed: bool = True  # if not, it is only of use as an ancestor or to migrate
 
 
 def _entry_to_json(entry: _Entry) -> dict:
@@ -38,6 +46,7 @@ def _entry_to_json(entry: _Entry) -> dict:
         "size": key.size,
         "mtime_ns": key.mtime_ns,
         "modified": key.modified,
+        "typed": entry.typed,
         "session": session
         and {
             "id": session.id,
@@ -48,20 +57,24 @@ def _entry_to_json(entry: _Entry) -> dict:
             "size": session.size,
             "owners": list(session.owners),
             "marker": session.marker and session.marker.value,
+            "parents": list(session.parents),
         },
     }
 
 
+def _are_texts(value: object) -> bool:
+    return isinstance(value, list) and all(isinstance(each, str) for each in value)
+
+
 def _valid_session(raw: dict) -> bool:
-    owners = raw["owners"]
     return (
         isinstance(raw["id"], str)
         and isinstance(raw["title"], str)
         and isinstance(raw["cwd"], str | None)
         and isinstance(raw["updated"], int | float)
         and isinstance(raw["size"], int)
-        and isinstance(owners, list)
-        and all(isinstance(owner, str) for owner in owners)
+        and _are_texts(raw["owners"])
+        and _are_texts(raw["parents"])
     )
 
 
@@ -78,16 +91,20 @@ def _session_from_json(path: str, raw: dict) -> Session:
         size=raw["size"],
         owners=tuple(raw["owners"]),
         marker=None if raw["marker"] is None else Label(raw["marker"]),
+        parents=tuple(raw["parents"]),
     )
 
 
 def _entry_from_json(path: str, raw: dict) -> _Entry | None:
     """None if the entry cannot be used, so that its file is read again."""
     try:
-        session = raw["session"]
+        session, typed = raw["session"], raw["typed"]
+        if not isinstance(typed, bool):
+            return None
         return _Entry(
             _Key(raw["size"], raw["mtime_ns"], raw["modified"]),
             None if session is None else _session_from_json(path, session),
+            typed,
         )
     except (KeyError, TypeError, ValueError):
         return None
@@ -137,6 +154,12 @@ def _read(tool: Tool, path: Path, row: Conversation | None) -> Session | None:
     return adapter.read_session(path)
 
 
+def _read_entry(tool: Tool, path: Path, row: Conversation | None, key: _Key) -> _Entry:
+    if tool is Tool.CLAUDE:
+        return _Entry(key, *read_transcript(path))
+    return _Entry(key, _read(tool, path, row))
+
+
 def _is_elsewhere(session: Session, cwd: Path | None) -> bool:
     """Whether it is only listed because its folder's name collides with cwd's."""
     if cwd is None or session.tool is not Tool.CLAUDE:
@@ -162,13 +185,28 @@ class SessionIndex:
         self._cache_file = store.state_folder / "sessions.json"
         self._cache: dict[str, _Entry] | None = None
         self._histories: dict[Path, frozenset[str] | None] = {}
+        self._ancestry = Ancestry(
+            self._claude_accounts,
+            self._read_any_path,
+            lambda session: content_label(self._claude_evidence(session)),
+            lambda name: content_label(self._history_labels(name)),
+        )
+
+    def _claude_accounts(self) -> list[Account]:
+        accounts = self._store.accounts().values()
+        return [account for account in accounts if account.tool is Tool.CLAUDE]
+
+    def _entries(self) -> dict[str, _Entry]:
+        if self._cache is None:
+            self._cache = _load(self._cache_file)
+        return self._cache
 
     def list(self, account: Account, cwd: Path | None = None) -> list[Session]:
         """Newest first. Raises OSError if the account's folder is unreadable."""
         if account.tool is Tool.AGY:
             remove_stale_copies()
         files = _files(account, cwd)
-        cached = _load(self._cache_file) if self._cache is None else self._cache
+        cached = self._entries()
         entries = dict(cached)
         sessions = []
         for path, row in files.items():
@@ -176,13 +214,14 @@ class SessionIndex:
                 key = _key(path, row)
                 entry = entries.get(str(path))
                 if entry is None or entry.key != key:
-                    entry = _Entry(key, _read(account.tool, path, row))
+                    entry = _read_entry(account.tool, path, row, key)
             except OSError:
                 continue  # not cached, so it is tried again next time
             if row is None or row.updated is not None:
                 entries[str(path)] = entry
-            if entry.session and not _is_elsewhere(entry.session, cwd):
-                sessions.append(entry.session)
+            session = entry.session if entry.typed else None
+            if session and not _is_elsewhere(session, cwd):
+                sessions.append(session)
         if cwd is None:
             for name in _gone(entries, account):
                 del entries[name]
@@ -190,6 +229,21 @@ class SessionIndex:
             self._save(entries)
         self._cache = entries
         return sorted(sessions, key=lambda session: session.updated, reverse=True)
+
+    def read_any(self, path: Path) -> Session:
+        """The session in a Claude file, even if nobody typed in it.
+
+        Raises OSError if unreadable.
+        """
+        return self._read_any_path([path])
+
+    def _read_any_path(self, paths: Sequence[Path]) -> Session:
+        """read_any for a file that the cache can hold under any of its paths."""
+        for path in paths:
+            entry = self._entries().get(str(path))
+            if entry and entry.session and entry.key == _key(path, None):
+                return entry.session
+        return untyped_session(paths[0])
 
     def try_newest(self, account: Account, tries: int, settled: float) -> Tried:
         """Read the newest sessions, without the cache, until one can be read.
@@ -241,30 +295,45 @@ class SessionIndex:
             self._histories[account.home] = found
         return self._histories[account.home]
 
-    def _history_labels(self, session: Session) -> tuple[Label, ...]:
+    def _history_labels(self, session_id: str) -> tuple[Label, ...]:
         labels = []
-        for account in self._store.accounts().values():
-            if account.tool is not Tool.CLAUDE:
-                continue
+        for account in self._claude_accounts():
             history = self._history(account)
             if history is None:
                 labels.append(Label.UNKNOWN)
-            elif session.id in history:
+            elif session_id in history:
                 labels.append(account.label)
         return tuple(labels)
 
-    def evidence(self, session: Session, account: Account) -> tuple[Label, ...]:
-        """Everything that says whose content it is. Its folder says nothing."""
+    def _transcript_evidence(self, session: Session) -> tuple[Label, ...]:
+        """What the file itself says: its owners and its marker."""
         owners = tuple(
             # An empty ID is an owner record that names nobody.
             self._store.identity_label(session.tool, owner) if owner else Label.UNKNOWN
             for owner in session.owners
         )
-        claude = session.tool is Tool.CLAUDE
-        histories = self._history_labels(session) if claude else ()
-        marker = (session.marker,) if session.marker else ()
+        return (*owners, session.marker) if session.marker else owners
+
+    def _claude_evidence(self, session: Session) -> tuple[Label, ...]:
+        histories = self._history_labels(session.id)
+        return (*self._transcript_evidence(session), *histories)
+
+    def own_evidence(self, session: Session, account: Account) -> tuple[Label, ...]:
+        """What says whose content it is, apart from the sessions it came from.
+
+        Its folder says nothing, except for agy.
+        """
+        if session.tool is Tool.CLAUDE:
+            return self._claude_evidence(session)
         folder = (account.label,) if session.tool is Tool.AGY else ()
-        return (*owners, *histories, *marker, *folder)
+        return (*self._transcript_evidence(session), *folder)
+
+    def evidence(self, session: Session, account: Account) -> tuple[Label, ...]:
+        """Everything that says whose content it is."""
+        own = self.own_evidence(session, account)
+        if session.tool is not Tool.CLAUDE:
+            return own
+        return (*own, *self._ancestry.evidence(session))
 
     def label(self, session: Session, account: Account) -> Label:
         return content_label(self.evidence(session, account))

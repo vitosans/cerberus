@@ -126,7 +126,7 @@ def _job(
     parts = (*items, "plugins") if lists else items
     if problems := [text for part in parts for text in plan.blocked.get(part, ())]:
         raise MigrationError("; ".join(dict.fromkeys(problems)))
-    offered = (*plan.copy, *plan.ask, *plan.unknown)
+    offered = (*plan.copy, *plan.ask, *plan.from_work, *plan.unknown)
     if (
         any(session not in offered for session in chosen)
         or not set(memory) <= set(plan.memory)
@@ -210,6 +210,7 @@ def _copied(session: Session, plan: Plan) -> Copied:
         title=session.title,
         updated=session.updated,
         names=tuple(path.name for path in plan.sources(session)),
+        from_work=session in plan.from_work,
     )
 
 

@@ -229,7 +229,11 @@ def _usage_windows(output: bytes) -> tuple[Window, ...]:
 
 class _ClaudeTranscript(Transcript):
     owner_tag = b'"session-owner"'
+    parent_tag = b'"derived-from"'
     user_tag = b'"user"'
+
+    def _is_evidence(self, line: bytes) -> bool:
+        return self.parent_tag in line or super()._is_evidence(line)
 
     def wants(self, line: bytes) -> bool:
         return b'"ai-title"' in line or (self.cwd is None and b'"cwd"' in line)
@@ -240,29 +244,50 @@ class _ClaudeTranscript(Transcript):
         kind = record.get("type")
         if kind == "session-owner":
             self.add_owner(record.get("accountUuid"))
+        elif kind == "derived-from":
+            self._add_parents(record.get("sessions"))
         elif kind == "ai-title":
             if title := text_value(record.get("aiTitle")):
                 self.title = title_line(title) or self.title
         elif kind == "user":
             self.first.take(_content(record), _user_text(record))
 
+    def _add_parents(self, sessions: object) -> None:
+        """Damage counts as an owner record that names nobody."""
+        if not isinstance(sessions, list):
+            self.add_owner(None)
+            return
+        for entry in sessions:
+            found = text_value(entry.get("id")) if isinstance(entry, dict) else None
+            if found:
+                self.parents[found] = None
+            else:
+                self.add_owner(None)
 
-def untyped_session(path: Path) -> Session:
-    """A session file as read_session gives it, but even if nobody typed in it.
 
-    It can still name its owner. The title says that nobody typed. Raises
-    OSError if unreadable.
+def read_transcript(path: Path) -> tuple[Session, bool]:
+    """The session in a file, and whether anybody typed in it.
+
+    If not, it can still name its owner, and the title says that nobody typed.
+    Raises OSError if unreadable.
     """
     transcript = _ClaudeTranscript()
     transcript.read(path)
-    if transcript.first.text is None:
+    typed = transcript.first.text is not None
+    if not typed:
         transcript.first.text = _UNTYPED
         transcript.title = f"{_UNTYPED} {transcript.title}".rstrip()
-    return transcript.session(Tool.CLAUDE, path, path.stem)
+    return transcript.session(Tool.CLAUDE, path, path.stem), typed
+
+
+def untyped_session(path: Path) -> Session:
+    """A session file as read_session gives it, but even if nobody typed in it."""
+    return read_transcript(path)[0]
 
 
 _BESIDE_MESSAGES = (
     "session-owner",
+    "derived-from",
     "ai-title",
     "summary",
     "system",
@@ -278,6 +303,38 @@ def _part(record: dict) -> Part | None:
     if kind == "assistant":
         return Part.ANSWER
     return Part.OTHER if kind in _BESIDE_MESSAGES else None
+
+
+def _project_folders(account: Account) -> list[Path]:
+    projects = folder_entries(account.home / "projects")
+    return [Path(entry.path) for entry in projects if entry.is_dir()]
+
+
+def _transcripts(project: Path) -> list[Path]:
+    return [
+        Path(entry.path)
+        for entry in folder_entries(project)
+        if entry.name.endswith(".jsonl")
+    ]
+
+
+def transcripts_by_id(account: Account) -> tuple[dict[str, list[Path]], bool]:
+    """The account's session files, and whether every folder could be listed."""
+    found: dict[str, list[Path]] = {}
+    try:
+        folders = _project_folders(account)
+    except OSError:
+        return found, False
+    complete = True
+    for folder in folders:
+        try:
+            paths = _transcripts(folder)
+        except OSError:
+            complete = False
+            continue
+        for path in paths:
+            found.setdefault(path.stem, []).append(path)
+    return found, complete
 
 
 class ClaudeAdapter:
@@ -331,23 +388,16 @@ class ClaudeAdapter:
 
     def sessions(self, account: Account, cwd: Path | None) -> Iterable[Path]:
         """Raises OSError if a folder is there but cannot be listed."""
-        projects = account.home / "projects"
         if cwd is None:
-            folders = [Path(e.path) for e in folder_entries(projects) if e.is_dir()]
+            folders = _project_folders(account)
         else:
-            folders = [projects / project_dir_name(cwd)]
-        return [
-            Path(entry.path)
-            for folder in folders
-            for entry in folder_entries(folder)
-            if entry.name.endswith(".jsonl")
-        ]
+            folders = [account.home / "projects" / project_dir_name(cwd)]
+        return [path for folder in folders for path in _transcripts(folder)]
 
     def read_session(self, path: Path) -> Session | None:
         """None if nobody typed anything in it. Raises OSError if unreadable."""
-        transcript = _ClaudeTranscript()
-        transcript.read(path)
-        return transcript.session(self.tool, path, path.stem)
+        session, typed = read_transcript(path)
+        return session if typed else None
 
     def is_untyped(self, path: Path) -> bool:
         return only_untyped(path, _part)

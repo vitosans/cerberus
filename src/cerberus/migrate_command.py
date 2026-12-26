@@ -90,8 +90,27 @@ def _choose_parts(plan: Plan, work: Account, base: Manifest | None) -> _Choice:
     return _Choice(tuple(items), lists)
 
 
+def _choose_from_work(plan: Plan, work: Account) -> list[Session]:
+    """Of the sessions started from work ones: all, some or none."""
+    count = len(plan.from_work)
+    if not count:
+        return []
+    if _ask(texts.from_work_text(count), f"Copy all {count} to {work.name}?"):
+        return list(plan.from_work)
+    if not _ask("Choose one by one?"):
+        return []
+    return [
+        session
+        for session in plan.from_work
+        if _ask(
+            f"Started from a work session: {texts.describe(plan, session)}",
+            f"Copy this session to {work.name}?",
+        )
+    ]
+
+
 def _choose_sessions(plan: Plan, work: Account) -> tuple[Session, ...]:
-    """The mixed and unknown sessions to copy too."""
+    """The sessions to copy too, of those that are not plainly work."""
     question = f"Copy this session to {work.name}?"
     chosen = [
         session
@@ -100,6 +119,7 @@ def _choose_sessions(plan: Plan, work: Account) -> tuple[Session, ...]:
             f"Mixed work and other evidence: {texts.describe(plan, session)}", question
         )
     ]
+    chosen += _choose_from_work(plan, work)
     count = len(plan.unknown)
     if count and not _ask(
         f"{count_text(count, 'session')} listed as unknown could be work or not.",
@@ -351,8 +371,36 @@ def _undo(store: Store) -> int:
     return 0
 
 
+def _archives(session: Copied, moves: list[tuple[Path, Path]], what: str) -> bool:
+    return _ask(
+        "",
+        f"{what}: {texts.describe_copied(session)}",
+        *texts.archive_block(moves),
+        "Move this original too?",
+    )
+
+
+def _archived_from_work(waiting_now: _Moves) -> list[Copied]:
+    """Of the sessions started from work ones: all, some or none."""
+    group = [session for session in waiting_now if session.from_work]
+    if not group:
+        return []
+    if _ask(
+        "",
+        texts.from_work_text(len(group)),
+        *(f"  {texts.describe_copied(session)}" for session in group),
+        *texts.archive_block([move for s in group for move in waiting_now[s]]),
+        f"Move the originals of all {len(group)}?",
+    ):
+        return group
+    if not _ask("Choose one by one?"):
+        return []
+    what = "Started from a work session"
+    return [s for s in group if _archives(s, waiting_now[s], what)]
+
+
 def _choose_archived(waiting_now: _Moves) -> _Moves:
-    """All plain work at once, and every other session by itself."""
+    """Plain work at once, what was started from work too, and the rest singly."""
     plain = [session for session in waiting_now if not session.asked]
     chosen = []
     if plain and _ask(
@@ -361,16 +409,13 @@ def _choose_archived(waiting_now: _Moves) -> _Moves:
         f"Move the originals of {count_text(len(plain), 'work session')}?",
     ):
         chosen += plain
+    chosen += _archived_from_work(waiting_now)
     chosen += [
         session
         for session, moves in waiting_now.items()
         if session.asked
-        and _ask(
-            "",
-            f"Not plainly work: {texts.describe_copied(session)}",
-            *texts.archive_block(moves),
-            "Move this original too?",
-        )
+        and not session.from_work
+        and _archives(session, moves, "Not plainly work")
     ]
     return {session: waiting_now[session] for session in chosen}
 

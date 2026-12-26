@@ -21,9 +21,8 @@ from fakes import (
 
 from cerberus import sessions
 from cerberus.adapters import adapter_for, agy
-from cerberus.adapters.agy import AgyAdapter
-from cerberus.adapters.claude import ClaudeAdapter, project_dir_name
-from cerberus.adapters.codex import CodexAdapter
+from cerberus.adapters.base import Transcript
+from cerberus.adapters.claude import project_dir_name
 from cerberus.models import Account, Label, Tool
 from cerberus.sessions import SessionIndex
 
@@ -98,15 +97,15 @@ def _share_projects(accounts):
 
 @pytest.fixture
 def reads(monkeypatch):
-    """The paths given to read_session."""
+    """The paths of the transcripts that are read, each time."""
     paths = []
-    for adapter in (ClaudeAdapter, CodexAdapter, AgyAdapter):
+    real = Transcript.read
 
-        def counting(self, path, *args, real=adapter.read_session):
-            paths.append(path)
-            return real(self, path, *args)
+    def counting(self, path):
+        paths.append(path)
+        return real(self, path)
 
-        monkeypatch.setattr(adapter, "read_session", counting)
+    monkeypatch.setattr(Transcript, "read", counting)
     return paths
 
 
@@ -440,11 +439,17 @@ def _damage(change):
         lambda text: "[" * 100_000,
         _damage(lambda data, entry: data.update(version=0)),
         _damage(lambda data, entry: data.update(version=1)),
+        _damage(lambda data, entry: data.update(version=2)),
         _damage(lambda data, entry: data.pop("version")),
         _damage(lambda data, entry: entry.pop("session")),
         _damage(lambda data, entry: entry["session"].pop("owners")),
         _damage(lambda data, entry: entry["session"].update(owners="acct-p")),
         _damage(lambda data, entry: entry["session"].update(owners=[3])),
+        _damage(lambda data, entry: entry["session"].pop("parents")),
+        _damage(lambda data, entry: entry["session"].update(parents="s2")),
+        _damage(lambda data, entry: entry["session"].update(parents=[3])),
+        _damage(lambda data, entry: entry.pop("typed")),
+        _damage(lambda data, entry: entry.update(typed="yes")),
         _damage(lambda data, entry: entry["session"].update(marker="other")),
         _damage(lambda data, entry: entry["session"].update(tool="other")),
         _damage(lambda data, entry: entry["session"].update(updated="x")),

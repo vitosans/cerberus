@@ -235,6 +235,59 @@ def test_owner_record_that_names_nobody_is_kept(adapter, tmp_path, record):
     assert adapter.read_session(path).owners == ("acct-a", "")
 
 
+def _derived(*sessions, own="s"):
+    return {"type": "derived-from", "v": 1, "sessionId": own, "sessions": sessions}
+
+
+def test_parents_are_unique_in_order_and_without_itself(adapter, tmp_path):
+    path = _write(
+        tmp_path / "s.jsonl",
+        _derived({"id": "b", "via": "subprocess"}, {"id": "s", "via": "compact"}),
+        _user("Hi"),
+        _derived({"id": "a", "via": "fork", "started": "2026"}, {"id": "b"}),
+        _derived({"id": "c", "via": "never seen"}),
+        _derived(),
+    )
+    session = adapter.read_session(path)
+
+    assert session.parents == ("b", "a", "c")
+    assert session.owners == ()
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        {"type": "derived-from"},
+        {"type": "derived-from", "sessions": {"id": "b"}},
+        _derived("b"),
+        _derived({"via": "fork"}),
+        _derived({"id": ""}),
+        _derived({"id": 5}),
+        '{"type":"derived-from","v":1,"sess',
+    ],
+)
+def test_a_damaged_parent_record_is_an_unknown_owner(adapter, tmp_path, record):
+    good = _derived({"id": "a"})
+    path = _write(tmp_path / "s.jsonl", _user("Hi"), good, record)
+    session = adapter.read_session(path)
+
+    assert (session.owners, session.parents) == (("",), ("a",))
+
+
+def test_the_good_part_of_a_damaged_parent_record_counts(adapter, tmp_path):
+    path = _write(tmp_path / "s.jsonl", _user("Hi"), _derived({}, {"id": "a"}))
+    session = adapter.read_session(path)
+
+    assert (session.owners, session.parents) == (("",), ("a",))
+
+
+def test_a_parent_record_is_a_known_one(adapter, tmp_path):
+    path = _write(tmp_path / "s.jsonl", _derived({"id": "a"}))
+
+    assert adapter.read_session(path) is None
+    assert adapter.is_untyped(path)
+
+
 def test_unparsable_user_line_counts_until_something_is_typed(adapter, tmp_path):
     cut = json.dumps(_user(WORK))[:-5]
     before = _write(tmp_path / "before.jsonl", cut, _user(PERSONAL))

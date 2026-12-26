@@ -33,6 +33,7 @@ class Copied:
     title: str
     updated: float
     names: tuple[str, ...]  # in the project folder, the transcript first
+    from_work: bool = False  # only the sessions it was started from say work
 
     @property
     def key(self) -> str:
@@ -152,6 +153,7 @@ def _copied(raw: dict, hashes: dict[str, str]) -> Copied:
     session = Copied(**{**raw, "names": tuple(raw["names"])})
     _require(_is_plain(session.id) and _is_plain(session.project))
     _require(isinstance(session.asked, bool) and isinstance(session.title, str))
+    _require(isinstance(session.from_work, bool))
     _require(isinstance(session.updated, int | float))
     _require(session.content in [label.value for label in Label])
     _require(all(map(_is_plain, session.names)))

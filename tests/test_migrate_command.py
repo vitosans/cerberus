@@ -9,7 +9,16 @@ import sys
 
 import pytest
 from fakes import not_root
-from migration import PROJECT, contents, everything, key, no_claude, tree_hash, world
+from migration import (
+    OLD,
+    PROJECT,
+    contents,
+    everything,
+    key,
+    no_claude,
+    tree_hash,
+    world,
+)
 
 from cerberus import (
     migrate,
@@ -145,6 +154,91 @@ def test_confirmed_mixed_session_is_logged_as_a_crossing(world, run):
     assert (world.work_projects / PROJECT / "memory/MEMORY.md").exists()
     run()
     assert len(crossings(world)) == 2
+
+
+@pytest.fixture
+def children(world):
+    """Two sessions of the personal login that were started from a work one."""
+    first = world.session("c1", "p", title="First child", parents=["w1"])
+    os.utime(first, (OLD + 1, OLD + 1))  # so that it is asked about first
+    world.session("c2", "p", title="Second child", parents=["c1"])
+
+
+@pytest.mark.parametrize(
+    "answers, copied",
+    [
+        (["y"], {"c1", "c2"}),
+        (["", ""], set()),
+        (["n", "y", "", ""], set()),
+        (["n", "y", "y", "n"], {"c1"}),
+    ],
+)
+def test_sessions_started_from_work_are_asked_about_together(
+    world, run, children, answers, copied
+):
+    said = []
+    code, output = run(
+        answers=["y", "", "", *answers, "", "", "y"],
+        asked=lambda left, output: said.append(output.getvalue()),
+    )
+    assert code == 0
+    size = sum(world.original(name).stat().st_size for name in ("c1", "c2"))
+    assert f"asked about together: 2 sessions, {size} bytes" in said[0]
+    assert "First child" in said[0] and "Second child" in said[0]
+    assert "2 sessions were started from work sessions" in output
+    assert "personal login" in output
+    assert "Copy all 2 to claude-work?" in output
+    assert ("Choose one by one?" in output) == (answers != ["y"])
+    ids = {session.id for session in load(world.state).copied}
+    assert ids == {"w1"} | copied
+    assert f"({len(copied)} of them not plainly work)" in output
+    assert {entry["session"] for entry in crossings(world)} == copied
+    assert {entry["source"] for entry in crossings(world)} <= {"work"}
+    for name in ("c1", "c2"):
+        assert world.copy(name).exists() == (name in copied)
+        assert world.store.has_consent(name, world.work) == (name in copied)
+        assert world.original(name).exists()
+
+
+def test_without_such_sessions_the_group_is_not_asked_about(world, run):
+    output = run(answers=SAFE)[1]
+    assert "started from work sessions, though" not in output.lower()
+
+
+def test_one_session_started_from_work_is_named_in_the_singular(world, run):
+    world.session("c1", "p", parents=["w1"])
+    output = run(answers=["y", "", "", "y", "", "", "y"])[1]
+    assert "1 session was started from a work session" in output
+
+
+@pytest.mark.parametrize(
+    "answers, moved",
+    [
+        (["y"], {"c1", "c2"}),
+        (["", ""], set()),
+        (["n", "y", "", "y"], {"c2"}),
+    ],
+)
+def test_the_group_is_archived_together_or_one_by_one(
+    world, run, children, answers, moved
+):
+    world.apply("c1", "c2", "m1")
+    files = client_files(world)
+    said = []
+    final = ["y"] if moved else []
+    code, _ = run(
+        "--archive",
+        answers=["", *answers, "", *final],
+        asked=lambda left, output: said.append(output.getvalue()),
+    )
+    assert code == 0
+    for text in ("First child", "~/.claude/projects/-repo/c2.jsonl"):
+        assert text in said[1]
+    assert "Move the originals of all 2?" in said[1]
+    for name in ("c1", "c2"):
+        assert world.original(name).exists() == (name not in moved)
+    assert world.original("m1").exists()
+    assert_all_named(world, files, said[-1])
 
 
 def test_a_failed_apply_logs_no_crossing(world, run, monkeypatch):

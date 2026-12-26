@@ -38,6 +38,7 @@ class Session:
     size: int
     owners: tuple[str, ...] = ()
     marker: Label | None = None
+    parents: tuple[str, ...] = ()  # sessions its content came from. Claude only
 
 
 @dataclass(frozen=True)

@@ -164,12 +164,15 @@ class World:
     def put_json(self, path: Path, data: dict) -> Path:
         return self.put(path, json.dumps(data, indent=2, ensure_ascii=False))
 
-    def session(self, name, *owners, title="Hi", project=PROJECT, account=None):
+    def session(
+        self, name, *owners, title="Hi", project=PROJECT, account=None, parents=()
+    ):
         folder = (account or self.personal).home / "projects" / project
         path = write_records(
             folder / f"{name}.jsonl",
             {"type": "user", "cwd": "/repo", "message": {"content": title}},
             *({"type": "session-owner", "accountUuid": owner} for owner in owners),
+            *({"type": "derived-from", "sessions": [{"id": p}]} for p in parents),
         )
         path.chmod(0o600)
         os.utime(path, (OLD, OLD))
@@ -204,7 +207,9 @@ class World:
 
     def apply(self, *names, memory=False, plan=None, **options):
         plan = plan or self.plan()
-        chosen = [s for s in (*plan.ask, *plan.unknown) if s.id in names]
+        chosen = [
+            s for s in (*plan.ask, *plan.from_work, *plan.unknown) if s.id in names
+        ]
         memories = plan.memory if memory else ()
         return apply(
             plan, chosen, memories, self.personal, self.work, self.state, **options

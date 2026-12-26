@@ -150,6 +150,7 @@ class Transcript:
         self.title = ""
         self.cwd: Path | None = None
         self.owners: dict[str, None] = {}  # an ordered set
+        self.parents: dict[str, None] = {}  # too
         self.size = 0
         self.modified = 0.0
 
@@ -198,6 +199,7 @@ class Transcript:
             size=self.size,
             owners=tuple(self.owners),
             marker=self.first.marker,
+            parents=tuple(name for name in self.parents if name != session_id),
         )
 
 
