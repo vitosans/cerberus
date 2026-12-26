@@ -20,3 +20,17 @@ def account(home):
     return Account(
         "claude-work", Tool.CLAUDE, Label.WORK, home / ".claude-work", identity="id-1"
     )
+
+
+@pytest.fixture
+def locked():
+    """Take all permissions from a path until the test ends."""
+    paths = []
+
+    def lock(path):
+        paths.append((path, path.stat().st_mode))
+        path.chmod(0)
+
+    yield lock
+    for path, mode in reversed(paths):
+        path.chmod(mode)

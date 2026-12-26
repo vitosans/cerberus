@@ -8,11 +8,12 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from fakes import fake_tool
+from fakes import fake_tool, not_root
+from fakes import write_records as _write
 
-from cerberus.adapters import adapter_for, build_env, claude
+from cerberus.adapters import adapter_for, base, build_env, claude
+from cerberus.adapters.base import BRIEF_MARKER
 from cerberus.adapters.claude import (
-    BRIEF_MARKER,
     ClaudeAdapter,
     project_dir_name,
     prompt_history_ids,
@@ -24,7 +25,6 @@ from cerberus.models import Account, Label, Tool
 DATA = Path(__file__).parent / "data" / "claude"
 STAT = Path("/proc/self/stat")
 needs_proc = pytest.mark.skipif(not STAT.exists(), reason="no /proc")
-not_root = pytest.mark.skipif(os.geteuid() == 0, reason="root ignores permissions")
 
 
 @pytest.fixture
@@ -35,13 +35,6 @@ def adapter():
 @pytest.fixture
 def personal(home):
     return Account("claude", Tool.CLAUDE, Label.PERSONAL, home / ".claude")
-
-
-def _write(path: Path, *records) -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    lines = [r if isinstance(r, str) else json.dumps(r) for r in records]
-    path.write_text("".join(f"{line}\n" for line in lines), encoding="utf-8")
-    return path
 
 
 def _user(content, **extra):
@@ -150,7 +143,7 @@ def test_signed_in_is_false_on_timeout(adapter, account, monkeypatch):
         seen.update(kwargs)
         raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
 
-    monkeypatch.setattr(claude.subprocess, "run", slow)
+    monkeypatch.setattr(base.subprocess, "run", slow)
 
     assert adapter.signed_in(account) is False
     assert seen["timeout"] == 10
@@ -278,7 +271,7 @@ def test_irrelevant_lines_are_not_parsed(adapter, tmp_path, monkeypatch):
         parsed.append(line)
         return real(line, *args, **kwargs)
 
-    monkeypatch.setattr(claude.json, "loads", counting)
+    monkeypatch.setattr(base.json, "loads", counting)
 
     session = adapter.read_session(path)
 
@@ -374,20 +367,6 @@ def test_never_opens_credentials(adapter, account, home, monkeypatch):
     assert running(account) == [os.getpid()]
     assert opened
     assert str(credentials) not in opened
-
-
-@pytest.fixture
-def locked():
-    """Take all permissions from a path until the test ends."""
-    paths = []
-
-    def lock(path):
-        paths.append((path, path.stat().st_mode))
-        path.chmod(0)
-
-    yield lock
-    for path, mode in reversed(paths):
-        path.chmod(mode)
 
 
 def _start_time():
@@ -511,3 +490,28 @@ def test_quoted_personal_marker_does_not_label_a_session(adapter, tmp_path):
     path = _write(tmp_path / "s.jsonl", _user(f"Why is this here?\n{marker}"))
 
     assert adapter.read_session(path).marker is None
+
+
+WORK = "<!-- cerberus-brief id=b1 label=work -->"
+PERSONAL = "<!-- cerberus-brief id=b2 label=personal -->"
+UNKNOWN = "<!-- cerberus-brief id=b3 label=unknown -->"
+
+
+@pytest.mark.parametrize(
+    ("before", "typed", "expected"),
+    [
+        (_user(f"<div>\n{WORK}"), PERSONAL, Label.WORK),
+        (_user(f"<div>\n{UNKNOWN}"), PERSONAL, Label.UNKNOWN),
+        (_user(WORK, isMeta=True), PERSONAL, Label.WORK),
+        (_user([{"type": "tool_result", "content": WORK}]), "Hi", Label.WORK),
+        (_user(f"<div>\n{UNKNOWN}"), WORK, Label.WORK),
+        (_user(PERSONAL, isMeta=True), "Hi", None),
+        (_user(f"<div>\n{PERSONAL}"), "Hi", None),
+    ],
+)
+def test_markers_before_the_first_typed_message(
+    adapter, tmp_path, before, typed, expected
+):
+    path = _write(tmp_path / "s.jsonl", before, _user(f"{typed}\nGo on"))
+
+    assert adapter.read_session(path).marker is expected

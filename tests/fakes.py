@@ -1,10 +1,68 @@
 """Stand-ins for the real tools: an adapter and an executable."""
 
 import json
+import os
+import sqlite3
 import sys
+from contextlib import closing
 from pathlib import Path
 
+import pytest
+
 from cerberus.models import Tool
+
+not_root = pytest.mark.skipif(os.geteuid() == 0, reason="root ignores permissions")
+
+
+def write_records(path: Path, *records) -> Path:
+    """Write one JSON record per line. Strings are written as they are."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lines = [r if isinstance(r, str) else json.dumps(r) for r in records]
+    path.write_text("".join(f"{line}\n" for line in lines), encoding="utf-8")
+    return path
+
+
+def codex_meta(session_id="c1", cwd="/invented/repo", owner="acct-a", **extra):
+    payload = {"id": session_id, "cwd": cwd, "creator_account_id": owner, **extra}
+    return {"type": "session_meta", "payload": payload}
+
+
+def codex_user(*texts, kinds=None):
+    payload = {
+        "type": "message",
+        "role": "user",
+        "content": [{"type": "input_text", "text": text} for text in texts],
+    }
+    if kinds is not None:
+        payload["internal_chat_message_metadata_passthrough"] = {
+            "content_item_kinds": kinds
+        }
+    return {"type": "response_item", "payload": payload}
+
+
+AGY_TIME = "2026-12-25 23:03:43.942848175+00:00"
+
+
+def agy_database(home: Path, *rows, journal="delete") -> Path:
+    """Rows are (id, title, last_modified_time, workspace_uris)."""
+    home.mkdir(parents=True, exist_ok=True)
+    path = home / "conversation_summaries.db"
+    with closing(sqlite3.connect(path)) as database, database:
+        database.execute(f"PRAGMA journal_mode={journal}")
+        database.execute(
+            "CREATE TABLE IF NOT EXISTS conversation_summaries (conversation_id"
+            " TEXT PRIMARY KEY, title, last_modified_time, workspace_uris)"
+        )
+        database.executemany(
+            "INSERT OR REPLACE INTO conversation_summaries VALUES (?, ?, ?, ?)", rows
+        )
+    return path
+
+
+def agy_transcript(home: Path, conversation: str, *contents) -> Path:
+    logs = home / "brain" / conversation / ".system_generated" / "logs"
+    records = [{"type": "USER_INPUT", "content": content} for content in contents]
+    return write_records(logs / "transcript.jsonl", *records)
 
 
 class FakeAdapter:

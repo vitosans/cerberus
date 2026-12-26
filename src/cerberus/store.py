@@ -111,7 +111,8 @@ def _read(path: Path, defaults: dict, is_valid: Callable[[dict], bool]) -> dict:
     return merged
 
 
-def _write(path: Path, data: dict) -> None:
+def write_private(path: Path, data: dict) -> None:
+    """Replace the file in one step, readable only by its owner."""
     temporary = None
     try:
         _private_folder(path.parent)
@@ -165,6 +166,10 @@ class Store:
         self._consents_file = self._state / "consents.json"
         self._crossings_file = self._state / "crossings.jsonl"
 
+    @property
+    def state_folder(self) -> Path:
+        return self._state
+
     @contextmanager
     def _locked(self) -> Iterator[None]:
         lock = self._state / "lock"
@@ -201,7 +206,7 @@ class Store:
         with self._locked():
             data = self._read_accounts()
             accounts = {**data["accounts"], account.name: entry}
-            _write(self._accounts_file, {**data, "accounts": accounts})
+            write_private(self._accounts_file, {**data, "accounts": accounts})
 
     def remove_account(self, name: str) -> None:
         with self._locked():
@@ -215,9 +220,9 @@ class Store:
             accounts = {n: a for n, a in data["accounts"].items() if n != name}
             default = None if data["default"] == name else data["default"]
             # The account goes last: if a write fails, removal can be retried.
-            _write(self._consents_file, {**consents, "consents": kept_consents})
-            _write(self._pins_file, {**pins, "pins": kept_pins})
-            _write(
+            write_private(self._consents_file, {**consents, "consents": kept_consents})
+            write_private(self._pins_file, {**pins, "pins": kept_pins})
+            write_private(
                 self._accounts_file,
                 {**data, "accounts": accounts, "default": default},
             )
@@ -229,14 +234,14 @@ class Store:
         _check_name(name)
         with self._locked():
             data = self._read_accounts()
-            _write(self._accounts_file, {**data, "default": name})
+            write_private(self._accounts_file, {**data, "default": name})
 
     def pin(self, folder: Path, name: str) -> None:
         _check_name(name)
         with self._locked():
             data = self._read_pins()
             pins = {**data["pins"], str(folder.resolve()): name}
-            _write(self._pins_file, {**data, "pins": pins})
+            write_private(self._pins_file, {**data, "pins": pins})
 
     def unpin(self, folder: Path) -> bool:
         key = str(folder.resolve())
@@ -245,7 +250,7 @@ class Store:
             if key not in data["pins"]:
                 return False
             pins = {f: n for f, n in data["pins"].items() if f != key}
-            _write(self._pins_file, {**data, "pins": pins})
+            write_private(self._pins_file, {**data, "pins": pins})
         return True
 
     def pin_for(self, folder: Path) -> tuple[Path, str] | None:
@@ -268,7 +273,7 @@ class Store:
             data = self._read_identities()
             known = data["labels"].get(tool.value, {})
             labels = {**data["labels"], tool.value: {**known, identity: label.value}}
-            _write(self._identities_file, {**data, "labels": labels})
+            write_private(self._identities_file, {**data, "labels": labels})
 
     def _read_consents(self) -> dict:
         return _read(self._consents_file, {"consents": []}, _valid_consents)
@@ -284,7 +289,7 @@ class Store:
             if key in data["consents"]:
                 return
             consents = [*data["consents"], key]
-            _write(self._consents_file, {**data, "consents": consents})
+            write_private(self._consents_file, {**data, "consents": consents})
 
     def log_crossing(self, **fields: str) -> None:
         now = datetime.now(UTC).isoformat(timespec="seconds")
