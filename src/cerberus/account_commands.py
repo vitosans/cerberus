@@ -257,15 +257,20 @@ def add(args: argparse.Namespace, store: Store) -> int:
         _check_login(signed_in, store)
 
     pinned = store.folders_pinned_to(account.name)
-    first = store.add_account(signed_in, check)
+    is_default = store.add_account(signed_in, check)
     say(f"Added {account.name} ({tool}, {account.label}) in {home}.")
     if tool is Tool.AGY:
         _say_agy_reach(account.label)
     if pinned:
         folders = ", ".join(map(str, pinned))
         say(f"Folders already pinned to {account.name}: {folders}.")
-    if first:
+    if is_default:
         say(f"{account.name} is now the default account.")
+    elif store.default() is None:
+        say(
+            "No default account yet. To use this one where nothing is pinned: "
+            f"cerberus account default {account.name}"
+        )
     return 0
 
 

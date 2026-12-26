@@ -750,14 +750,21 @@ def test_default_homes_are_kept_and_never_made(store, home, tool, place, monkeyp
     assert not (home / place).exists()
 
 
-def test_first_account_becomes_the_default(store, home, capsys):
-    assert main(ADD) == 0
-    assert "default" in capsys.readouterr().out
-    codex_sign_in(home / ".codex", NEW_ID)
-    codex = ["account", "add", "codex", "--tool", "codex", "--label", "work"]
-    assert main(codex) == 0
-    assert store.default() == "new"
-    assert "default" not in capsys.readouterr().out
+def test_the_first_personal_account_becomes_the_default(store, home, capsys):
+    def add_claude(name, label):
+        sign_in(home / name, f"{name}-login")
+        argv = ["account", "add", name, "--tool", "claude", "--label", label]
+        assert main([*argv, "--home", str(home / name)]) == 0
+        return capsys.readouterr().out
+
+    # Work must not open where nothing was chosen.
+    assert "No default account yet" in add_claude("job", "work")
+    assert store.default() is None
+    assert "own is now the default account." in add_claude("own", "personal")
+    assert store.default() == "own"
+    assert "default" not in add_claude("job-two", "work")
+    assert "default" not in add_claude("own-two", "personal")
+    assert store.default() == "own"
 
 
 def test_add_refuses_a_login_known_under_another_label(

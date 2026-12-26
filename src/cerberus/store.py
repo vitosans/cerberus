@@ -306,8 +306,8 @@ class Store:
         write_private(self._accounts_file, {**data, "accounts": accounts, **others})
 
     def add_account(self, account: Account, check: Callable[[], object]) -> bool:
-        """Save a new account and label its login. True if it is the first one,
-        which becomes the default.
+        """Save a new account and label its login. True if it became the default,
+        which only a personal one does by itself, and only if there is none.
 
         check runs under the lock and raises if the account may not be added.
         It may read the store, but not change it.
@@ -316,12 +316,13 @@ class Store:
         with self._locked():
             check()
             self._keep_past([account])
-            first = not self._read_accounts()["accounts"]
+            no_default = self._read_accounts()["default"] is None
+            chosen = no_default and account.label is Label.PERSONAL
             if account.identity is not None:
                 self._write_identity(account.tool, account.identity, account.label)
-            others = {"default": account.name} if first else {}
+            others = {"default": account.name} if chosen else {}
             self._write_entries({account.name: entry}, **others)
-        return first
+        return chosen
 
     def replace_account(self, old: Account, new: Account) -> bool:
         """Save new over old. False, changing nothing, if old is out of date."""
