@@ -14,6 +14,7 @@ from fakes import (
     agy_transcript,
     codex_meta,
     codex_user,
+    fail_open_once,
     not_root,
     write_records,
 )
@@ -101,9 +102,9 @@ def reads(monkeypatch):
     paths = []
     for adapter in (ClaudeAdapter, CodexAdapter, AgyAdapter):
 
-        def counting(self, path, real=adapter.read_session):
+        def counting(self, path, *args, real=adapter.read_session):
             paths.append(path)
-            return real(self, path)
+            return real(self, path, *args)
 
         monkeypatch.setattr(adapter, "read_session", counting)
     return paths
@@ -283,16 +284,111 @@ def test_new_agy_title_is_read_again(index, accounts, repo, reads):
     assert len(reads) == 3
 
 
-def test_agy_read_without_its_row_is_not_cached(index, accounts, repo, monkeypatch):
-    _agy(accounts["agy"], repo)
-    with monkeypatch.context() as patch:
-        real = agy._rows
-        patch.setattr(
-            agy, "_rows", lambda home, one=None: real(home) if one is None else []
-        )
-        assert _only(index, accounts["agy"]).title == "Hi"
+def test_agy_database_is_opened_once_per_listing(index, accounts, repo, monkeypatch):
+    home = accounts["agy"].home
+    rows = [(f"a{n}", f"Title {n}", AGY_TIME, "[]") for n in range(3)]
+    agy_database(home, *rows)
+    for conversation, *_ in rows:
+        agy_transcript(home, conversation, "Hi")
+    opened = []
+    real = sqlite3.connect
+    monkeypatch.setattr(
+        agy.sqlite3, "connect", lambda *a, **k: opened.append(a) or real(*a, **k)
+    )
 
-    assert _only(index, accounts["agy"]).title == "Title"
+    titles = {session.title for session in index.list(accounts["agy"])}
+
+    assert titles == {"Title 0", "Title 1", "Title 2"}
+    assert len(opened) == 1
+
+
+def test_agy_session_without_a_usable_time_is_read_again(index, accounts, repo):
+    path = _agy(accounts["agy"], repo, title="Before", time="unusable")
+    index.list(accounts["agy"])
+    times = path.stat()
+    _agy(accounts["agy"], repo, title="After", time="unusable")
+    os.utime(path, ns=(times.st_atime_ns, times.st_mtime_ns))
+
+    assert _only(index, accounts["agy"]).title == "After"
+
+
+@pytest.mark.parametrize(
+    ("name", "make"), [("work", _claude), ("codex", _codex), ("agy", _agy)]
+)
+def test_file_that_could_not_be_opened_is_read_next_time(
+    index, accounts, repo, monkeypatch, name, make
+):
+    path = make(accounts[name], repo)
+    fail_open_once(monkeypatch, path)
+
+    assert index.list(accounts[name]) == []
+    assert _only(index, accounts[name]).path == path
+
+
+def _owner(value):
+    return {"type": "session-owner", "accountUuid": value}
+
+
+@pytest.mark.parametrize(
+    ("owner", "expected"), [("acct-p", Label.UNKNOWN), ("acct-w", Label.WORK)]
+)
+@pytest.mark.parametrize("damaged", [_owner(None), '{"type":"session-owner","acc'])
+def test_claude_owner_record_naming_nobody_is_unknown(
+    index, accounts, repo, store, owner, expected, damaged
+):
+    store.set_identity_label(Tool.CLAUDE, "", Label.PERSONAL)
+    folder = accounts["personal"].home / "projects" / project_dir_name(repo)
+    message = {"type": "user", "message": {"content": "Hi"}}
+    write_records(folder / "s1.jsonl", message, _owner(owner), damaged)
+    session = _only(index, accounts["personal"])
+
+    assert index.label(session, accounts["personal"]) is expected
+
+
+@pytest.mark.parametrize(
+    "metas",
+    [
+        (codex_meta(owner=None), codex_meta(owner="acct-p")),
+        (codex_meta(owner="acct-p"), codex_meta(owner=None)),
+        ('{"type":"session_meta","payload":{"id":"c', codex_meta(owner="acct-p")),
+        (codex_meta(owner="acct-p"), '{"type":"session_meta","payload":{"id":"c'),
+    ],
+)
+def test_codex_owner_record_naming_nobody_is_unknown(index, accounts, store, metas):
+    store.set_identity_label(Tool.CODEX, "", Label.PERSONAL)
+    folder = accounts["codex"].home / "sessions/2026/12/25"
+    write_records(folder / "s.jsonl", *metas, codex_user("Hi"))
+    session = _only(index, accounts["codex"])
+
+    assert index.label(session, accounts["codex"]) is Label.UNKNOWN
+
+
+def test_cut_off_user_line_with_a_work_marker_is_not_personal(index, accounts, repo):
+    lines = {
+        _claude(accounts["personal"], repo, owners=["acct-p"]): "user",
+        _codex(accounts["codex"], repo, owner="acct-p"): "user",
+        _agy(accounts["agy"], repo): "USER_INPUT",
+    }
+    for path, kind in lines.items():
+        first, *rest = path.read_text().splitlines()
+        cut = f'{{"type":"{kind}","content":"{WORK}'
+        order = [first, cut, *rest] if "session_meta" in first else [cut, first, *rest]
+        write_records(path, *order)
+
+    for name in ("personal", "codex", "agy"):
+        session = _only(index, accounts[name])
+        assert index.label(session, accounts[name]) is Label.UNKNOWN
+
+
+def test_run_together_history_lines_are_evidence(index, accounts, repo):
+    _claude(accounts["personal"], repo, owners=["acct-p"])
+    write_records(
+        accounts["work"].home / "history.jsonl",
+        '{"sessionId":"s0"}{"sessionId":"s1"}',
+    )
+    session = _only(index, accounts["personal"])
+
+    assert index.label(session, accounts["personal"]) is Label.WORK
 
 
 def test_cache_is_private(index, accounts, repo, home):
@@ -334,6 +430,7 @@ def _damage(change):
         lambda text: '{"version": 1, "entries": []}',
         lambda text: "[" * 100_000,
         _damage(lambda data, entry: data.update(version=0)),
+        _damage(lambda data, entry: data.update(version=1)),
         _damage(lambda data, entry: data.pop("version")),
         _damage(lambda data, entry: entry.pop("session")),
         _damage(lambda data, entry: entry["session"].pop("owners")),
@@ -438,6 +535,18 @@ def test_unreadable_folder_is_an_error_only_for_the_asked_account(
         index.list(accounts["codex"])
     account, session = index.latest_elsewhere(repo, accounts["work"], 1000)
     assert (account.name, session.id) == ("personal", "p")
+
+
+@not_root
+def test_latest_elsewhere_needs_the_given_accounts_own_folder(
+    index, accounts, repo, locked
+):
+    _claude(accounts["work"], repo)
+    _codex(accounts["codex"], repo, mtime=9000)
+    locked(accounts["work"].home / "projects")
+
+    with pytest.raises(OSError):
+        index.latest_elsewhere(repo, accounts["work"], 1000)
 
 
 def test_agy_locked_or_missing_database_gives_empty_list(

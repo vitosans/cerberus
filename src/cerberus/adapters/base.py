@@ -106,6 +106,73 @@ def fallback_title(text: str) -> str:
     return title_line(BRIEF_MARKER.sub(" ", text))
 
 
+class Transcript:
+    """What a session file says. Each tool's subclass takes its own records.
+
+    Files can exceed 100 MB, so only lines holding a tag are parsed. An owner
+    record that names nobody, or a line of evidence that cannot be parsed, is
+    kept as the owner "": dropping it could make the content look personal.
+    """
+
+    owner_tag: bytes | None = None  # None if the tool never names an owner
+    user_tag: bytes
+
+    def __init__(self) -> None:
+        self.first = FirstMessage()
+        self.title = ""
+        self.cwd: Path | None = None
+        self.owners: dict[str, None] = {}  # an ordered set
+        self.size = 0
+        self.modified = 0.0
+
+    def wants(self, line: bytes) -> bool:
+        """Whether a line that is no evidence is still worth parsing."""
+        return False
+
+    def take(self, record: dict) -> None:
+        raise NotImplementedError
+
+    def add_owner(self, owner: object) -> None:
+        self.owners[text_value(owner) or ""] = None
+
+    def _is_evidence(self, line: bytes) -> bool:
+        if self.owner_tag is not None and self.owner_tag in line:
+            return True
+        return self.first.text is None and self.user_tag in line
+
+    def read(self, path: Path) -> None:
+        """Raises OSError if the file cannot be read."""
+        with open(path, "rb") as file:
+            stat = os.fstat(file.fileno())
+            self.size, self.modified = stat.st_size, stat.st_mtime
+            for line in file:
+                evidence = self._is_evidence(line)
+                if not evidence and not self.wants(line):
+                    continue
+                if record := parse_record(line):
+                    self.take(record)
+                elif evidence:
+                    self.add_owner(None)
+                if self.owner_tag is None and self.first.text is not None:
+                    break  # nothing later is evidence
+
+    def session(self, tool: Tool, path: Path, session_id: str) -> Session | None:
+        """What was read as a session, or None if nobody typed anything."""
+        if self.first.text is None:
+            return None
+        return Session(
+            id=session_id,
+            tool=tool,
+            path=path,
+            cwd=self.cwd,
+            title=self.title or fallback_title(self.first.text) or session_id,
+            updated=self.modified,
+            size=self.size,
+            owners=tuple(self.owners),
+            marker=self.first.marker,
+        )
+
+
 def folder_entries(folder: Path) -> list[os.DirEntry]:
     """What is in the folder. Unlike glob, an unlistable folder raises OSError."""
     try:
@@ -142,7 +209,12 @@ class Adapter(Protocol):
 
     def sessions(self, account: Account, cwd: Path | None) -> Iterable[Path]: ...
 
-    def read_session(self, path: Path) -> Session | None: ...
+    def read_session(self, path: Path) -> Session | None:
+        """None if nobody typed anything in it, or it is not one to list.
+
+        Raises OSError if the file cannot be read, which says nothing about it.
+        """
+        ...
 
     def usage(self, account: Account) -> Usage: ...
 

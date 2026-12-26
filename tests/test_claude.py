@@ -188,7 +188,7 @@ def test_skips_unknown_and_truncated_records(adapter):
 
     assert session.title == "Hello there"
     assert session.cwd == Path("/invented/repo")
-    assert session.owners == ()
+    assert session.owners == ("",)
 
 
 def test_skips_bytes_that_are_not_text_and_deep_nesting(adapter, tmp_path):
@@ -205,9 +205,47 @@ def test_no_user_messages_returns_none(adapter):
     assert adapter.read_session(DATA / "no_user_text.jsonl") is None
 
 
-def test_unreadable_file_returns_none(adapter, tmp_path):
-    assert adapter.read_session(tmp_path / "gone.jsonl") is None
-    assert adapter.read_session(tmp_path) is None
+def test_unreadable_file_is_an_error(adapter, tmp_path):
+    for path in (tmp_path / "gone.jsonl", tmp_path):
+        with pytest.raises(OSError):
+            adapter.read_session(path)
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        {"type": "session-owner"},
+        {"type": "session-owner", "accountUuid": ""},
+        {"type": "session-owner", "accountUuid": 5},
+        '{"type":"session-owner","accountUu',
+        '{"type":"session-owner","accountUuid":"acct-b"}{"type":"session-owner"}',
+    ],
+)
+def test_owner_record_that_names_nobody_is_kept(adapter, tmp_path, record):
+    known = {"type": "session-owner", "accountUuid": "acct-a"}
+    path = _write(tmp_path / "s.jsonl", known, _user("Hi"), record)
+
+    assert adapter.read_session(path).owners == ("acct-a", "")
+
+
+def test_unparsable_user_line_counts_until_something_is_typed(adapter, tmp_path):
+    cut = json.dumps(_user(WORK))[:-5]
+    before = _write(tmp_path / "before.jsonl", cut, _user(PERSONAL))
+    after = _write(tmp_path / "after.jsonl", _user(PERSONAL), cut)
+
+    assert adapter.read_session(before).owners == ("",)
+    assert adapter.read_session(after).owners == ()
+
+
+def test_unparsable_title_or_folder_line_is_no_evidence(adapter, tmp_path):
+    path = _write(
+        tmp_path / "s.jsonl",
+        '{"type":"ai-title","aiTitle":"cut',
+        '{"type":"assistant","cwd":"/cut',
+        _user("Hi"),
+    )
+
+    assert adapter.read_session(path).owners == ()
 
 
 def test_title_falls_back_to_first_user_text(adapter, tmp_path):
@@ -303,7 +341,29 @@ def test_prompt_history_ids(account):
         '{"sessionId": "cut',
     )
 
+    assert prompt_history_ids(account) == {"s1", "s2", "cut"}
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        '{"display":"a","sessionId":"s1"}{"display":"b","sessionId": "s2"}',
+        '{"display":"a","sessionId":"s1{"display":"b","sessionId":"s2"}',
+        '{"sessionId":"s1","display":"cut {"display":"b","sessionId":"s2"}',
+    ],
+)
+def test_run_together_history_lines_hide_no_id(account, line):
+    _write(account.home / "history.jsonl", line)
+
     assert prompt_history_ids(account) == {"s1", "s2"}
+
+
+def test_quoted_history_text_is_not_an_id(account):
+    text = json.dumps({"sessionId": "quoted"})
+    line = json.dumps({"display": text, "sessionId": "s1"})
+    _write(account.home / "history.jsonl", f"{line}{line}")
+
+    assert prompt_history_ids(account) == {"s1"}
 
 
 def test_unreadable_prompt_history_is_not_taken_as_empty(account):

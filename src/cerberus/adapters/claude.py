@@ -6,13 +6,11 @@ folder are looked at, never a login file, and nothing is written.
 
 import os
 import re
-from collections.abc import Iterable, Iterator
-from dataclasses import dataclass, field
+from collections.abc import Iterable
 from pathlib import Path
 
 from cerberus.adapters.base import (
-    FirstMessage,
-    fallback_title,
+    Transcript,
     folder_entries,
     is_typed,
     parse_record,
@@ -23,6 +21,8 @@ from cerberus.adapters.base import (
 from cerberus.models import Account, Session, Tool, Usage
 
 _PROC = Path("/proc")
+# Not crossing a brace, so that an ID cut off by the next record ends there.
+_HISTORY_ID = re.compile(rb'"sessionId"\s*:\s*"([^"\\{},\s]+)')
 
 
 def _is_default_home(account: Account) -> bool:
@@ -39,6 +39,16 @@ def project_dir_name(cwd: Path) -> str:
     return re.sub(r"[^A-Za-z0-9]", "-", str(cwd))
 
 
+def _history_line_ids(line: bytes) -> set[str]:
+    """The sessions a history line names, even if it is cut or run together."""
+    if b'"sessionId"' not in line:
+        return set()
+    if record := parse_record(line):
+        found = text_value(record.get("sessionId"))
+        return {found} if found else set()
+    return {found.decode("utf-8", "replace") for found in _HISTORY_ID.findall(line)}
+
+
 def prompt_history_ids(account: Account) -> frozenset[str]:
     """Sessions this account was prompted in.
 
@@ -49,9 +59,7 @@ def prompt_history_ids(account: Account) -> frozenset[str]:
     try:
         with open(account.home / "history.jsonl", "rb") as file:
             for line in file:
-                record = parse_record(line) if b'"sessionId"' in line else None
-                if record and (found := text_value(record.get("sessionId"))):
-                    ids.add(found)
+                ids |= _history_line_ids(line)
     except FileNotFoundError:
         return frozenset()
     return frozenset(ids)
@@ -131,43 +139,24 @@ def _user_text(record: dict) -> str | None:
     return "\n".join(text for text in texts if is_typed(text)) or None
 
 
-@dataclass
-class _Found:
-    """What has been gathered from a transcript so far."""
-
-    first: FirstMessage = field(default_factory=FirstMessage)
-    title: str | None = None
-    cwd: Path | None = None
-    owners: dict[str, None] = field(default_factory=dict)  # an ordered set
+class _ClaudeTranscript(Transcript):
+    owner_tag = b'"session-owner"'
+    user_tag = b'"user"'
 
     def wants(self, line: bytes) -> bool:
-        """Whether the line is worth parsing: files can exceed 100 MB."""
-        if b'"session-owner"' in line or b'"ai-title"' in line:
-            return True
-        if self.first.text is None and b'"user"' in line:
-            return True
-        return self.cwd is None and b'"cwd"' in line
+        return b'"ai-title"' in line or (self.cwd is None and b'"cwd"' in line)
 
     def take(self, record: dict) -> None:
         if self.cwd is None and (cwd := text_value(record.get("cwd"))):
             self.cwd = Path(cwd)
         kind = record.get("type")
         if kind == "session-owner":
-            if owner := text_value(record.get("accountUuid")):
-                self.owners[owner] = None
+            self.add_owner(record.get("accountUuid"))
         elif kind == "ai-title":
             if title := text_value(record.get("aiTitle")):
                 self.title = title_line(title) or self.title
         elif kind == "user":
             self.first.take(_content(record), _user_text(record))
-
-
-def _scan(lines: Iterator[bytes]) -> _Found:
-    found = _Found()
-    for line in lines:
-        if found.wants(line) and (record := parse_record(line)):
-            found.take(record)
-    return found
 
 
 class ClaudeAdapter:
@@ -228,26 +217,10 @@ class ClaudeAdapter:
         ]
 
     def read_session(self, path: Path) -> Session | None:
-        """None if nobody typed anything in it, or it cannot be read."""
-        try:
-            with open(path, "rb") as file:
-                stat = os.fstat(file.fileno())
-                found = _scan(file)
-        except OSError:
-            return None
-        if found.first.text is None:
-            return None
-        return Session(
-            id=path.stem,
-            tool=self.tool,
-            path=path,
-            cwd=found.cwd,
-            title=found.title or fallback_title(found.first.text) or path.stem,
-            updated=stat.st_mtime,
-            size=stat.st_size,
-            owners=tuple(found.owners),
-            marker=found.first.marker,
-        )
+        """None if nobody typed anything in it. Raises OSError if unreadable."""
+        transcript = _ClaudeTranscript()
+        transcript.read(path)
+        return transcript.session(self.tool, path, path.stem)
 
     def usage(self, account: Account) -> Usage:
         raise NotImplementedError("Claude usage is not read yet")

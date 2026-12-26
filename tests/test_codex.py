@@ -227,7 +227,7 @@ def test_skips_unknown_and_truncated_records(adapter, codex):
     session = adapter.read_session(path)
 
     assert session.title == "Hello there"
-    assert (session.cwd, session.owners) == (None, ())
+    assert (session.cwd, session.owners) == (None, ("",))
 
 
 @pytest.mark.parametrize(
@@ -236,18 +236,66 @@ def test_skips_unknown_and_truncated_records(adapter, codex):
         (),
         (codex_meta(),),
         (codex_meta(), codex_user("<environment_context>")),
-        (codex_user("Hi"),),
-        ('{"type":"session_meta","payload":{"id":"cut', codex_user("Hi")),
-        (codex_meta(session_id=None), codex_user("Hi")),
     ],
 )
-def test_no_session_without_user_text_or_id(adapter, codex, records):
+def test_no_session_without_user_text(adapter, codex, records):
     assert adapter.read_session(_session(codex, "s", *records)) is None
 
 
-def test_unreadable_file_returns_none(adapter, tmp_path):
-    assert adapter.read_session(tmp_path / "gone.jsonl") is None
-    assert adapter.read_session(tmp_path) is None
+ROLLOUT = "rollout-2026-12-25T10-00-00-"
+
+
+@pytest.mark.parametrize(
+    "first",
+    [
+        '{"type":"session_meta","payload":{"id":"cut',
+        '{"ty',
+        {"type": "session_meta", "payload": "wrong"},
+        codex_meta(session_id=None, owner=None),
+    ],
+)
+def test_damaged_first_record_leaves_an_unidentified_owner(adapter, codex, first):
+    message = codex_user(PERSONAL)
+    path = _session(codex, f"{ROLLOUT}0199-ab", first, message)
+
+    session = adapter.read_session(path)
+
+    assert (session.id, session.owners) == ("0199-ab", ("",))
+
+
+def test_session_without_any_metadata_is_listed(adapter, codex):
+    session = adapter.read_session(_session(codex, "odd", codex_user("Hi")))
+
+    assert (session.id, session.title, session.owners) == ("odd", "Hi", ("",))
+
+
+@pytest.mark.parametrize(
+    ("own", "parent", "expected"),
+    [
+        (codex_meta(owner=None), codex_meta(owner="acct-p"), ("", "acct-p")),
+        (codex_meta(owner="acct-p"), codex_meta(owner=None), ("acct-p", "")),
+        (codex_meta(), '{"type":"session_meta","payload":{"id', ("acct-a", "")),
+    ],
+)
+def test_owner_record_that_names_nobody_is_kept(adapter, codex, own, parent, expected):
+    path = _session(codex, "s", own, parent, codex_user("Hi"))
+
+    assert adapter.read_session(path).owners == expected
+
+
+def test_unparsable_user_line_counts_until_something_is_typed(adapter, codex):
+    cut = json.dumps(codex_user(WORK))[:-5]
+    before = _session(codex, "before", codex_meta(), cut, codex_user(PERSONAL))
+    after = _session(codex, "after", codex_meta(), codex_user(PERSONAL), cut)
+
+    assert adapter.read_session(before).owners == ("acct-a", "")
+    assert adapter.read_session(after).owners == ("acct-a",)
+
+
+def test_unreadable_file_is_an_error(adapter, tmp_path):
+    for path in (tmp_path / "gone.jsonl", tmp_path):
+        with pytest.raises(OSError):
+            adapter.read_session(path)
 
 
 def test_irrelevant_lines_are_not_parsed(adapter, codex, monkeypatch):
@@ -266,7 +314,7 @@ def test_irrelevant_lines_are_not_parsed(adapter, codex, monkeypatch):
 
     adapter.read_session(path)
 
-    assert len(parsed) == 2
+    assert len({bytes(line) for line in parsed}) == 2
 
 
 def test_sessions_of_one_folder_or_all(adapter, codex, home):
@@ -302,22 +350,48 @@ def test_unlistable_folder_is_not_taken_as_empty(adapter, codex, locked, folder)
     assert adapter.identity(codex) is None
 
 
-def test_identity_is_the_newest_owner_by_modification_time(adapter, codex, monkeypatch):
-    _session(codex, "a", codex_meta(owner="new"), day="2024/01/01", mtime=3000)
-    _session(codex, "b", codex_meta(owner="old"), mtime=1000)
-    _session(codex, "c", codex_meta(owner=None), mtime=5000)
-    _session(codex, "d", "{cut", codex_meta(owner="late"), mtime=4000)
-    parsed = []
-    real = json.loads
-    monkeypatch.setattr(base.json, "loads", lambda x: parsed.append(x) or real(x))
-
-    assert adapter.identity(codex) == "new"
-    assert len(parsed) == 3
-
-
 def test_files_that_vanish_are_passed_over(adapter, codex, home):
     kept = _session(codex, "kept", codex_meta(cwd=str(home), owner="acct-b"))
     kept.with_name("gone.jsonl").symlink_to(home / "nowhere")
 
     assert list(adapter.sessions(codex, home)) == [kept]
-    assert adapter.identity(codex) == "acct-b"
+
+
+def _created(account, time, *records, mtime=1000):
+    """A session created at time, such as 2026-12-25T10-00-00."""
+    day = time[:10].replace("-", "/")
+    return _session(account, f"rollout-{time}-x", *records, day=day, mtime=mtime)
+
+
+def test_identity_is_the_owner_of_the_session_created_last(adapter, codex):
+    resumed, new = codex_meta(owner="old"), codex_meta(owner="new")
+    _created(codex, "2025-12-31T23-00-00", resumed, mtime=9000)
+    _created(codex, "2026-12-25T09-00-00", resumed, mtime=8000)
+    _created(codex, "2026-12-25T10-00-00", new, mtime=1000)
+
+    assert adapter.identity(codex) == "new"
+
+
+@pytest.mark.parametrize(
+    "records",
+    [
+        (),
+        ("{cut", codex_meta(owner="late")),
+        (codex_meta(owner=None), codex_meta(owner="parent")),
+        (codex_user("Hi"),),
+    ],
+)
+def test_identity_never_falls_back_to_an_older_session(adapter, codex, records):
+    _created(codex, "2026-12-24T10-00-00", codex_meta(owner="old"))
+    _created(codex, "2026-12-25T10-00-00", *records)
+
+    assert adapter.identity(codex) is None
+
+
+def test_identity_is_none_if_the_newest_session_is_unreadable(adapter, codex, home):
+    _created(codex, "2026-12-24T10-00-00", codex_meta(owner="old"))
+    newest = _created(codex, "2026-12-25T10-00-00")
+    newest.unlink()
+    newest.symlink_to(home / "nowhere")
+
+    assert adapter.identity(codex) is None

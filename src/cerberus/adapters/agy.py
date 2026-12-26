@@ -8,17 +8,16 @@ import json
 import os
 import re
 import sqlite3
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable
 from contextlib import closing
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import quote, unquote
 
 from cerberus.adapters.base import (
-    FirstMessage,
-    fallback_title,
+    Transcript,
     folder_entries,
-    parse_record,
     resolved,
     succeeds,
     title_line,
@@ -26,9 +25,12 @@ from cerberus.adapters.base import (
 from cerberus.models import Account, Session, Tool, Usage
 
 _LOCK_WAIT = 1.0  # seconds
-_COLUMNS = ("conversation_id", "title", "last_modified_time", "workspace_uris")
+_QUERY = (
+    "SELECT conversation_id, title, last_modified_time, workspace_uris"
+    " FROM conversation_summaries"
+)
 _ID = re.compile(r"\w[\w-]*")
-_REQUEST = re.compile(r"\s*<USER_REQUEST>(.*?)(?:</USER_REQUEST>|\Z)", re.DOTALL)
+_REQUEST = re.compile(r"<USER_REQUEST>(.*?)(?:</USER_REQUEST>|\Z)", re.DOTALL)
 _WAL_FORMAT = 2
 
 
@@ -52,40 +54,6 @@ def _database_uri(path: Path) -> str:
     return f"file:{quote(str(path))}?mode=ro" + "&immutable=1" * unchanging
 
 
-def _table(database: sqlite3.Connection) -> str | None:
-    """The table with the columns needed, quoted for use in a query."""
-    marks = ", ".join("?" * len(_COLUMNS))
-    found = database.execute(
-        "SELECT m.name FROM sqlite_master m JOIN pragma_table_info(m.name) c"
-        f" WHERE m.type = 'table' AND c.name IN ({marks})"
-        " GROUP BY m.name HAVING count(*) = ?",
-        (*_COLUMNS, len(_COLUMNS)),
-    ).fetchone()
-    return '"' + found[0].replace('"', '""') + '"' if found else None
-
-
-def _rows(home: Path, conversation: str | None = None) -> list[tuple]:
-    """The listed conversations, or one of them, with _COLUMNS as values.
-
-    Empty if the database is missing, locked or not understood.
-    """
-    where, values = ("", ())
-    if conversation is not None:
-        where, values = (" WHERE conversation_id = ?", (conversation,))
-    try:
-        uri = _database_uri(home / "conversation_summaries.db")
-        with closing(sqlite3.connect(uri, uri=True, timeout=_LOCK_WAIT)) as database:
-            database.text_factory = lambda text: text.decode("utf-8", "replace")
-            table = _table(database)
-            if table is None:
-                return []
-            query = f"SELECT {', '.join(_COLUMNS)} FROM {table}{where}"
-            rows = database.execute(query, values).fetchall()
-    except (OSError, sqlite3.Error):
-        return []
-    return [row for row in rows if isinstance(row[0], str) and _ID.fullmatch(row[0])]
-
-
 def _timestamp(value: object) -> float | None:
     """The time in seconds. agy writes nanoseconds, which Python cannot parse."""
     if not isinstance(value, str):
@@ -95,14 +63,6 @@ def _timestamp(value: object) -> float | None:
     except ValueError:
         return None
     return (time if time.tzinfo else time.replace(tzinfo=UTC)).timestamp()
-
-
-def modified_times(account: Account) -> dict[Path, float | None]:
-    """When each conversation last changed, by the path of its transcript."""
-    return {
-        _transcript(account.home, conversation): _timestamp(modified)
-        for conversation, _, modified, _ in _rows(account.home)
-    }
 
 
 def _folders(uris: object) -> list[str]:
@@ -118,24 +78,58 @@ def _folders(uris: object) -> list[str]:
     ]
 
 
+@dataclass(frozen=True)
+class Conversation:
+    """A row of agy's conversation list."""
+
+    id: str
+    title: str = ""
+    updated: float | None = None
+    folders: tuple[str, ...] = ()
+
+
+def _conversations(home: Path, conversation: str | None = None) -> list[Conversation]:
+    """The listed conversations, or one of them.
+
+    Empty if the database is missing, locked or not understood.
+    """
+    where, values = "", ()
+    if conversation is not None:
+        where, values = " WHERE conversation_id = ?", (conversation,)
+    try:
+        uri = _database_uri(home / "conversation_summaries.db")
+        with closing(sqlite3.connect(uri, uri=True, timeout=_LOCK_WAIT)) as database:
+            database.text_factory = lambda text: text.decode("utf-8", "replace")
+            rows = database.execute(_QUERY + where, values).fetchall()
+    except (OSError, sqlite3.Error):
+        return []
+    return [
+        Conversation(
+            found,
+            title_line(title) if isinstance(title, str) else "",
+            _timestamp(modified),
+            tuple(_folders(uris)),
+        )
+        for found, title, modified, uris in rows
+        if isinstance(found, str) and _ID.fullmatch(found)
+    ]
+
+
 def _typed(content: object) -> str | None:
-    """What the person typed, without the tags agy puts around and after it."""
+    """What the person typed, without the tags agy puts around it."""
     if not isinstance(content, str):
         return None
-    wrapped = _REQUEST.match(content)
+    wrapped = _REQUEST.search(content)
     return wrapped[1] if wrapped else content
 
 
-def _first_message(lines: Iterator[bytes]) -> FirstMessage:
-    first = FirstMessage()
-    for line in lines:
-        record = parse_record(line) if b'"USER_INPUT"' in line else None
-        if record and record.get("type") == "USER_INPUT":
+class _AgyTranscript(Transcript):
+    user_tag = b'"USER_INPUT"'
+
+    def take(self, record: dict) -> None:
+        if record.get("type") == "USER_INPUT":
             content = record.get("content")
-            first.take(content, _typed(content))
-            if first.text is not None:
-                break
-    return first
+            self.first.take(content, _typed(content))
 
 
 class AgyAdapter:
@@ -158,42 +152,44 @@ class AgyAdapter:
     def resume_args(self, session_id: str) -> tuple[str, ...]:
         return ("--conversation", session_id)
 
-    def sessions(self, account: Account, cwd: Path | None) -> Iterable[Path]:
-        """Raises OSError if the folder of conversations cannot be listed."""
+    def conversations(
+        self, account: Account, cwd: Path | None
+    ) -> dict[Path, Conversation]:
+        """The rows by transcript, from one look at the database.
+
+        Raises OSError if the folder of conversations cannot be listed.
+        """
         folder_entries(account.home / "brain")
         wanted = None if cwd is None else resolved(cwd)
-        return [
-            _transcript(account.home, conversation)
-            for conversation, _, _, uris in _rows(account.home)
-            if cwd is None or wanted in map(resolved, _folders(uris))
-        ]
+        return {
+            _transcript(account.home, row.id): row
+            for row in _conversations(account.home)
+            if cwd is None or wanted in map(resolved, row.folders)
+        }
 
-    def read_session(self, path: Path) -> Session | None:
-        """None if nobody typed anything in it, or it cannot be read."""
-        try:
-            with open(path, "rb") as file:
-                stat = os.fstat(file.fileno())
-                first = _first_message(file)
-        except OSError:
-            return None
-        if first.text is None:
-            return None
+    def sessions(self, account: Account, cwd: Path | None) -> Iterable[Path]:
+        """Raises OSError if the folder of conversations cannot be listed."""
+        return list(self.conversations(account, cwd))
+
+    def read_session(
+        self, path: Path, row: Conversation | None = None
+    ) -> Session | None:
+        """None if nobody typed anything in it. Raises OSError if unreadable.
+
+        Without its row, the row is looked up.
+        """
+        transcript = _AgyTranscript()
+        transcript.read(path)
         conversation, home = path.parents[2].name, path.parents[4]
-        rows = _rows(home, conversation) or [(conversation, None, None, None)]
-        _, title, modified, uris = rows[0]
-        updated = _timestamp(modified)
-        folders = _folders(uris)
-        listed = title_line(title) if isinstance(title, str) else ""
-        return Session(
-            id=conversation,
-            tool=self.tool,
-            path=path,
-            cwd=Path(folders[0]) if folders else None,
-            title=listed or fallback_title(first.text) or conversation,
-            updated=stat.st_mtime if updated is None else updated,
-            size=stat.st_size,
-            marker=first.marker,
-        )
+        if row is None:
+            rows = _conversations(home, conversation)
+            row = rows[0] if rows else Conversation(conversation)
+        transcript.title = row.title
+        transcript.cwd = Path(row.folders[0]) if row.folders else None
+        session = transcript.session(self.tool, path, conversation)
+        if session is None or row.updated is None:
+            return session
+        return replace(session, updated=row.updated)
 
     def usage(self, account: Account) -> Usage:
         raise NotImplementedError("agy usage is not read yet")

@@ -1,5 +1,7 @@
 """Stand-ins for the real tools: an adapter and an executable."""
 
+import builtins
+import errno
 import json
 import os
 import sqlite3
@@ -83,6 +85,19 @@ class FakeAdapter:
 
     def resume_args(self, session_id):
         return ("--resume", session_id)
+
+
+def fail_open_once(monkeypatch, path: Path) -> None:
+    """The next open of path fails as if too many files were open."""
+    real, pending = builtins.open, [path]
+
+    def failing(file, *args, **kwargs):
+        if file in pending:
+            pending.remove(file)
+            raise OSError(errno.EMFILE, "Too many open files", str(file))
+        return real(file, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", failing)
 
 
 def fake_tool(home: Path, name: str, script: str = "") -> Path:

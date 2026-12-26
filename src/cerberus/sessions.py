@@ -6,13 +6,13 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from cerberus.adapters import adapter_for
-from cerberus.adapters.agy import modified_times
+from cerberus.adapters.agy import AgyAdapter, Conversation
 from cerberus.adapters.claude import prompt_history_ids
 from cerberus.models import Account, Label, Session, Tool
 from cerberus.policy import content_label
 from cerberus.store import Store, StoreError, write_private
 
-_CACHE_VERSION = 1
+_CACHE_VERSION = 2
 
 
 @dataclass(frozen=True)
@@ -115,12 +115,24 @@ def _gone(entries: dict[str, _Entry], account: Account) -> set[str]:
     }
 
 
-def _cacheable(path: Path, key: _Key, session: Session | None, tool: Tool) -> bool:
-    """Whether reading the file again would give the same."""
-    if session is None:
-        return os.access(path, os.R_OK)
-    # agy's row may have been locked, or changed, since the key was made.
-    return tool is not Tool.AGY or session.updated == key.modified
+def _files(account: Account, cwd: Path | None) -> dict[Path, Conversation | None]:
+    """The account's session files, with agy's database row for each of its own."""
+    adapter = adapter_for(account.tool)
+    if isinstance(adapter, AgyAdapter):
+        return dict(adapter.conversations(account, cwd))
+    return dict.fromkeys(adapter.sessions(account, cwd))
+
+
+def _key(path: Path, row: Conversation | None) -> _Key:
+    stat = path.stat()
+    return _Key(stat.st_size, stat.st_mtime_ns, row and row.updated)
+
+
+def _read(tool: Tool, path: Path, row: Conversation | None) -> Session | None:
+    adapter = adapter_for(tool)
+    if isinstance(adapter, AgyAdapter):
+        return adapter.read_session(path, row)
+    return adapter.read_session(path)
 
 
 class SessionIndex:
@@ -134,23 +146,20 @@ class SessionIndex:
 
     def list(self, account: Account, cwd: Path | None = None) -> list[Session]:
         """Newest first. Raises OSError if the account's folder is unreadable."""
-        adapter = adapter_for(account.tool)
-        paths = adapter.sessions(account, cwd)
-        times = modified_times(account) if account.tool is Tool.AGY else {}
+        files = _files(account, cwd)
         cached = _load(self._cache_file) if self._cache is None else self._cache
         entries = dict(cached)
         sessions = []
-        for path in paths:
+        for path, row in files.items():
             try:
-                stat = path.stat()
+                key = _key(path, row)
+                entry = entries.get(str(path))
+                if entry is None or entry.key != key:
+                    entry = _Entry(key, _read(account.tool, path, row))
             except OSError:
-                continue
-            key = _Key(stat.st_size, stat.st_mtime_ns, times.get(path))
-            entry = entries.get(str(path))
-            if entry is None or entry.key != key:
-                entry = _Entry(key, adapter.read_session(path))
-                if _cacheable(path, key, entry.session, account.tool):
-                    entries[str(path)] = entry
+                continue  # not cached, so it is tried again next time
+            if row is None or row.updated is not None:
+                entries[str(path)] = entry
             if entry.session:
                 sessions.append(entry.session)
         if cwd is None:
@@ -194,7 +203,9 @@ class SessionIndex:
     def evidence(self, session: Session, account: Account) -> tuple[Label, ...]:
         """Everything that says whose content it is. Its folder says nothing."""
         owners = tuple(
-            self._store.identity_label(session.tool, owner) for owner in session.owners
+            # An empty ID is an owner record that names nobody.
+            self._store.identity_label(session.tool, owner) if owner else Label.UNKNOWN
+            for owner in session.owners
         )
         claude = session.tool is Tool.CLAUDE
         histories = self._history_labels(session) if claude else ()
@@ -211,14 +222,13 @@ class SessionIndex:
         """The newest session in the folder on another account, if after than.
 
         Files the given account has too are not elsewhere: accounts of one tool
-        can share a folder. Other accounts that cannot be read are skipped.
+        can share a folder. Other accounts that cannot be read are skipped, but
+        an unreadable folder of the given account raises OSError, as its files
+        could then pass for someone else's.
         """
         accounts = self._store.accounts().values()
         others = [other for other in accounts if other.name != account.name]
-        own = set()
-        if any(other.tool is account.tool for other in others):
-            paths = adapter_for(account.tool).sessions(account, cwd)
-            own = {os.path.realpath(path) for path in paths}
+        own = {os.path.realpath(path) for path in _files(account, cwd)}
         found = []
         for other in others:
             try:

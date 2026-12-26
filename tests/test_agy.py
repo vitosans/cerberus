@@ -16,7 +16,7 @@ from fakes import (
 )
 
 from cerberus.adapters import adapter_for, agy, build_env
-from cerberus.adapters.agy import AgyAdapter, modified_times
+from cerberus.adapters.agy import AgyAdapter
 from cerberus.models import Account, Label, Tool
 
 WORK = "<!-- cerberus-brief id=b1 label=work -->"
@@ -94,6 +94,7 @@ def test_reads_a_session(adapter, account):
         "<USER_REQUEST>\nword\n" + "word " * 40 + "</USER_REQUEST>\n<META>x</META>",
         "word " * 40,
         "<USER_REQUEST>" + "word " * 40,
+        "<META>x</META>\n<USER_REQUEST>" + "word " * 40 + "</USER_REQUEST>",
     ],
 )
 def test_title_falls_back_to_first_user_text(adapter, account, title, content):
@@ -152,7 +153,25 @@ def test_no_user_input_returns_none(adapter, account):
     agy_database(account.home, _row())
 
     assert adapter.read_session(agy_transcript(account.home, "a1")) is None
-    assert adapter.read_session(account.home / "brain/gone/x/logs/t.jsonl") is None
+
+
+def test_unreadable_file_is_an_error(adapter, account):
+    path = agy_transcript(account.home, "a1", "Hi")
+    path.unlink()
+
+    with pytest.raises(OSError):
+        adapter.read_session(path)
+
+
+def test_unparsable_user_line_leaves_an_unidentified_owner(adapter, account):
+    cut = '{"type":"USER_INPUT","content":"' + WORK
+    path = agy_transcript(account.home, "a1", "Hi")
+    whole = path.read_text()
+
+    path.write_text(f"{cut}\n{whole}")
+    assert adapter.read_session(path).owners == ("",)
+    path.write_text(f"{whole}{cut}\n")
+    assert adapter.read_session(path).owners == ()
 
 
 @pytest.mark.parametrize("time", [None, "yesterday", 5, "9999-99-99"])
@@ -162,7 +181,6 @@ def test_unusable_time_falls_back_to_the_file(adapter, account, time):
     os.utime(path, (1000, 2000))
 
     assert adapter.read_session(path).updated == 2000
-    assert modified_times(account) == {path: None}
 
 
 def test_sessions_of_one_folder(adapter, account, home):
@@ -210,7 +228,23 @@ def test_missing_or_malformed_database_gives_no_sessions(adapter, account):
 
     database.unlink()
     with closing(sqlite3.connect(database)) as connection, connection:
-        connection.execute("CREATE TABLE other (conversation_id)")
+        connection.execute("CREATE TABLE conversation_summaries (conversation_id)")
+    assert list(adapter.sessions(account, None)) == []
+
+
+def test_only_the_summaries_table_is_read(adapter, account):
+    path = agy_database(account.home, _row())
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute(
+            "CREATE TABLE a_decoy AS SELECT 'decoy' AS conversation_id, title,"
+            " last_modified_time, workspace_uris FROM conversation_summaries"
+        )
+
+    ids = [found.parents[2].name for found in adapter.sessions(account, None)]
+    assert ids == ["a1"]
+
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute("DROP TABLE conversation_summaries")
     assert list(adapter.sessions(account, None)) == []
 
 
