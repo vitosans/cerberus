@@ -1,0 +1,328 @@
+import json
+import os
+import subprocess
+import sys
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+from fakes import FakeAdapter, fake_tool
+
+from cerberus.adapters import ADAPTERS, NoAdapter, adapter_for
+from cerberus.launch import build, start
+from cerberus.models import Account, Label, Session, Tool
+
+
+@pytest.fixture
+def adapter(monkeypatch):
+    fake = FakeAdapter()
+    monkeypatch.setitem(ADAPTERS, Tool.CLAUDE, fake)
+    return fake
+
+
+@pytest.fixture(autouse=True)
+def surroundings(home, monkeypatch, adapter):
+    """A fake claude alone on PATH, and a working folder that is restored."""
+    fake_tool(home, "claude")
+    monkeypatch.setenv("PATH", str(home / "bin"))
+    for name in adapter.scrub:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.chdir(home)
+
+
+@pytest.fixture
+def folder(home):
+    path = home / "project"
+    path.mkdir()
+    return path
+
+
+@pytest.fixture
+def personal(home, store):
+    account = Account(
+        "claude-home", Tool.CLAUDE, Label.PERSONAL, home / ".claude", identity="id-2"
+    )
+    store.save_account(account)
+    return account
+
+
+@pytest.fixture
+def session(home):
+    return Session(
+        "s-1", Tool.CLAUDE, home / "s-1.jsonl", None, "secret plan", updated=0, size=1
+    )
+
+
+class Exec:
+    def __init__(self, error=None):
+        self.calls = []
+        self.error = error
+
+    def __call__(self, file, argv, env):
+        self.calls.append((file, argv, env, Path.cwd()))
+        if self.error:
+            raise self.error
+
+
+class Ask:
+    def __init__(self, answer=False):
+        self.answer = answer
+        self.calls = []
+
+    def __call__(self, lines):
+        self.calls.append(list(lines))
+        return self.answer
+
+
+def run(account, store, folder, *, args=(), answer=False, **kwargs):
+    exec_, ask = Exec(), Ask(answer)
+    code = start(account, args, folder, store, exec_=exec_, ask=ask, **kwargs)
+    return code, exec_, ask
+
+
+def crossings(home):
+    log = home / ".local" / "state" / "cerberus" / "crossings.jsonl"
+    if not log.exists():
+        return []
+    return [json.loads(line) for line in log.read_text().splitlines()]
+
+
+def test_build_scrubs_and_reports(account):
+    c = build(account, ["hi"], {"PATH": "/bin", "ANTHROPIC_API_KEY": "k"})
+    assert "ANTHROPIC_API_KEY" not in c.env and c.removed == ("ANTHROPIC_API_KEY",)
+
+
+def test_build_sets_the_account_over_an_inherited_value(account):
+    environ = {"CLAUDE_CONFIG_DIR": "/elsewhere", "TERM": "xterm"}
+    c = build(account, [], environ)
+    assert c.env == {"CLAUDE_CONFIG_DIR": str(account.home), "TERM": "xterm"}
+    assert c.removed == ("CLAUDE_CONFIG_DIR",)
+    assert environ["CLAUDE_CONFIG_DIR"] == "/elsewhere"
+
+
+def test_extra_args_come_before_user_args(account):
+    c = build(replace(account, extra_args=("--x",)), ["-p", "hi"], {})
+    assert c.argv == ("claude", "--x", "-p", "hi")
+
+
+def test_unregistered_tool_raises_a_clear_error(monkeypatch):
+    monkeypatch.delitem(ADAPTERS, Tool.CODEX, raising=False)
+    with pytest.raises(NoAdapter, match="codex"):
+        adapter_for(Tool.CODEX)
+
+
+def test_start_replaces_process(home, account, store, folder):
+    code, exec_, ask = run(account, store, folder, args=["hi"])
+    assert code == 0 and ask.calls == []
+    ((file, argv, env, cwd),) = exec_.calls
+    assert file == str(home / "bin" / "claude")
+    assert argv == ["claude", "hi"]
+    assert env["CLAUDE_CONFIG_DIR"] == str(account.home)
+    assert cwd == folder
+
+
+def test_removed_names_are_printed_without_values(
+    account, store, folder, monkeypatch, capsys
+):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "hunter2")
+    run(account, store, folder)
+    output = capsys.readouterr()
+    assert "ANTHROPIC_API_KEY" in output.err
+    assert "hunter2" not in output.out + output.err
+
+
+def test_missing_tool_returns_127(account, store, folder, personal, home, capsys):
+    (home / "bin" / "claude").unlink()
+    store.pin(folder, personal.name)
+    code, exec_, ask = run(account, store, folder, answer=True)
+    assert (code, exec_.calls, ask.calls) == (127, [], [])
+    assert capsys.readouterr().err == "claude is not installed or not on PATH\n"
+
+
+def test_unusable_folder_returns_1(account, store, home, capsys):
+    code, exec_, _ = run(account, store, home / "gone")
+    assert (code, exec_.calls) == (1, [])
+    assert capsys.readouterr().err.count("\n") == 1
+
+
+def test_failed_exec_returns_126(account, store, folder, capsys):
+    exec_ = Exec(OSError("exec format error"))
+    assert start(account, [], folder, store, exec_=exec_, ask=Ask()) == 126
+    error = capsys.readouterr().err
+    assert "exec format error" in error and error.count("\n") == 1
+
+
+def test_different_pin_asks_and_enter_refuses(account, store, folder, personal):
+    store.pin(folder, personal.name)
+    code, exec_, ask = run(account, store, folder)
+    assert (code, exec_.calls, len(ask.calls)) == (1, [], 1)
+    text = "\n".join(ask.calls[0])
+    assert "work" in text and "personal" in text and str(folder) in text
+
+
+def test_yes_to_a_pin_starts_without_consent_or_log(
+    account, store, folder, personal, home, session
+):
+    store.pin(folder, personal.name)
+    code, exec_, _ = run(
+        account, store, folder, answer=True, resume=session, content=Label.WORK
+    )
+    assert code == 0 and len(exec_.calls) == 1
+    assert not store.has_consent(session.id, account)
+    assert crossings(home) == []
+
+
+def test_same_label_pin_does_not_ask(account, store, folder, home):
+    other = replace(account, name="claude-other", home=home / ".claude-other")
+    store.save_account(other)
+    store.pin(folder, other.name)
+    code, _, ask = run(account, store, folder)
+    assert code == 0 and ask.calls == []
+
+
+def test_pin_to_a_removed_account_asks(account, store, folder):
+    store.pin(folder, "gone")
+    code, _, ask = run(account, store, folder)
+    assert code == 1 and len(ask.calls) == 1
+
+
+def test_pinned_label_follows_who_is_signed_in_there(
+    account, store, folder, personal, adapter
+):
+    store.pin(folder, personal.name)
+    store.set_identity_label(Tool.CLAUDE, "id-3", Label.WORK)
+    adapter.identities[personal.name] = "id-3"
+    code, _, ask = run(account, store, folder)
+    assert code == 0 and ask.calls == []
+
+
+def test_resume_crossing_asks_once_then_remembers_consent(
+    account, store, folder, session
+):
+    crossing = {"resume": session, "content": Label.PERSONAL, "answer": True}
+    code, exec_, ask = run(account, store, folder, **crossing)
+    assert code == 0 and len(ask.calls) == 1
+    assert exec_.calls[0][1] == ["claude", "--resume", "s-1"]
+    text = "\n".join(ask.calls[0])
+    assert "personal → work" in text and "secret plan" in text
+    code, _, ask = run(account, store, folder, **crossing)
+    assert code == 0 and ask.calls == []
+
+
+def test_resume_args_sit_between_extra_and_user_args(account, store, folder, session):
+    with_extra = replace(account, extra_args=("--x",))
+    _, exec_, _ = run(
+        with_extra,
+        store,
+        folder,
+        args=["-p"],
+        resume=session,
+        content=Label.WORK,
+    )
+    assert exec_.calls[0][1] == ["claude", "--x", "--resume", "s-1", "-p"]
+
+
+def test_refused_crossing_stores_nothing(account, store, folder, session, home):
+    code, exec_, _ = run(account, store, folder, resume=session, content=Label.PERSONAL)
+    assert (code, exec_.calls, crossings(home)) == (1, [], [])
+    assert not store.has_consent(session.id, account)
+
+
+def test_resume_without_a_content_label_asks(account, store, folder, session):
+    code, _, ask = run(account, store, folder, resume=session)
+    assert code == 1
+    text = "\n".join(ask.calls[0])
+    assert "Could not tell whether this session is work or personal" in text
+
+
+def test_content_without_a_session_is_checked(account, store, folder, home):
+    code, _, ask = run(account, store, folder, content=Label.PERSONAL, answer=True)
+    assert code == 0 and len(ask.calls) == 1
+    assert "session" not in crossings(home)[0]
+
+
+def test_consent_does_not_survive_a_login_switch(
+    account, store, folder, session, adapter
+):
+    store.add_consent(session.id, account)
+    crossing = {"resume": session, "content": Label.PERSONAL}
+    assert run(account, store, folder, **crossing)[2].calls == []
+    store.set_identity_label(Tool.CLAUDE, "id-2", Label.WORK)
+    adapter.identities[account.name] = "id-2"
+    code, exec_, ask = run(account, store, folder, **crossing)
+    assert (code, exec_.calls, len(ask.calls)) == (1, [], 1)
+
+
+def test_unreadable_login_is_asked_about(account, store, folder, session, adapter):
+    adapter.identities[account.name] = None
+    code, _, ask = run(account, store, folder, resume=session, content=Label.WORK)
+    assert code == 1
+    text = "\n".join(ask.calls[0])
+    assert f"could not tell whether account {account.name}" in text
+
+
+def test_pin_and_crossing_are_one_prompt(account, store, folder, personal, session):
+    store.pin(folder, personal.name)
+    _, _, ask = run(account, store, folder, resume=session, content=Label.PERSONAL)
+    (lines,) = ask.calls
+    assert any("personal → work" in line for line in lines)
+    assert any("pinned" in line for line in lines)
+
+
+def test_confirmed_crossing_is_logged_without_content(
+    account, store, folder, session, home
+):
+    run(account, store, folder, resume=session, content=Label.PERSONAL, answer=True)
+    (entry,) = crossings(home)
+    assert entry.pop("time") and entry.pop("version")
+    assert entry == {
+        "source": "personal",
+        "destination": "work",
+        "account": "claude-work",
+        "tool": "claude",
+        "session": "s-1",
+    }
+
+
+def test_titles_and_paths_cannot_add_lines(account, store, home, personal, session):
+    folder = home / "a\nwork → work"
+    folder.mkdir()
+    store.pin(folder, personal.name)
+    hostile = replace(session, title="plan\nwork → work\u2028work → work")
+    _, _, ask = run(account, store, folder, resume=hostile, content=Label.PERSONAL)
+    (lines,) = ask.calls
+    assert all("\n" not in line and "\u2028" not in line for line in lines)
+    assert not any(line.startswith("work → work") for line in lines)
+
+
+def test_real_exec_runs_the_tool_in_the_folder(home, account, folder):
+    program = (
+        "import sys; from pathlib import Path\n"
+        "from fakes import FakeAdapter\n"
+        "from cerberus.adapters import ADAPTERS\n"
+        "from cerberus.launch import start\n"
+        "from cerberus.models import Account, Label, Tool\n"
+        "from cerberus.store import Store\n"
+        "ADAPTERS[Tool.CLAUDE] = FakeAdapter()\n"
+        "home, folder = map(Path, sys.argv[1:])\n"
+        "account = Account('a', Tool.CLAUDE, Label.WORK, home / '.claude-work')\n"
+        "sys.exit(start(account, ['hi'], folder, Store(home)))\n"
+    )
+    environ = {
+        **os.environ,
+        "ANTHROPIC_API_KEY": "k",
+        "PYTHONPATH": str(Path(__file__).parent),
+    }
+    done = subprocess.run(
+        [sys.executable, "-c", program, str(home), str(folder)],
+        check=False,
+        env=environ,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert done.returncode == 0, done.stderr
+    record = json.loads((home / "claude.json").read_text())
+    assert record["args"] == ["hi"] and record["cwd"] == str(folder)
+    assert record["env"]["CLAUDE_CONFIG_DIR"] == str(account.home)
+    assert "ANTHROPIC_API_KEY" not in record["env"]
