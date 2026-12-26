@@ -22,6 +22,9 @@ from cerberus.adapters.claude import (
 from cerberus.models import Account, Label, Tool
 
 DATA = Path(__file__).parent / "data" / "claude"
+STAT = Path("/proc/self/stat")
+needs_proc = pytest.mark.skipif(not STAT.exists(), reason="no /proc")
+not_root = pytest.mark.skipif(os.geteuid() == 0, reason="root ignores permissions")
 
 
 @pytest.fixture
@@ -321,7 +324,7 @@ def test_running_ignores_dead_pids(account):
     done = subprocess.Popen(["/bin/true"])
     done.wait()
     sessions = account.home / "sessions"
-    _write(sessions / f"{os.getpid()}.json", {"procStart": "invented"})
+    _write(sessions / f"{os.getpid()}.json", {})
     _write(sessions / f"{done.pid}.json", {})
     _write(sessions / f"{os.getppid()}.key", "x")
     for name in ("0.json", "-1.json", "notes.json", f"{10**30}.json"):
@@ -371,3 +374,140 @@ def test_never_opens_credentials(adapter, account, home, monkeypatch):
     assert running(account) == [os.getpid()]
     assert opened
     assert str(credentials) not in opened
+
+
+@pytest.fixture
+def locked():
+    """Take all permissions from a path until the test ends."""
+    paths = []
+
+    def lock(path):
+        paths.append((path, path.stat().st_mode))
+        path.chmod(0)
+
+    yield lock
+    for path, mode in reversed(paths):
+        path.chmod(mode)
+
+
+def _start_time():
+    return STAT.read_bytes().rpartition(b")")[2].split()[19].decode()
+
+
+@needs_proc
+@pytest.mark.parametrize("as_type", [str, int])
+def test_running_counts_a_pid_with_its_start_time(account, as_type):
+    entry = {"procStart": as_type(_start_time())}
+    _write(account.home / "sessions" / f"{os.getpid()}.json", entry)
+
+    assert running(account) == [os.getpid()]
+
+
+@needs_proc
+def test_running_ignores_a_recycled_pid(account):
+    entry = {"procStart": str(int(_start_time()) + 1)}
+    _write(account.home / "sessions" / f"{os.getpid()}.json", entry)
+
+    assert running(account) == []
+
+
+@pytest.mark.parametrize("content", [None, b"x (a) b) " + b"1 " * 5])
+def test_running_takes_a_live_pid_without_a_usable_proc(
+    account, tmp_path, monkeypatch, content
+):
+    if content is not None:
+        stat = tmp_path / "proc" / str(os.getpid()) / "stat"
+        stat.parent.mkdir(parents=True)
+        stat.write_bytes(content)
+    monkeypatch.setattr(claude, "_PROC", tmp_path / "proc")
+    _write(account.home / "sessions" / f"{os.getpid()}.json", {"procStart": "5"})
+
+    assert running(account) == [os.getpid()]
+
+
+def test_running_parses_a_process_name_with_parentheses(account, tmp_path, monkeypatch):
+    stat = tmp_path / "proc" / str(os.getpid()) / "stat"
+    stat.parent.mkdir(parents=True)
+    fields = " ".join(str(number) for number in range(3, 30))
+    stat.write_text(f"{os.getpid()} (a) (b c) {fields}\n")
+    monkeypatch.setattr(claude, "_PROC", tmp_path / "proc")
+    entry = account.home / "sessions" / f"{os.getpid()}.json"
+
+    _write(entry, {"procStart": "22"})
+    assert running(account) == [os.getpid()]
+
+    _write(entry, {"procStart": "21"})
+    assert running(account) == []
+
+
+@pytest.mark.parametrize("content", ["{cut", "[]", '{"procStart": []}'])
+def test_running_counts_a_live_pid_with_an_unparsable_entry(account, content):
+    _write(account.home / "sessions" / f"{os.getpid()}.json", content)
+
+    assert running(account) == [os.getpid()]
+
+
+@not_root
+def test_running_counts_a_live_pid_with_an_unreadable_entry(account, locked):
+    done = subprocess.Popen(["/bin/true"])
+    done.wait()
+    for pid in (os.getpid(), done.pid):
+        locked(_write(account.home / "sessions" / f"{pid}.json", {}))
+
+    assert running(account) == [os.getpid()]
+
+
+@not_root
+def test_unlistable_sessions_folder_is_not_taken_as_empty(account, locked):
+    _write(account.home / "sessions" / "1.json", {})
+    locked(account.home / "sessions")
+
+    with pytest.raises(OSError):
+        running(account)
+
+
+@not_root
+@pytest.mark.parametrize(
+    ("folder", "cwd"),
+    [
+        ("projects", None),
+        ("projects", Path("/a")),
+        ("projects/-a", None),
+        ("projects/-a", Path("/a")),
+    ],
+)
+def test_unlistable_project_folder_is_not_taken_as_empty(
+    adapter, account, locked, folder, cwd
+):
+    _write(account.home / "projects" / "-a" / "s.jsonl", _user("hi"))
+    locked(account.home / folder)
+
+    with pytest.raises(OSError):
+        list(adapter.sessions(account, cwd))
+
+
+def test_stray_file_in_projects_is_skipped(adapter, account):
+    _write(account.home / "projects" / "stray", "x")
+
+    assert list(adapter.sessions(account, None)) == []
+
+
+def test_ai_title_is_one_line_of_80_characters(adapter, tmp_path):
+    title = {"type": "ai-title", "aiTitle": "word\n" * 40}
+    path = _write(tmp_path / "s.jsonl", _user("hi"), title)
+
+    assert adapter.read_session(path).title == "word " * 16
+
+
+def test_empty_title_falls_back_to_the_session_id(adapter, tmp_path):
+    marker = "<!-- cerberus-brief id=b1 label=work -->"
+    path = _write(tmp_path / "abc-123.jsonl", _user(marker))
+
+    assert adapter.read_session(path).title == "abc-123"
+
+
+def test_quoted_personal_marker_does_not_label_a_session(adapter, tmp_path):
+    marker = "<!-- cerberus-brief id=b1 label=personal -->"
+    path = _write(tmp_path / "s.jsonl", _user(f"Why is this here?\n{marker}"))
+
+    assert adapter.read_session(path).marker is None

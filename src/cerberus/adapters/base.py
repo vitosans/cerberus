@@ -1,10 +1,30 @@
 """What every tool adapter provides. Adapters never start anything themselves."""
 
+import re
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Protocol
 
-from cerberus.models import Account, Session, Tool, Usage
+from cerberus.models import Account, Label, Session, Tool, Usage
+
+BRIEF_MARKER = re.compile(
+    r"<!-- cerberus-brief id=([^\s>]+) label=(work|personal|unknown) -->"
+)
+
+
+def marker_label(text: str) -> Label | None:
+    """The label a brief marker gives a message, so quoted text cannot lower it.
+
+    A work or unknown marker counts anywhere, work first. A personal one counts
+    only when it is alone on the first line.
+    """
+    found = {Label(match[2]) for match in BRIEF_MARKER.finditer(text)}
+    for label in (Label.WORK, Label.UNKNOWN):
+        if label in found:
+            return label
+    first = text.lstrip().split("\n", 1)[0].rstrip()
+    alone = BRIEF_MARKER.fullmatch(first)
+    return Label.PERSONAL if alone and alone[2] == "personal" else None
 
 
 class Adapter(Protocol):
