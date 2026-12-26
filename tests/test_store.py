@@ -1,0 +1,172 @@
+import json
+from dataclasses import replace
+
+import pytest
+
+from cerberus.models import Account, Label, Tool
+from cerberus.store import Store, StoreError
+
+
+def test_account_round_trips(store, home):
+    a = Account(
+        "claude-work", Tool.CLAUDE, Label.WORK, home / ".claude-work", ("--x",), "id-1"
+    )
+    store.save_account(a)
+    assert Store(home).accounts() == {"claude-work": a}
+
+
+def test_files_are_private(store, home):
+    store.set_default("x")
+    f = home / ".config/cerberus/accounts.json"
+    assert f.stat().st_mode & 0o777 == 0o600
+    assert f.parent.stat().st_mode & 0o777 == 0o700
+
+
+def test_state_files_are_private(store, home):
+    store.pin(home, "a")
+    store.log_crossing(source="a", destination="b")
+    state = home / ".local/state/cerberus"
+    assert state.stat().st_mode & 0o777 == 0o700
+    assert {f.stat().st_mode & 0o777 for f in state.iterdir()} == {0o600}
+
+
+def test_corrupt_file_is_reported_and_kept(store, home):
+    f = home / ".config/cerberus/accounts.json"
+    f.parent.mkdir(parents=True)
+    f.write_text("{oops")
+    with pytest.raises(StoreError, match="accounts.json"):
+        store.set_default("x")
+    assert f.read_text() == "{oops"
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        '{"version": 2}',
+        '{"accounts": {}}',
+        "[]",
+        '{"version": 1, "accounts": []}',
+        '{"version": 1, "accounts": {"a": {"tool": "nope"}}}',
+    ],
+)
+def test_unusable_file_is_reported_and_kept(store, home, content):
+    f = home / ".config/cerberus/accounts.json"
+    f.parent.mkdir(parents=True)
+    f.write_text(content)
+    with pytest.raises(StoreError, match="accounts.json"):
+        store.accounts()
+    assert f.read_text() == content
+
+
+def test_write_failure_is_reported(store, home):
+    (home / ".config").write_text("not a folder")
+    with pytest.raises(StoreError, match="cerberus"):
+        store.set_default("x")
+
+
+def test_every_json_file_is_versioned(store, home, account):
+    store.save_account(account)
+    store.pin(home, "claude-work")
+    store.set_identity_label(Tool.CLAUDE, "id-1", Label.WORK)
+    store.add_consent("s1", account)
+    files = list(home.glob(".config/cerberus/*.json"))
+    files += home.glob(".local/state/cerberus/*.json")
+    assert len(files) == 4
+    assert all(json.loads(f.read_text())["version"] == 1 for f in files)
+
+
+def test_default_is_remembered(store, home):
+    assert store.default() is None
+    store.set_default("a")
+    assert Store(home).default() == "a"
+
+
+def test_nearest_pin_wins_through_symlink(store, tmp_path):
+    (tmp_path / "r/sub/deep").mkdir(parents=True)
+    (tmp_path / "link").symlink_to(tmp_path / "r/sub")
+    store.pin(tmp_path / "r", "a")
+    store.pin(tmp_path / "r/sub", "b")
+    expected = ((tmp_path / "r/sub").resolve(), "b")
+    assert store.pin_for(tmp_path / "link/deep") == expected
+
+
+def test_unpin_says_whether_there_was_a_pin(store, tmp_path):
+    store.pin(tmp_path, "a")
+    assert store.unpin(tmp_path)
+    assert not store.unpin(tmp_path)
+    assert store.pin_for(tmp_path) is None
+
+
+def test_removing_account_drops_pins_and_default(store, home, account):
+    other = replace(account, name="other")
+    store.save_account(account)
+    store.save_account(other)
+    store.set_default(account.name)
+    (home / "a").mkdir()
+    (home / "b").mkdir()
+    store.pin(home / "a", account.name)
+    store.pin(home / "b", other.name)
+    store.remove_account(account.name)
+    assert store.accounts() == {"other": other}
+    assert store.default() is None
+    assert store.pin_for(home / "a") is None
+    assert store.pin_for(home / "b") == ((home / "b").resolve(), "other")
+
+
+def test_removing_unknown_account_is_an_error(store):
+    with pytest.raises(StoreError, match="nobody"):
+        store.remove_account("nobody")
+
+
+def test_unseen_identity_is_unknown(store):
+    assert store.identity_label(Tool.CLAUDE, "id-1") is Label.UNKNOWN
+
+
+def test_identity_label_is_per_tool(store, home):
+    store.set_identity_label(Tool.CLAUDE, "id-1", Label.WORK)
+    assert Store(home).identity_label(Tool.CLAUDE, "id-1") is Label.WORK
+    assert store.identity_label(Tool.CODEX, "id-1") is Label.UNKNOWN
+
+
+@pytest.mark.parametrize("name", ["", "-a", "A", "a b", "a/b", "../a", "a\n"])
+def test_name_must_be_simple(store, account, home, name):
+    with pytest.raises(StoreError):
+        store.save_account(replace(account, name=name))
+    with pytest.raises(StoreError):
+        store.set_default(name)
+    with pytest.raises(StoreError):
+        store.pin(home, name)
+    assert store.accounts() == {}
+
+
+def test_consent_is_lost_when_identity_changes(store, account):
+    store.add_consent("s1", account)
+    assert store.has_consent("s1", account)
+    assert not store.has_consent("s1", replace(account, identity="other"))
+
+
+def test_consent_is_per_session_and_account(store, account):
+    store.add_consent("s1", account)
+    assert not store.has_consent("s2", account)
+    assert not store.has_consent("s1", replace(account, name="other"))
+
+
+def test_crossings_are_appended(store, home):
+    store.log_crossing(source="a", destination="b")
+    store.log_crossing(source="b", destination="a")
+    log = home / ".local/state/cerberus/crossings.jsonl"
+    lines = [json.loads(line) for line in log.read_text().splitlines()]
+    assert [line["source"] for line in lines] == ["a", "b"]
+    assert all(line["version"] == 1 and line["time"] for line in lines)
+
+
+def test_bad_identity_entry_is_reported_and_kept(store, home):
+    f = home / ".local/state/cerberus/identities.json"
+    f.parent.mkdir(parents=True)
+    content = '{"version": 1, "labels": {"claude": "work"}}'
+    f.write_text(content)
+    with pytest.raises(StoreError, match="identities.json"):
+        store.identity_label(Tool.CLAUDE, "id-1")
+    with pytest.raises(StoreError, match="identities.json"):
+        store.set_identity_label(Tool.CLAUDE, "id-1", Label.WORK)
+    assert f.read_text() == content
