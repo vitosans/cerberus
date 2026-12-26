@@ -41,8 +41,8 @@ def signal_group(process: subprocess.Popen) -> None:
         return  # reaped, so its number may be someone else's by now
     try:
         os.killpg(process.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
+    except (ProcessLookupError, PermissionError):
+        pass  # already ended, which macOS reports as not permitted
 
 
 class Children:

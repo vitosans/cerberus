@@ -70,10 +70,10 @@ def recognise(
     under another label: recorded, it would pass for the account's label.
     """
     seen = seen or {}
-    slow = adapter_for(account.tool).slow_identity
-    if slow and not needed and account.identity is not None:
-        return account, seen
     if login_key(account) not in seen:
+        slow = adapter_for(account.tool).slow_identity
+        if slow and not needed and account.identity is not None:
+            return account, seen
         seen = {**seen, login_key(account): read_login(account)}
     identity = seen[login_key(account)]
     if not identity or identity == account.identity:
@@ -139,10 +139,13 @@ def _sign_in(adapter: Adapter, account: Account, make_home: bool) -> None:
 
 
 def _check_login(account: Account, store: Store) -> None:
-    """Refuse a login that is unreadable or known under another label."""
+    """Refuse a login that is unreadable, missing or known under another label."""
     if account.identity == "":
         raise CommandError("The login cannot be read. Nothing was saved.")
     if account.identity is None:
+        if adapter_for(account.tool).slow_identity:
+            # Asked itself, the tool contradicts the sign-in that succeeded.
+            raise CommandError(f"{account.tool} names no login. Nothing was saved.")
         return
     known = store.identity_label(account.tool, account.identity)
     if known not in (Label.UNKNOWN, account.label):
@@ -183,6 +186,8 @@ def _state(account: Account) -> str:
     identity = read_login(account)
     if identity == "":
         return "login cannot be read"
+    if identity is None and adapter_for(account.tool).slow_identity:
+        return "not signed in"
     if account.identity is None:
         return "not recorded"
     if identity is None:

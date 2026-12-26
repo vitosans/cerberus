@@ -20,7 +20,7 @@ from fakes import (
 )
 
 from cerberus.adapters import ADAPTERS
-from cerberus.adapters.query import Children, UsageError, run_tool
+from cerberus.adapters.query import Children, UsageError, run_tool, signal_group
 from cerberus.models import Account, Label, Tool, Usage, Window
 from cerberus.usage import (
     cached,
@@ -375,6 +375,17 @@ def test_nothing_is_spawned_once_the_kill_has_begun():
         children.start(lambda: spawned.append(1))
 
     assert spawned == []
+
+
+@pytest.mark.parametrize("error", [ProcessLookupError, PermissionError])
+def test_a_group_that_already_ended_is_no_error(monkeypatch, error):
+    def killpg(group, signum):
+        raise error
+
+    with subprocess.Popen([sys.executable, "-c", ""]) as process:
+        monkeypatch.setattr(os, "killpg", killpg)
+
+        signal_group(process)
 
 
 GATHER = """

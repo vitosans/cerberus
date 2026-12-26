@@ -18,7 +18,7 @@ from cerberus.account_commands import (
     replace_missing,
 )
 from cerberus.adapters import NoAdapter
-from cerberus.launch import Seen, ToolMissing, start
+from cerberus.launch import Seen, ToolMissing, login_key, start
 from cerberus.models import Account, Label, Session, Tool, Usage
 from cerberus.output import age_text, clean, say, warn
 from cerberus.sessions import SessionIndex
@@ -108,24 +108,26 @@ def _run(args: argparse.Namespace, store: Store) -> int:
 
 def _continue(args: argparse.Namespace, store: Store) -> int:
     cwd = _here()
-    account, _ = resolve_account(store, args.account, cwd)
+    chosen, _ = resolve_account(store, args.account, cwd)
     index = SessionIndex(store)
     try:
-        session = next(iter(index.list(account, cwd)), None)
+        session = next(iter(index.list(chosen, cwd)), None)
         since = session.updated if session else 0
-        newer = index.latest_elsewhere(cwd, account, since)
+        newer = index.latest_elsewhere(cwd, chosen, since)
     except OSError as error:
         raise CommandError(
-            f"cannot list the sessions of {account.name}: {error}"
+            f"cannot list the sessions of {chosen.name}: {error}"
         ) from error
     if session is None:
-        warn(f"No session of {account.name} in this folder. Starting a new one.")
+        warn(f"No session of {chosen.name} in this folder. Starting a new one.")
     if newer:
         other, found = newer
         age = age_text(max(0, time.time() - found.updated))
         warn(f"Newer session here: {other.tool}, account {other.name}, {age} ago.")
     needed = session is not None or store.pin_for(cwd) is not None
-    account, seen = recognise(account, store, needed=needed)
+    account, seen = recognise(chosen, store, needed=needed)
+    if login_key(account) != login_key(chosen):  # the session is not in its folder
+        raise CommandError(f"{chosen.name} changed meanwhile: try again")
     if session is None:
         return _start(account, args, cwd, store, seen)
     # After recognise, which can give the login its label.

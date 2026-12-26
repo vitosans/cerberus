@@ -26,6 +26,7 @@ from cerberus import account_commands, cli, launch
 from cerberus import store as store_module
 from cerberus.adapters import ADAPTERS
 from cerberus.adapters.claude import ClaudeAdapter, project_dir_name
+from cerberus.adapters.codex import CodexAdapter
 from cerberus.cli import main, resolve_account
 from cerberus.models import Account, Label, Tool, Usage, Window
 from cerberus.store import StoreError
@@ -187,9 +188,9 @@ def fail_writing(monkeypatch, name):
     monkeypatch.setattr(store_module, "write_private", failing)
 
 
-def meanwhile(monkeypatch, change):
+def meanwhile(monkeypatch, change, adapter=ClaudeAdapter):
     """Another Cerberus makes a change right after the login was first read."""
-    real, pending = ClaudeAdapter.identity, [change]
+    real, pending = adapter.identity, [change]
 
     def identity(self, account):
         found = real(self, account)
@@ -197,7 +198,7 @@ def meanwhile(monkeypatch, change):
             pending.pop()()
         return found
 
-    monkeypatch.setattr(ClaudeAdapter, "identity", identity)
+    monkeypatch.setattr(adapter, "identity", identity)
 
 
 def one_error_line(capsys):
@@ -582,6 +583,40 @@ def test_codex_is_checked_once_for_a_pin_or_a_session(
     assert len(started.calls) == 1 and len(codex_starts(home)) == 1
 
 
+def test_a_login_recorded_meanwhile_is_still_compared(store, home, monkeypatch, capsys):
+    late = add(store, "late", Tool.CODEX, home=home / ".codex")
+    codex_sign_in(late.home, NEW_ID)
+    recorded = replace(late, identity=WORK_ID)
+    meanwhile(monkeypatch, lambda: store.save_account(recorded), CodexAdapter)
+    assert main(["run", "late"]) == 0
+    assert "different login" in one_error_line(capsys)
+    assert store.accounts()["late"] == recorded
+    assert len(codex_starts(home)) == 1
+
+
+@pytest.mark.parametrize("change", ["home", "tool"])
+def test_continue_stops_if_the_account_became_another_one(
+    store, home, folder, monkeypatch, started, capsys, change
+):
+    late = add(store, "late", home=home / ".claude-late")
+    sign_in(late.home, NEW_ID)
+    claude_session(late, folder, "s1", NEW_ID)
+    moved = {"home": home / ".claude-moved"} if change == "home" else {}
+    changed = replace(late, **(moved or {"tool": Tool.CODEX}))
+    meanwhile(monkeypatch, lambda: store.save_account(changed))
+    assert main(["continue", "late"]) == 1
+    assert "late changed meanwhile: try again" in one_error_line(capsys)
+    assert started.calls == []
+
+
+def test_adding_codex_is_refused_if_it_names_no_login_after_all(store, capsys):
+    # `codex login status` says signed in, and the server says signed out.
+    argv = ["account", "add", "codex", "--tool", "codex", "--label", "work"]
+    assert main(argv) == 1
+    assert "Nothing was saved" in one_error_line(capsys)
+    assert store.accounts() == {} and store.default() is None
+
+
 def test_a_codex_login_that_cannot_be_read_is_asked_about(
     home, folder, codex, started, asked
 ):
@@ -671,7 +706,9 @@ def test_add_without_an_identity_saves_none(store):
         ("agy", ".gemini/antigravity-cli"),
     ],
 )
-def test_default_homes_are_kept_and_never_made(store, home, tool, place):
+def test_default_homes_are_kept_and_never_made(store, home, tool, place, monkeypatch):
+    # The fake Codex keeps its login in the folder that must not be made.
+    monkeypatch.setattr(CodexAdapter, "identity", lambda self, account: NEW_ID)
     assert main(["account", "add", "a", "--tool", tool, "--label", "work"]) == 0
     assert store.accounts()["a"].home == home / place
     assert not (home / place).exists()
@@ -680,6 +717,7 @@ def test_default_homes_are_kept_and_never_made(store, home, tool, place):
 def test_first_account_becomes_the_default(store, home, capsys):
     assert main(ADD) == 0
     assert "default" in capsys.readouterr().out
+    codex_sign_in(home / ".codex", NEW_ID)
     codex = ["account", "add", "codex", "--tool", "codex", "--label", "work"]
     assert main(codex) == 0
     assert store.default() == "new"
@@ -757,6 +795,7 @@ def test_add_refuses_a_home_already_registered(store, work, home, capsys):
     assert main([*ADD, "--home", str(home / "link")]) == 1
     assert work.name in one_error_line(capsys)
     # The same folder for another tool is that tool's own business.
+    codex_sign_in(work.home, NEW_ID)
     codex = ["account", "add", "codex", "--tool", "codex", "--label", "work"]
     assert main([*codex, "--home", str(work.home)]) == 0
 
@@ -929,7 +968,9 @@ def test_list_shows_the_state_of_every_login(store, work, personal, home, capsys
     sign_in(personal.home, NEW_ID)
     broken = add(store, "broken", identity="dddddddd-1", home=home / ".claude-d")
     (broken.home / ".claude.json").write_text("{")
+    add(store, "late", home=home / ".claude-late")
     add(store, "codex", Tool.CODEX, home=home / ".codex")
+    add(store, "out", Tool.CODEX, home=home / ".codex-b", identity=WORK_ID)
     assert main(["account", "list"]) == 0
     output = capsys.readouterr().out
     lines = {line.split()[0]: line for line in output.splitlines()}
@@ -939,7 +980,8 @@ def test_list_shows_the_state_of_every_login(store, work, personal, home, capsys
     assert "personal" in lines[personal.name]
     assert "default" not in lines[personal.name]
     assert "login cannot be read" in lines["broken"]
-    assert "not recorded" in lines["codex"]
+    assert "not recorded" in lines["late"]
+    assert "not signed in" in lines["codex"] and "not signed in" in lines["out"]
     for hidden in (WORK_ID, NEW_ID, HOME_ID, "a@b.example"):
         assert hidden not in output
 
