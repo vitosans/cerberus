@@ -34,7 +34,19 @@ class _Pin:
     folder: Path
     name: str
     label: Label
+    identity: str | None
     exists: bool
+
+
+@dataclass(frozen=True)
+class _Review:
+    """What was found before a start: who is signed in and what to ask."""
+
+    account: Account
+    pin: _Pin | None
+    lines: tuple[str, ...]
+    crossing: Label | None
+    refused: bool
 
 
 def build(account: Account, args: Sequence[str], environ: Mapping[str, str]) -> Command:
@@ -67,8 +79,9 @@ def _pin(folder: Path, store: Store) -> _Pin | None:
     pinned_folder, name = found
     pinned = store.accounts().get(name)
     if pinned is None:
-        return _Pin(pinned_folder, name, Label.UNKNOWN, exists=False)
-    return _Pin(pinned_folder, name, _current(pinned, store).label, exists=True)
+        return _Pin(pinned_folder, name, Label.UNKNOWN, None, exists=False)
+    now = _current(pinned, store)
+    return _Pin(pinned_folder, name, now.label, now.identity, exists=True)
 
 
 def _one_line(text: object) -> str:
@@ -122,6 +135,34 @@ def _record_crossing(
         store.add_consent(resume.id, account)
 
 
+def _review(
+    account: Account,
+    folder: Path,
+    store: Store,
+    resume: Session | None,
+    content: Label | None,
+) -> _Review:
+    """Apply the policy. Only ALLOW passes silently and REFUSE is never asked."""
+    current = _current(account, store)
+    decisions: list[Decision] = []
+    lines: list[str] = []
+    crossing = None
+    if resume is not None or content is not None:
+        moving = Label.UNKNOWN if content is None else content
+        consented = resume is not None and store.has_consent(resume.id, current)
+        decisions.append(decide_resume(moving, current.label, consented))
+        if decisions[-1] is not Decision.ALLOW:
+            crossing = moving
+            lines = _crossing_lines(current, moving, resume)
+    pin = _pin(folder, store)
+    if pin:
+        decisions.append(decide_start(current.label, pin.label))
+        if decisions[-1] is not Decision.ALLOW:
+            lines.append(_pin_line(current, pin))
+    refused = Decision.REFUSE in decisions
+    return _Review(current, pin, tuple(lines), crossing, refused)
+
+
 def _approved(
     account: Account,
     folder: Path,
@@ -131,24 +172,20 @@ def _approved(
     ask: Callable[[Sequence[str]], bool],
 ) -> bool:
     """Ask at most once about the pin and the crossing together."""
-    current = _current(account, store)
-    lines: list[str] = []
-    crossing = None
-    if resume is not None or content is not None:
-        moving = Label.UNKNOWN if content is None else content
-        consented = resume is not None and store.has_consent(resume.id, current)
-        if decide_resume(moving, current.label, consented) is Decision.ASK:
-            crossing = moving
-            lines = _crossing_lines(current, moving, resume)
-    pin = _pin(folder, store)
-    if pin and decide_start(current.label, pin.label) is Decision.ASK:
-        lines.append(_pin_line(current, pin))
-    if not lines:
-        return True
-    if not ask([*lines, "Start anyway?"]):
+    review = _review(account, folder, store, resume, content)
+    if review.refused:
+        _report("Refused: these labels may not be mixed.")
         return False
-    if crossing is not None:
-        _record_crossing(store, current, crossing, resume)
+    if not review.lines:
+        return True
+    if not ask([*review.lines, "Start anyway?"]):
+        return False
+    # The yes covers the logins it was asked about, and no others.
+    if (_current(account, store), _pin(folder, store)) != (review.account, review.pin):
+        _report("Refused: the login changed while the question was open.")
+        return False
+    if review.crossing is not None:
+        _record_crossing(store, review.account, review.crossing, resume)
     return True
 
 
@@ -161,11 +198,14 @@ def _replace_process(
 ) -> int:
     try:
         os.chdir(folder)
+        # The tool must see the folder that was checked, not the caller's.
+        env = {k: v for k, v in command.env.items() if k != "OLDPWD"}
+        env["PWD"] = os.getcwd()
     except OSError as error:
         _report(f"cannot change folder: {error}")  # error quotes the path
         return _REFUSED
     try:
-        exec_(program, list(command.argv), command.env)
+        exec_(program, list(command.argv), env)
     except OSError as error:
         _report(f"cannot start {command.argv[0]}: {error}")
         return _CANNOT_EXEC
@@ -187,8 +227,12 @@ def start(
 
     Returns only if refused or the folder cannot be used (1), the program
     cannot be run (126) or it is missing (127). A stand-in exec_ that returns
-    gives 0.
+    gives 0. Raises ValueError for a session of another tool.
     """
+    if resume and resume.tool is not account.tool:
+        raise ValueError(
+            f"cannot resume a {resume.tool.value} session with {account.tool.value}"
+        )
     adapter = adapter_for(account.tool)
     resumed = adapter.resume_args(resume.id) if resume else ()
     command = build(account, (*resumed, *args), os.environ)

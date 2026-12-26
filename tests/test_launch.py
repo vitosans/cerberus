@@ -1,3 +1,4 @@
+import io
 import json
 import os
 import subprocess
@@ -11,6 +12,7 @@ from fakes import FakeAdapter, fake_tool
 from cerberus.adapters import ADAPTERS, NoAdapter, adapter_for
 from cerberus.launch import build, start
 from cerberus.models import Account, Label, Session, Tool
+from cerberus.policy import Decision
 
 
 @pytest.fixture
@@ -311,6 +313,8 @@ def test_real_exec_runs_the_tool_in_the_folder(home, account, folder):
     environ = {
         **os.environ,
         "ANTHROPIC_API_KEY": "k",
+        "PWD": "/somewhere/else",
+        "OLDPWD": "/somewhere/older",
         "PYTHONPATH": str(Path(__file__).parent),
     }
     done = subprocess.run(
@@ -326,3 +330,113 @@ def test_real_exec_runs_the_tool_in_the_folder(home, account, folder):
     assert record["args"] == ["hi"] and record["cwd"] == str(folder)
     assert record["env"]["CLAUDE_CONFIG_DIR"] == str(account.home)
     assert "ANTHROPIC_API_KEY" not in record["env"]
+    assert record["env"]["PWD"] == str(folder.resolve())
+    assert "OLDPWD" not in record["env"]
+
+
+@pytest.mark.parametrize("policy", ["decide_resume", "decide_start"])
+def test_a_policy_refusal_is_not_asked_about(
+    account, store, folder, personal, session, home, monkeypatch, policy
+):
+    monkeypatch.setattr(f"cerberus.launch.{policy}", lambda *_: Decision.REFUSE)
+    store.pin(folder, personal.name)
+    code, exec_, ask = run(
+        account, store, folder, resume=session, content=Label.WORK, answer=True
+    )
+    assert (code, exec_.calls, ask.calls, crossings(home)) == (1, [], [], [])
+    assert not store.has_consent(session.id, account)
+
+
+@pytest.mark.parametrize("switched", ["claude-work", "claude-home"])
+def test_login_that_changes_during_the_question_refuses(
+    account, store, folder, personal, session, home, adapter, capsys, switched
+):
+    store.pin(folder, personal.name)
+
+    def switch(lines):
+        adapter.identities[switched] = "id-9"
+        return True
+
+    exec_ = Exec()
+    code = start(
+        account,
+        [],
+        folder,
+        store,
+        resume=session,
+        content=Label.PERSONAL,
+        exec_=exec_,
+        ask=switch,
+    )
+    assert (code, exec_.calls, crossings(home)) == (1, [], [])
+    assert not store.has_consent(session.id, account)
+    error = capsys.readouterr().err
+    assert "login changed" in error and error.count("\n") == 1
+
+
+def test_label_that_changes_during_the_question_refuses(
+    account, store, folder, session, home, adapter
+):
+    adapter.identities[account.name] = "id-2"
+    store.set_identity_label(Tool.CLAUDE, "id-2", Label.PERSONAL)
+
+    def relabel(lines):
+        store.set_identity_label(Tool.CLAUDE, "id-2", Label.UNKNOWN)
+        return True
+
+    exec_ = Exec()
+    code = start(
+        account,
+        [],
+        folder,
+        store,
+        resume=session,
+        content=Label.WORK,
+        exec_=exec_,
+        ask=relabel,
+    )
+    assert (code, exec_.calls, crossings(home)) == (1, [], [])
+
+
+def test_resuming_another_tools_session_is_an_error(account, store, folder, session):
+    exec_, ask = Exec(), Ask(answer=True)
+    other = replace(session, tool=Tool.CODEX)
+    with pytest.raises(ValueError, match="codex"):
+        start(account, [], folder, store, resume=other, exec_=exec_, ask=ask)
+    assert (exec_.calls, ask.calls) == ([], [])
+
+
+def test_consent_is_stored_for_who_is_signed_in_now(
+    account, store, folder, session, adapter
+):
+    adapter.identities[account.name] = "id-2"
+    store.set_identity_label(Tool.CLAUDE, "id-2", Label.PERSONAL)
+    code, _, _ = run(
+        account, store, folder, resume=session, content=Label.WORK, answer=True
+    )
+    current = replace(account, identity="id-2", label=Label.PERSONAL)
+    assert code == 0
+    assert store.has_consent(session.id, current)
+    assert not store.has_consent(session.id, account)
+
+
+def test_default_ask_refuses_without_a_terminal(
+    account, store, folder, personal, monkeypatch
+):
+    monkeypatch.setattr(sys, "stdin", io.StringIO("y\n"))
+    store.pin(folder, personal.name)
+    exec_ = Exec()
+    assert start(account, [], folder, store, exec_=exec_) == 1
+    assert exec_.calls == []
+
+
+def test_yes_to_pin_and_crossing_logs_once_and_starts(
+    account, store, folder, personal, session, home
+):
+    store.pin(folder, personal.name)
+    code, exec_, ask = run(
+        account, store, folder, resume=session, content=Label.PERSONAL, answer=True
+    )
+    assert (code, len(exec_.calls), len(ask.calls)) == (0, 1, 1)
+    assert len(crossings(home)) == 1
+    assert store.has_consent(session.id, account)
