@@ -24,7 +24,7 @@ class StoreError(Exception):
     """A stored file or a requested change cannot be used."""
 
 
-def _check_name(name: str) -> None:
+def check_name(name: str) -> None:
     if not _NAME.fullmatch(name):
         raise StoreError(
             f"invalid account name {name!r}: use a-z, 0-9 and '-', "
@@ -203,7 +203,7 @@ class Store:
         return {name: _account_from_json(name, raw[name]) for name in raw}
 
     def save_account(self, account: Account) -> None:
-        _check_name(account.name)
+        check_name(account.name)
         entry = _account_to_json(account)
         if not _valid_entry(account.name, entry):
             raise StoreError(
@@ -238,13 +238,13 @@ class Store:
         return self._read_accounts()["default"]
 
     def set_default(self, name: str) -> None:
-        _check_name(name)
+        check_name(name)
         with self._locked():
             data = self._read_accounts()
             write_private(self._accounts_file, {**data, "default": name})
 
     def pin(self, folder: Path, name: str) -> None:
-        _check_name(name)
+        check_name(name)
         with self._locked():
             data = self._read_pins()
             pins = {**data["pins"], str(folder.resolve()): name}
@@ -274,6 +274,10 @@ class Store:
     def identity_label(self, tool: Tool, identity: str) -> Label:
         labels = self._read_identities()["labels"].get(tool.value, {})
         return Label(labels.get(identity, Label.UNKNOWN))
+
+    def identities(self, tool: Tool) -> frozenset[str]:
+        """Every login of the tool that has been given a label."""
+        return frozenset(self._read_identities()["labels"].get(tool.value, {}))
 
     def set_identity_label(self, tool: Tool, identity: str, label: Label) -> None:
         _check_identity(identity)

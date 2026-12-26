@@ -1,0 +1,315 @@
+"""The cerberus command: reads its arguments and calls the parts that do it."""
+
+import argparse
+import json
+import math
+import shutil
+import sys
+import time
+from collections.abc import Sequence
+from pathlib import Path
+
+from cerberus import account_commands
+from cerberus.account_commands import (
+    HOW_TO_ADD,
+    CommandError,
+    find_account,
+    recognise,
+)
+from cerberus.adapters import NoAdapter
+from cerberus.launch import ToolMissing, start
+from cerberus.models import Account, Label, Session, Tool, Usage
+from cerberus.output import age_text, clean, say, warn
+from cerberus.sessions import SessionIndex
+from cerberus.store import Store, StoreError
+from cerberus.usage import gather, table
+
+_FAILED = 1
+_WRONG_USAGE = 2
+_MISSING = 127
+_INTERRUPTED = 130
+_NOT_CHECKED = (
+    "Arguments after -- go straight to the tool and are not checked, so a "
+    "resume flag there skips the work/personal check."
+)
+
+
+class NoChoice(CommandError):
+    """No account was named, pinned or made the default."""
+
+    def __init__(self, message: str):
+        super().__init__(message, _WRONG_USAGE)
+
+
+def resolve_account(store: Store, name: str | None, cwd: Path) -> tuple[Account, str]:
+    """The account to use and why: named, then the nearest pin, then the default.
+
+    One that is missing is an error, never a reason to use the next.
+    """
+    if name is not None:
+        return find_account(store, name), "named"
+    accounts = store.accounts()
+    if pin := store.pin_for(cwd):
+        folder, pinned = pin
+        if pinned not in accounts:
+            raise CommandError(
+                f"{folder} is pinned to {pinned}, which does not exist. "
+                "There, use: cerberus pin ACCOUNT, or cerberus pin --clear"
+            )
+        return accounts[pinned], f"pinned at {folder}"
+    default = store.default()
+    if default is None:
+        raise NoChoice(
+            "No account is named, pinned or the default. Name one, or use: "
+            "cerberus account default NAME"
+            if accounts
+            else HOW_TO_ADD
+        )
+    if default not in accounts:
+        raise CommandError(
+            f"The default account {default} does not exist. "
+            "Use: cerberus account default NAME"
+        )
+    return accounts[default], "default"
+
+
+def _here() -> Path:
+    try:
+        return Path.cwd()
+    except OSError as error:
+        raise CommandError(f"cannot use the current folder: {error}") from error
+
+
+def _start(
+    account: Account,
+    args: argparse.Namespace,
+    cwd: Path,
+    store: Store,
+    *,
+    resume: Session | None = None,
+    content: Label | None = None,
+) -> int:
+    try:
+        return start(account, args.rest, cwd, store, resume=resume, content=content)
+    except ValueError as error:
+        raise CommandError(str(error)) from error
+
+
+def _run(args: argparse.Namespace, store: Store) -> int:
+    cwd = _here()
+    account, _ = resolve_account(store, args.account, cwd)
+    return _start(recognise(account, store), args, cwd, store)
+
+
+def _continue(args: argparse.Namespace, store: Store) -> int:
+    cwd = _here()
+    chosen, _ = resolve_account(store, args.account, cwd)
+    account = recognise(chosen, store)
+    index = SessionIndex(store)
+    try:
+        session = next(iter(index.list(account, cwd)), None)
+        since = session.updated if session else 0
+        newer = index.latest_elsewhere(cwd, account, since)
+    except OSError as error:
+        raise CommandError(
+            f"cannot list the sessions of {account.name}: {error}"
+        ) from error
+    if session is None:
+        warn(f"No session of {account.name} in this folder. Starting a new one.")
+    if newer:
+        other, found = newer
+        age = age_text(max(0, time.time() - found.updated))
+        warn(f"Newer session here: {other.tool}, account {other.name}, {age} ago.")
+    if session is None:
+        return _start(account, args, cwd, store)
+    content = index.label(session, account)
+    return _start(account, args, cwd, store, resume=session, content=content)
+
+
+def _usage_json(account: Account, usage: Usage) -> dict:
+    """Without Infinity, which is not JSON."""
+    unlimited = usage.credits == math.inf
+    return {
+        "tool": account.tool,
+        "label": account.label,
+        "windows": [
+            {
+                "name": clean(window.name),
+                "percent_left": window.percent_left,
+                "resets": window.resets and clean(window.resets),
+                "resets_at": window.resets_at,
+            }
+            for window in usage.windows
+        ],
+        "credits": None if unlimited else usage.credits,
+        "unlimited": unlimited,
+        "measured_at": usage.measured_at or None,
+        "error": usage.error and clean(usage.error),
+    }
+
+
+def _usage(args: argparse.Namespace, store: Store) -> int:
+    accounts = store.accounts()
+    if not accounts and not args.json:
+        say(HOW_TO_ADD)
+        return 0
+    usages = gather(accounts.values(), store)
+    if args.json:
+        data = {n: _usage_json(a, usages[n]) for n, a in accounts.items()}
+        print(json.dumps(data, indent=2, allow_nan=False))
+    else:
+        width = shutil.get_terminal_size().columns
+        print(table(accounts.values(), usages, time.time(), width))
+    return 0
+
+
+def _show_pin(store: Store, cwd: Path) -> int:
+    if store.pin_for(cwd) is None:
+        say("No pin applies here.")
+    try:
+        account, why = resolve_account(store, None, cwd)
+    except NoChoice as error:
+        say(str(error))
+        return 0
+    say(f"A start here uses {account.name} ({account.tool}, {account.label}): {why}.")
+    return 0
+
+
+def _clear_pin(store: Store, cwd: Path) -> int:
+    removed = store.unpin(cwd)
+    say(f"Unpinned {cwd}." if removed else "This folder has no pin of its own.")
+    if pin := store.pin_for(cwd):
+        say(f"The pin at {pin[0]} to {pin[1]} still applies.")
+    return 0
+
+
+def _pin(args: argparse.Namespace, store: Store) -> int:
+    cwd = _here()
+    if args.clear:
+        return _clear_pin(store, cwd)
+    if args.account is None:
+        return _show_pin(store, cwd)
+    account = find_account(store, args.account)
+    store.pin(cwd, account.name)
+    say(f"Pinned {cwd} to {account.name} ({account.label}).")
+    return 0
+
+
+def _add_account_commands(commands: argparse._SubParsersAction) -> None:
+    group = commands.add_parser("account", help="manage accounts", allow_abbrev=False)
+    actions = group.add_subparsers(required=True, metavar="COMMAND")
+    labels = [Label.WORK.value, Label.PERSONAL.value]
+
+    def action(name: str, handler, about: str, usage: str | None = None):
+        parser = actions.add_parser(
+            name, help=about, description=about, usage=usage, allow_abbrev=False
+        )
+        parser.set_defaults(handler=handler)
+        return parser
+
+    add = action(
+        "add",
+        account_commands.add,
+        "add an account, signing in if needed; EXTRA_ARGS go to every start, unchecked",
+        "cerberus account add NAME --tool TOOL --label LABEL [--home PATH] "
+        "[-- EXTRA_ARGS]",
+    )
+    add.add_argument("name", metavar="NAME")
+    add.add_argument("--tool", required=True, choices=[tool.value for tool in Tool])
+    add.add_argument("--label", required=True, choices=labels)
+    add.add_argument("--home", metavar="PATH", help="the tool's own folder")
+    add.set_defaults(takes_rest=True)
+    action("list", account_commands.show, "show every account and its login")
+    for name, handler, about in (
+        (
+            "default",
+            account_commands.set_default,
+            "set the account used where nothing is pinned",
+        ),
+        ("remove", account_commands.remove, "forget an account, keeping its files"),
+    ):
+        action(name, handler, about).add_argument("name", metavar="NAME")
+    label = action(
+        "label",
+        account_commands.set_label,
+        "label whoever is signed in to an account now, or one login by its ID",
+        "cerberus account label (NAME | --identity TOOL:ID) LABEL",
+    )
+    label.add_argument("name", metavar="NAME", nargs="?")
+    label.add_argument("--identity", metavar="TOOL:ID")
+    label.add_argument("label", metavar="LABEL", choices=labels, help="work|personal")
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="cerberus",
+        description="Start Claude, Codex and agy on work and personal accounts.",
+        allow_abbrev=False,
+    )
+    parser.set_defaults(takes_rest=False)
+    commands = parser.add_subparsers(metavar="COMMAND")
+    for name, handler, about in (
+        ("run", _run, "start a tool on an account"),
+        ("continue", _continue, "resume this folder's latest session, or start one"),
+    ):
+        command = commands.add_parser(
+            name,
+            help=about,
+            description=f"{about}. {_NOT_CHECKED}",
+            usage=f"cerberus {name} [ACCOUNT] [-- ARGS]",
+            allow_abbrev=False,
+        )
+        command.add_argument("account", metavar="ACCOUNT", nargs="?")
+        command.set_defaults(handler=handler, takes_rest=True)
+    usage = commands.add_parser(
+        "usage", help="limits for every account", allow_abbrev=False
+    )
+    usage.add_argument("--json", action="store_true")
+    usage.set_defaults(handler=_usage)
+    pin = commands.add_parser(
+        "pin", help="show or set the account for this folder", allow_abbrev=False
+    )
+    choice = pin.add_mutually_exclusive_group()
+    choice.add_argument("account", metavar="ACCOUNT", nargs="?")
+    choice.add_argument("--clear", action="store_true", help="remove this folder's pin")
+    pin.set_defaults(handler=_pin)
+    _add_account_commands(commands)
+    return parser
+
+
+def _parse(argv: Sequence[str]) -> argparse.Namespace | None:
+    """None without a command. What follows the first -- is never looked at."""
+    own, rest = list(argv), None
+    if "--" in own:
+        split = own.index("--")
+        own, rest = own[:split], tuple(own[split + 1 :])
+    parser = _parser()
+    args = parser.parse_args(own)
+    if "handler" not in args:
+        parser.print_help()
+        return None
+    if rest is not None and not args.takes_rest:
+        parser.error("this command takes no arguments after --")
+    args.rest = rest or ()
+    return args
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    try:
+        args = _parse(sys.argv[1:] if argv is None else argv)
+        if args is None:
+            return _WRONG_USAGE
+        return args.handler(args, Store(Path.home()))
+    except SystemExit as error:  # from argparse, for --help or wrong usage
+        return error.code
+    except KeyboardInterrupt:
+        return _INTERRUPTED
+    except CommandError as error:
+        warn(str(error))
+        return error.code
+    except ToolMissing as error:
+        warn(str(error))
+        return _MISSING
+    except (StoreError, NoAdapter) as error:
+        warn(str(error))
+        return _FAILED

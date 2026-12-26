@@ -55,7 +55,7 @@ def build(account: Account, args: Sequence[str], environ: Mapping[str, str]) -> 
     return Command((adapter.binary, *account.extra_args, *args), env, removed)
 
 
-def _find(binary: str, env: Mapping[str, str]) -> str:
+def find_program(binary: str, env: Mapping[str, str]) -> str:
     """Absolute path of binary, fixed before the working folder changes."""
     found = shutil.which(binary, path=env.get("PATH", os.defpath))
     if found is None:
@@ -241,7 +241,7 @@ def start(
     resumed = adapter.resume_args(resume.id) if resume else ()
     command = build(account, (*resumed, *args), os.environ)
     try:
-        program = _find(adapter.binary, command.env)
+        program = find_program(adapter.binary, command.env)
     except ToolMissing as error:
         _report(str(error))
         return _MISSING

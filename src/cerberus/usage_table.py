@@ -7,22 +7,13 @@ from collections.abc import Iterable
 
 from cerberus.adapters.query import reset_text
 from cerberus.models import Account, Usage, Window
+from cerberus.output import age_text, clean
 
 _SHOW_AGE_AFTER = 300
-_EMAIL = re.compile(r"\S*@\S*")
 _ZONE = re.compile(r"\s*\([^()]*\)\s*$")
 _SHORTEST_CUT_REASON = len("unknown: …")
 _SHORTEST_NAME = 8
 _SHORTEST_LABEL = 4
-
-
-def _clean(text: str) -> str:
-    """Without addresses or control characters, which could redraw the screen."""
-    safe = "".join(
-        " " if unicodedata.category(char)[0] == "C" or char in "\u2028\u2029" else char
-        for char in text
-    )
-    return _EMAIL.sub("[hidden]", safe)
 
 
 def _char_width(char: str) -> int:
@@ -49,14 +40,6 @@ def _cut(text: str, width: int) -> str:
 
 def _pad(text: str, width: int) -> str:
     return text + " " * (width - _width(text))
-
-
-def _age(seconds: float) -> str:
-    if seconds < 3600:
-        return f"{int(seconds // 60)}m"
-    if seconds < 2 * 86400:
-        return f"{int(seconds // 3600)}h"
-    return f"{int(seconds // 86400)}d"
 
 
 def _percent(left: float) -> str:
@@ -93,18 +76,18 @@ def _numbers(usage: Usage, reset: bool, short: bool) -> list[str]:
     if usage.credits is not None:
         amount = "unlimited" if usage.credits == math.inf else f"{usage.credits:.2f}"
         numbers.append(f"{amount} credits")
-    return [_clean(number) for number in numbers]
+    return [clean(number) for number in numbers]
 
 
 def _notes(usage: Usage, now: float) -> list[str]:
     """What comes before the numbers: why they are old, and how old."""
     notes = [] if usage.error is None else [f"unknown: {usage.error}"]
     if not usage.windows and usage.credits is None:
-        return [_clean(note) for note in notes] or ["no limits reported"]
+        return [clean(note) for note in notes] or ["no limits reported"]
     age = now - usage.measured_at
     if age > _SHOW_AGE_AFTER or usage.error is not None:
-        notes.append(f"as of {_age(max(0, age))} ago")
-    return [_clean(note) for note in notes]
+        notes.append(f"as of {age_text(max(0, age))} ago")
+    return [clean(note) for note in notes]
 
 
 def _compose(
@@ -183,7 +166,7 @@ def table(
     width: int,
 ) -> str:
     """One line per account, no wider than width."""
-    rows = [(_clean(a.name), _clean(a.label.value), a.name) for a in accounts]
+    rows = [(clean(a.name), clean(a.label.value), a.name) for a in accounts]
     names = max((_width(row[0]) for row in rows), default=0)
     names = min(names, width // 4)
     labels = max((_width(row[1]) for row in rows), default=0)

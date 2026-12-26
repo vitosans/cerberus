@@ -1,0 +1,859 @@
+import json
+import math
+import os
+import stat
+import subprocess
+import sys
+import time
+
+import pytest
+from fakes import (
+    agy_database,
+    agy_transcript,
+    codex_meta,
+    codex_user,
+    fake_tool,
+    not_root,
+    write_records,
+)
+
+from cerberus import account_commands, cli, launch
+from cerberus.adapters import ADAPTERS
+from cerberus.adapters.claude import project_dir_name
+from cerberus.cli import main, resolve_account
+from cerberus.models import Account, Label, Tool, Usage, Window
+
+WORK_ID = "aaaaaaaa-work-0000"
+HOME_ID = "bbbbbbbb-home-0000"
+NEW_ID = "cccccccc-new-0000"
+STATUS = {
+    "claude": ["auth", "status"],
+    "codex": ["login", "status"],
+    "agy": ["login", "--status"],
+}
+LOGIN = {"claude": ["auth", "login"], "codex": ["login"], "agy": ["login"]}
+
+# Logs every call. Signed in while NAME.in exists, which logging in creates.
+SCRIPT = """
+base = {base!r}
+with open(base + '.calls', 'a') as file:
+    file.write(json.dumps(record) + chr(10))
+args = sys.argv[1:]
+if args == {status!r}:
+    sys.exit(0 if os.path.exists(base + '.in') else 1)
+if args == {login!r}:
+    folder = os.environ.get('CLAUDE_CONFIG_DIR')
+    if folder:
+        record['mode'] = os.stat(folder).st_mode & 0o777
+        with open(base + '.login', 'w') as file:
+            json.dump(record, file)
+    exec(open(base + '.plan').read())
+"""
+
+
+@pytest.fixture(autouse=True)
+def tools(home, monkeypatch):
+    """All three tools, signed in, alone on PATH. Nothing real can be reached."""
+    for name, status in STATUS.items():
+        script = SCRIPT.format(base=str(home / name), status=status, login=LOGIN[name])
+        fake_tool(home, name, script)
+        (home / f"{name}.in").touch()
+        (home / f"{name}.plan").write_text("open(base + '.in', 'w').close()")
+    monkeypatch.setenv("PATH", str(home / "bin"))
+    for adapter in ADAPTERS.values():
+        for name in adapter.scrub:
+            monkeypatch.delenv(name, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def folder(home, monkeypatch):
+    path = home / "project"
+    path.mkdir()
+    monkeypatch.chdir(path)
+    return path
+
+
+class Exec:
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, file, argv, env):
+        self.calls.append((argv, env))
+
+    @property
+    def argv(self):
+        return self.calls[-1][0]
+
+
+@pytest.fixture(autouse=True)
+def started(monkeypatch):
+    """What would have replaced this process."""
+    fake = Exec()
+    monkeypatch.setitem(launch.start.__kwdefaults__, "exec_", fake)
+    return fake
+
+
+@pytest.fixture
+def asked(monkeypatch):
+    """Questions asked, all answered yes."""
+    questions = []
+
+    def ask(lines):
+        questions.append("\n".join(lines))
+        return True
+
+    monkeypatch.setitem(launch.start.__kwdefaults__, "ask", ask)
+    return questions
+
+
+def sign_in(folder, identity):
+    """Claude's state file. The default folder keeps it beside itself."""
+    folder.mkdir(parents=True, exist_ok=True)
+    place = folder.parent if folder.name == ".claude" else folder
+    state = {"oauthAccount": {"accountUuid": identity, "emailAddress": "a@b.example"}}
+    (place / ".claude.json").write_text(json.dumps(state))
+
+
+def add(store, name, tool=Tool.CLAUDE, label=Label.WORK, identity=None, home=None):
+    account = Account(name, tool, label, home, identity=identity)
+    store.save_account(account)
+    if identity:
+        store.set_identity_label(tool, identity, label)
+        if tool is Tool.CLAUDE:
+            sign_in(home, identity)
+    return account
+
+
+@pytest.fixture
+def work(home, store):
+    account = add(store, "claude-work", identity=WORK_ID, home=home / ".claude-work")
+    store.set_default("claude-work")
+    return account
+
+
+@pytest.fixture
+def personal(home, store):
+    return add(
+        store,
+        "claude-home",
+        label=Label.PERSONAL,
+        identity=HOME_ID,
+        home=home / ".claude",
+    )
+
+
+def claude_session(account, folder, session_id, owner, *, age=0, title="secret plan"):
+    path = write_records(
+        account.home / "projects" / project_dir_name(folder) / f"{session_id}.jsonl",
+        {"type": "session-owner", "accountUuid": owner},
+        {"type": "user", "cwd": str(folder), "message": {"content": title}},
+    )
+    when = time.time() - age
+    os.utime(path, (when, when))
+    return path
+
+
+def codex_session(home, folder, session_id="c1", owner="acct-aaaa-1"):
+    name = f"rollout-2026-12-25T10-00-00-{session_id}.jsonl"
+    path = home / "sessions" / "2026" / "12" / "25" / name
+    meta = codex_meta(session_id, str(folder), owner)
+    return write_records(path, meta, codex_user("secret codex plan"))
+
+
+def calls(home, name="claude"):
+    log = home / f"{name}.calls"
+    if not log.exists():
+        return []
+    return [json.loads(line)["args"] for line in log.read_text().splitlines()]
+
+
+def one_error_line(capsys):
+    error = capsys.readouterr().err
+    assert error.count("\n") == 1 and "Traceback" not in error
+    return error
+
+
+ADD = ["account", "add", "new", "--tool", "claude", "--label", "work"]
+
+
+# Choosing an account
+
+
+def test_named_beats_pin_beats_default(store, work, personal, folder, home):
+    third = add(store, "third", home=home / ".claude-3")
+    store.pin(folder, personal.name)
+    assert resolve_account(store, "third", folder) == (third, "named")
+    found, why = resolve_account(store, None, folder / "sub")
+    assert found == personal and why == f"pinned at {folder}"
+    assert resolve_account(store, None, home) == (work, "default")
+
+
+def test_no_account_explains_how_to_add_one(capsys):
+    assert main(["run"]) == 2
+    assert "cerberus account add" in one_error_line(capsys)
+
+
+def test_no_default_asks_for_a_name(store, personal, capsys, started):
+    assert main(["run"]) == 2
+    assert "cerberus account default" in one_error_line(capsys)
+    assert started.calls == []
+
+
+@pytest.mark.parametrize("command", ["run", "continue"])
+def test_missing_pin_or_default_never_falls_through(
+    store, work, folder, command, capsys, started
+):
+    store.pin(folder, "gone")
+    assert main([command]) == 1
+    assert "gone" in one_error_line(capsys)
+    store.unpin(folder)
+    store.set_default("lost")
+    assert main([command]) == 1
+    assert "lost" in one_error_line(capsys)
+    assert started.calls == []
+
+
+def test_unknown_name_is_an_error(work, capsys, started):
+    assert main(["run", "nobody"]) == 1
+    assert "nobody" in one_error_line(capsys)
+    assert started.calls == []
+
+
+# Parsing
+
+
+def test_no_arguments_prints_help(capsys):
+    assert main([]) == 2
+    assert "usage: cerberus" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["nonsense"],
+        ["account"],
+        ["usage", "--js"],
+        ["usage", "--", "x"],
+        ["pin", "claude-work", "--clear"],
+        ["account", "label", "work"],
+        ["account", "label", "claude-work", "unknown"],
+        ["account", "label", "claude-work", "--identity", "claude:x", "work"],
+        ["account", "label", "--identity", "nothing", "work"],
+        ["account", "label", "--identity", "claude:", "work"],
+        ["account", "add", "x", "--tool", "claude", "--label", "unknown"],
+        ["account", "add", "x", "--tool", "claude", "--label", "work", "--home", ""],
+    ],
+)
+def test_wrong_usage_returns_2(work, argv, capsys):
+    assert main(argv) == 2
+    assert capsys.readouterr().err
+
+
+@pytest.mark.parametrize("command", ["run", "continue"])
+def test_help_says_arguments_after_dashes_are_not_checked(command, capsys):
+    assert main([command, "--help"]) == 0
+    text = " ".join(capsys.readouterr().out.split())
+    assert "straight to the tool and are not checked" in text
+    assert "skips the work/personal check" in text
+
+
+def test_everything_after_the_first_dashes_goes_to_the_tool(work, started):
+    rest = ["--help", "-p", "a  b", "--", "--clear"]
+    assert main(["run", "--", *rest]) == 0
+    assert started.argv == ["claude", *rest]
+    assert main(["run", "claude-work", "--", *rest]) == 0
+    assert started.argv == ["claude", *rest]
+
+
+# run and continue
+
+
+def test_run_starts_the_account(work, started):
+    assert main(["run"]) == 0
+    argv, env = started.calls[0]
+    assert argv == ["claude"] and env["CLAUDE_CONFIG_DIR"] == str(work.home)
+
+
+def test_run_in_a_folder_pinned_to_the_other_label_is_refused(
+    store, work, personal, folder, started
+):
+    store.pin(folder, personal.name)
+    assert main(["run", work.name]) == 1
+    assert started.calls == []
+
+
+def test_missing_tool_returns_127(work, home, capsys):
+    (home / "bin" / "claude").unlink()
+    assert main(["run"]) == 127
+    assert "not installed" in one_error_line(capsys)
+
+
+def test_continue_resumes_latest_in_this_folder(work, folder, home, started):
+    claude_session(work, folder, "old", WORK_ID, age=100)
+    claude_session(work, folder, "new", WORK_ID, age=10)
+    claude_session(work, home / "other", "else", WORK_ID)
+    assert main(["continue", "--", "-x"]) == 0
+    assert started.argv == ["claude", "--resume", "new", "-x"]
+
+
+def test_continue_starts_new_when_there_is_none(work, started, capsys):
+    assert main(["continue"]) == 0
+    assert started.argv == ["claude"]
+    error = one_error_line(capsys)
+    assert "No session" in error and "new one" in error
+
+
+def test_continue_mentions_newer_session_elsewhere_but_stays(
+    store, work, folder, home, started, capsys
+):
+    claude_session(work, folder, "mine", WORK_ID, age=7200)
+    codex = add(store, "codex-home", Tool.CODEX, Label.PERSONAL, home=home / ".codex")
+    path = codex_session(codex.home, folder)
+    when = time.time() - 660
+    os.utime(path, (when, when))
+    assert main(["continue"]) == 0
+    assert started.argv == ["claude", "--resume", "mine"]
+    error = one_error_line(capsys)
+    assert "codex" in error and "codex-home" in error and "11m" in error
+    assert "secret" not in error
+
+
+def test_continue_is_silent_about_older_sessions_elsewhere(
+    work, personal, folder, capsys
+):
+    claude_session(personal, folder, "older", HOME_ID, age=100)
+    claude_session(work, folder, "mine", WORK_ID)
+    assert main(["continue"]) == 0
+    assert capsys.readouterr().err == ""
+
+
+def test_continue_with_work_session_on_personal_is_refused_without_terminal(
+    work, personal, folder, started, capsys
+):
+    claude_session(personal, folder, "s1", WORK_ID)
+    assert main(["continue", personal.name]) == 1
+    assert started.calls == []
+    output = capsys.readouterr().out
+    assert "work → personal" in output and "needs a terminal" in output
+
+
+def test_continue_with_an_unknown_owner_asks(personal, folder, started, asked):
+    claude_session(personal, folder, "s1", "someone-else")
+    assert main(["continue", personal.name]) == 0
+    assert len(asked) == 1 and "Could not tell" in asked[0]
+
+
+def test_continue_labels_agy_sessions_by_the_account(store, folder, home, started):
+    agy = home / ".gemini" / "antigravity-cli"
+    add(store, "agy", Tool.AGY, Label.PERSONAL, home=agy)
+    row = ("g1", "title", "2026-12-25 23:03:43+00:00", f'["file://{folder}"]')
+    agy_database(agy, row)
+    agy_transcript(agy, "g1", "hello")
+    assert main(["continue", "agy"]) == 0
+    assert started.argv == ["agy", "--conversation", "g1"]
+
+
+@not_root
+def test_continue_with_unlistable_sessions_is_one_line(
+    work, folder, locked, started, capsys
+):
+    locked(claude_session(work, folder, "s1", WORK_ID).parent)
+    assert main(["continue"]) == 1
+    assert "sessions" in one_error_line(capsys)
+    assert started.calls == []
+
+
+def test_value_error_from_start_is_one_line(work, monkeypatch, capsys):
+    def start(*args, **kwargs):
+        raise ValueError("cannot resume\na session")
+
+    monkeypatch.setattr(cli, "start", start)
+    assert main(["run"]) == 1
+    assert "cannot resume a session" in one_error_line(capsys)
+
+
+def test_vanished_folder_is_one_line(work, folder, capsys):
+    folder.rmdir()
+    assert main(["run"]) == 1
+    one_error_line(capsys)
+
+
+def test_ctrl_c_returns_130(work, monkeypatch):
+    def start(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "start", start)
+    assert main(["run"]) == 130
+
+
+# Identities seen after adding
+
+
+@pytest.mark.parametrize("command", ["run", "continue"])
+def test_first_seen_identity_is_recorded_and_labelled(store, home, command):
+    account = add(store, "late", label=Label.PERSONAL, home=home / ".claude-late")
+    sign_in(account.home, NEW_ID)
+    assert main([command, "late"]) == 0
+    assert store.accounts()["late"].identity == NEW_ID
+    assert store.identity_label(Tool.CLAUDE, NEW_ID) is Label.PERSONAL
+
+
+def test_first_seen_identity_known_as_the_other_label_keeps_that_label(
+    store, home, folder, work, started, capsys
+):
+    late = add(store, "late", label=Label.PERSONAL, home=home / ".claude-late")
+    sign_in(late.home, WORK_ID)
+    store.pin(folder, "late")
+    claude_session(late, folder, "s1", HOME_ID)
+    store.set_identity_label(Tool.CLAUDE, HOME_ID, Label.PERSONAL)
+    # Personal content on a login known as work: the start must be told so.
+    assert main(["continue", "late"]) == 1
+    output = capsys.readouterr()
+    assert "personal → work" in output.out
+    assert "account label late" in output.err
+    assert store.identity_label(Tool.CLAUDE, WORK_ID) is Label.WORK
+    assert started.calls == []
+
+
+@pytest.mark.parametrize("damaged", ["{", '{"oauthAccount": {}}'])
+def test_unreadable_login_is_never_recorded(store, home, damaged):
+    account = add(store, "late", home=home / ".claude-late")
+    account.home.mkdir()
+    (account.home / ".claude.json").write_text(damaged)
+    assert main(["run", "late"]) == 0
+    assert store.accounts()["late"] == account
+
+
+def test_changed_identity_is_unlabelled_until_relabelled(
+    store, personal, folder, started, capsys
+):
+    claude_session(personal, folder, "s1", HOME_ID)
+    sign_in(personal.home, NEW_ID)
+    assert main(["continue", personal.name]) == 1
+    output = capsys.readouterr()
+    assert output.err.count("\n") == 1
+    assert "different login" in output.err
+    assert f"cerberus account label {personal.name}" in output.err
+    assert "personal → unknown" in output.out
+    assert store.accounts()[personal.name] == personal
+    assert store.identity_label(Tool.CLAUDE, NEW_ID) is Label.UNKNOWN
+
+    assert main(["account", "label", personal.name, "personal"]) == 0
+    assert store.accounts()[personal.name].identity == NEW_ID
+    assert main(["continue", personal.name]) == 0
+    assert started.argv == ["claude", "--resume", "s1"]
+
+
+# account add
+
+
+def test_add_runs_login_only_when_signed_out(store, home):
+    assert main(ADD) == 0
+    assert calls(home) == [["auth", "status"]]
+    (home / "claude.in").unlink()
+    other = [*ADD, "--home", "~/.claude-b"]
+    other[2] = "second"
+    assert main(other) == 0
+    expected = [["auth", "status"], ["auth", "login"], ["auth", "status"]]
+    assert calls(home)[1:] == expected
+    assert set(store.accounts()) == {"new", "second"}
+
+
+def test_add_logs_in_with_the_accounts_environment(home, monkeypatch, store):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "hunter2")
+    (home / "claude.in").unlink()
+    assert main([*ADD, "--home", "~/deep/../deep/.c/", "--", "--x", "y z"]) == 0
+    record = json.loads((home / "claude.login").read_text())
+    assert record["env"]["CLAUDE_CONFIG_DIR"] == str(home / "deep" / ".c")
+    assert "ANTHROPIC_API_KEY" not in record["env"]
+    assert record["mode"] == 0o700
+    account = store.accounts()["new"]
+    assert account.home == home / "deep" / ".c"
+    assert account.extra_args == ("--x", "y z")
+
+
+def test_add_records_identity_and_its_label(store, home):
+    sign_in(home / ".claude", NEW_ID)
+    assert main(ADD) == 0
+    account = store.accounts()["new"]
+    assert account.identity == NEW_ID and account.label is Label.WORK
+    assert account.home == home / ".claude"
+    assert store.identity_label(Tool.CLAUDE, NEW_ID) is Label.WORK
+
+
+def test_add_without_an_identity_saves_none(store):
+    assert main(ADD) == 0
+    assert store.accounts()["new"].identity is None
+
+
+@pytest.mark.parametrize(
+    "tool, place",
+    [
+        ("claude", ".claude"),
+        ("codex", ".codex"),
+        ("agy", ".gemini/antigravity-cli"),
+    ],
+)
+def test_default_homes_are_kept_and_never_made(store, home, tool, place):
+    assert main(["account", "add", "a", "--tool", tool, "--label", "work"]) == 0
+    assert store.accounts()["a"].home == home / place
+    assert not (home / place).exists()
+
+
+def test_first_account_becomes_the_default(store, home, capsys):
+    assert main(ADD) == 0
+    assert "default" in capsys.readouterr().out
+    codex = ["account", "add", "codex", "--tool", "codex", "--label", "work"]
+    assert main(codex) == 0
+    assert store.default() == "new"
+    assert "default" not in capsys.readouterr().out
+
+
+def test_add_refuses_a_login_known_under_another_label(store, work, home, capsys):
+    sign_in(home / ".claude", WORK_ID)
+    argv = [*ADD[:-1], "personal"]
+    assert main(argv) == 1
+    error = one_error_line(capsys)
+    assert "work" in error and WORK_ID not in error
+    assert set(store.accounts()) == {work.name}
+    assert store.identity_label(Tool.CLAUDE, WORK_ID) is Label.WORK
+    # The command it names works as printed.
+    command = error[error.index("cerberus account label") :].split()[1:]
+    assert main([word.strip("`.") for word in command]) == 0
+    assert main(argv) == 0
+
+
+def test_add_refuses_an_unreadable_login(store, home, capsys):
+    (home / ".claude.json").write_text("{")
+    assert main(ADD) == 1
+    assert "cannot be read" in one_error_line(capsys)
+    assert store.accounts() == {}
+
+
+@pytest.mark.parametrize("plan", ["sys.exit(3)", "pass"])
+def test_failed_login_saves_nothing(store, home, plan, capsys):
+    (home / "claude.in").unlink()
+    (home / "claude.plan").write_text(plan)
+    assert main(ADD) == 1
+    assert "saved" in capsys.readouterr().err
+    assert store.accounts() == {} and store.default() is None
+
+
+def test_add_with_a_missing_tool_returns_127(store, home, capsys):
+    (home / "bin" / "claude").unlink()
+    assert main([*ADD, "--home", "~/.claude-b"]) == 127
+    assert "not installed" in one_error_line(capsys)
+    assert store.accounts() == {} and not (home / ".claude-b").exists()
+
+
+def test_home_is_not_made_when_already_signed_in(home):
+    assert main([*ADD, "--home", "~/.claude-b"]) == 0
+    assert not (home / ".claude-b").exists()
+
+
+def test_existing_home_keeps_its_permissions(home):
+    (home / ".claude-b").mkdir(mode=0o755)
+    (home / ".claude-b").chmod(0o755)
+    (home / "claude.in").unlink()
+    assert main([*ADD, "--home", "~/.claude-b"]) == 0
+    assert stat.S_IMODE((home / ".claude-b").stat().st_mode) == 0o755
+
+
+def test_home_that_cannot_be_made_is_one_line(home, store, capsys):
+    (home / "file").touch()
+    (home / "claude.in").unlink()
+    assert main([*ADD, "--home", "~/file/sub"]) == 1
+    one_error_line(capsys)
+    assert store.accounts() == {}
+
+
+def test_add_refuses_an_existing_or_invalid_name_before_login(home, work, capsys):
+    (home / "claude.in").unlink()
+    for name in (work.name, "Bad Name"):
+        assert main(["account", "add", name, *ADD[3:]]) == 1
+        one_error_line(capsys)
+    assert calls(home) == []
+
+
+def test_add_refuses_a_home_already_registered(store, work, home, capsys):
+    (home / "link").symlink_to(work.home)
+    assert main([*ADD, "--home", str(home / "link")]) == 1
+    assert work.name in one_error_line(capsys)
+    # The same folder for another tool is that tool's own business.
+    codex = ["account", "add", "codex", "--tool", "codex", "--label", "work"]
+    assert main([*codex, "--home", str(work.home)]) == 0
+
+
+def test_symlinked_home_is_stored_as_given(store, home):
+    (home / "real").mkdir()
+    (home / ".claude").symlink_to(home / "real")
+    assert main(ADD) == 0
+    assert store.accounts()["new"].home == home / ".claude"
+
+
+def test_second_agy_account_is_refused(store, home, capsys):
+    agy = ["account", "add", "agy", "--tool", "agy", "--label", "personal"]
+    assert main([*agy, "--home", "~/.agy-b"]) == 1
+    assert "reported suspensions" in one_error_line(capsys)
+    assert main([*agy, "--home", "~/.gemini/antigravity-cli"]) == 0
+    capsys.readouterr()
+    agy[2] = "agy-two"
+    assert main(agy) == 1
+    assert "reported suspensions" in one_error_line(capsys)
+    assert set(store.accounts()) == {"agy"}
+
+
+# account label
+
+
+def test_label_changes_the_account_and_its_login(store, work):
+    assert main(["account", "label", work.name, "personal"]) == 0
+    assert store.accounts()[work.name].label is Label.PERSONAL
+    assert store.identity_label(Tool.CLAUDE, WORK_ID) is Label.PERSONAL
+
+
+def test_label_reaches_every_account_of_that_login(store, work, home):
+    add(store, "twin", identity=WORK_ID, home=home / ".claude-twin")
+    add(store, "codex", Tool.CODEX, identity=WORK_ID, home=home / ".codex")
+    assert main(["account", "label", work.name, "personal"]) == 0
+    labels = {name: a.label for name, a in store.accounts().items()}
+    assert labels["twin"] is Label.PERSONAL and labels["codex"] is Label.WORK
+
+
+def test_label_is_refused_when_the_login_cannot_be_read(store, work, capsys):
+    (work.home / ".claude.json").write_text("{")
+    assert main(["account", "label", work.name, "personal"]) == 1
+    one_error_line(capsys)
+    # Signed out: the recorded login may not be the next one.
+    (work.home / ".claude.json").unlink()
+    assert main(["account", "label", work.name, "personal"]) == 1
+    one_error_line(capsys)
+    assert store.accounts()[work.name] == work
+    assert store.identity_label(Tool.CLAUDE, WORK_ID) is Label.WORK
+
+
+def test_label_without_any_login_to_read_labels_the_account(store, home):
+    add(store, "agy", Tool.AGY, home=home / ".gemini" / "antigravity-cli")
+    assert main(["account", "label", "agy", "personal"]) == 0
+    assert store.accounts()["agy"].label is Label.PERSONAL
+
+
+def test_label_of_a_missing_account_is_an_error(work, capsys):
+    assert main(["account", "label", "nobody", "work"]) == 1
+    assert "nobody" in one_error_line(capsys)
+
+
+@pytest.mark.parametrize("given", [WORK_ID, WORK_ID[:8]])
+def test_label_by_identity_updates_its_accounts(store, work, personal, given, capsys):
+    argv = ["account", "label", "--identity", f"claude:{given}", "personal"]
+    assert main(argv) == 0
+    assert store.identity_label(Tool.CLAUDE, WORK_ID) is Label.PERSONAL
+    assert store.accounts()[work.name].label is Label.PERSONAL
+    output = capsys.readouterr().out
+    assert work.name in output and WORK_ID not in output
+    assert personal.name not in output
+
+
+def test_label_by_identity_accepts_one_not_seen_before(store, capsys):
+    argv = ["account", "label", "--identity", f"codex:{NEW_ID}", "work"]
+    assert main(argv) == 0
+    assert store.identity_label(Tool.CODEX, NEW_ID) is Label.WORK
+    assert "not seen before" in capsys.readouterr().out
+
+
+def test_ambiguous_short_identity_is_refused(store, capsys):
+    store.set_identity_label(Tool.CLAUDE, "aaaaaaaa-1", Label.WORK)
+    store.set_identity_label(Tool.CLAUDE, "aaaaaaaa-2", Label.WORK)
+    argv = ["account", "label", "--identity", "claude:aaaaaaaa", "personal"]
+    assert main(argv) == 1
+    one_error_line(capsys)
+    assert store.identity_label(Tool.CLAUDE, "aaaaaaaa-1") is Label.WORK
+
+
+# account list, default, remove
+
+
+def test_list_shows_the_state_of_every_login(store, work, personal, home, capsys):
+    sign_in(personal.home, NEW_ID)
+    broken = add(store, "broken", identity="dddddddd-1", home=home / ".claude-d")
+    (broken.home / ".claude.json").write_text("{")
+    add(store, "codex", Tool.CODEX, home=home / ".codex")
+    assert main(["account", "list"]) == 0
+    output = capsys.readouterr().out
+    lines = {line.split()[0]: line for line in output.splitlines()}
+    assert "signed in as recorded" in lines[work.name]
+    assert "default" in lines[work.name] and str(work.home) in lines[work.name]
+    assert "different login" in lines[personal.name]
+    assert "personal" in lines[personal.name]
+    assert "default" not in lines[personal.name]
+    assert "login cannot be read" in lines["broken"]
+    assert "not recorded" in lines["codex"]
+    for hidden in (WORK_ID, NEW_ID, HOME_ID, "a@b.example"):
+        assert hidden not in output
+
+
+def test_list_without_accounts_says_how_to_add_one(capsys):
+    assert main(["account", "list"]) == 0
+    assert "cerberus account add" in capsys.readouterr().out
+
+
+def test_list_keeps_stored_text_on_its_line(store, home, capsys):
+    add(store, "odd", home=home / "a\nb\x1b[2J")
+    assert main(["account", "list"]) == 0
+    output = capsys.readouterr().out
+    assert output.count("\n") == 2 and "\x1b" not in output
+
+
+def test_default_must_exist(store, work, personal, capsys):
+    assert main(["account", "default", "nobody"]) == 1
+    one_error_line(capsys)
+    assert store.default() == work.name
+    assert main(["account", "default", personal.name]) == 0
+    assert store.default() == personal.name
+
+
+def test_remove_keeps_the_tools_folder(store, work, capsys):
+    assert main(["account", "remove", work.name]) == 0
+    output = capsys.readouterr().out
+    assert "kept" in output and str(work.home) in output
+    assert "no default" in output
+    assert (work.home / ".claude.json").exists()
+    assert store.accounts() == {}
+    assert main(["account", "remove", work.name]) == 1
+    one_error_line(capsys)
+
+
+# pin
+
+
+def test_pin_must_name_an_account(store, work, folder, capsys):
+    assert main(["pin", "nobody"]) == 1
+    one_error_line(capsys)
+    assert store.pin_for(folder) is None
+    assert main(["pin", work.name]) == 0
+    assert store.pin_for(folder) == (folder, work.name)
+
+
+def test_pin_shows_what_applies_and_why(store, work, personal, folder, capsys):
+    assert main(["pin"]) == 0
+    output = capsys.readouterr().out
+    assert "No pin" in output and work.name in output and "default" in output
+    store.pin(folder.parent, personal.name)
+    assert main(["pin"]) == 0
+    output = capsys.readouterr().out
+    assert personal.name in output and f"pinned at {folder.parent}" in output
+
+
+def test_pin_without_a_choice_says_so(store, personal, capsys):
+    assert main(["pin"]) == 0
+    output = capsys.readouterr().out
+    assert "No pin" in output and "cerberus account default" in output
+
+
+def test_pin_to_a_missing_account_is_an_error(store, work, folder, capsys):
+    store.pin(folder, "gone")
+    assert main(["pin"]) == 1
+    assert "gone" in capsys.readouterr().err
+
+
+def test_pin_clear_removes_only_this_folders_pin(store, work, folder, capsys):
+    store.pin(folder, work.name)
+    store.pin(folder.parent, work.name)
+    assert main(["pin", "--clear"]) == 0
+    assert store.pin_for(folder) == (folder.parent, work.name)
+    assert f"{folder.parent}" in capsys.readouterr().out
+    assert main(["pin", "--clear"]) == 0
+    output = capsys.readouterr().out
+    assert "no pin of its own" in output and "still applies" in output
+    assert store.pin_for(folder) == (folder.parent, work.name)
+
+
+# usage
+
+
+def gives(monkeypatch, usages):
+    monkeypatch.setattr(cli, "gather", lambda accounts, store: usages)
+
+
+def strict(text):
+    def refuse(name):
+        raise AssertionError(name)
+
+    return json.loads(text, parse_constant=refuse)
+
+
+def test_usage_json_is_valid(work, personal, monkeypatch, capsys):
+    windows = (Window("week", 40.5, "Jan 1", 1798000000.0),)
+    known = Usage(windows, math.inf, measured_at=1797000000.0)
+    gives(monkeypatch, {work.name: known, personal.name: Usage(error="timed out")})
+    assert main(["usage", "--json"]) == 0
+    data = strict(capsys.readouterr().out)
+    assert set(data) == {work.name, personal.name}
+    assert data[work.name]["unlimited"] is True
+    assert data[work.name]["credits"] is None
+    window = data[work.name]["windows"][0]
+    assert window["name"] == "week" and window["percent_left"] == 40.5
+    assert data[personal.name]["error"] == "timed out"
+    assert data[personal.name]["unlimited"] is False
+    assert data[personal.name]["measured_at"] is None
+
+
+def test_usage_without_accounts(capsys):
+    assert main(["usage", "--json"]) == 0
+    assert strict(capsys.readouterr().out) == {}
+    assert main(["usage"]) == 0
+    assert "cerberus account add" in capsys.readouterr().out
+
+
+def test_usage_table_fits_the_terminal(work, monkeypatch, capsys):
+    monkeypatch.setenv("COLUMNS", "60")
+    gives(monkeypatch, {work.name: Usage(error="a long reason " * 20)})
+    assert main(["usage"]) == 0
+    (line,) = capsys.readouterr().out.splitlines()
+    assert work.name in line and "unknown" in line and 40 < len(line) <= 60
+
+
+def test_usage_asks_the_tools(store, home, capsys):
+    add(store, "codex", Tool.CODEX, home=home / ".codex")
+    assert main(["usage"]) == 0
+    assert "unknown: no recent Codex session" in capsys.readouterr().out
+
+
+# Errors
+
+
+@pytest.mark.parametrize(
+    "argv", [["run"], ["continue"], ["usage"], ["pin"], ["account", "list"], ADD]
+)
+def test_damaged_store_is_one_line(home, argv, capsys):
+    config = home / ".config" / "cerberus"
+    config.mkdir(parents=True)
+    (config / "accounts.json").write_text("{")
+    assert main(argv) == 1
+    assert "accounts.json" in one_error_line(capsys)
+
+
+def test_ctrl_c_during_login_saves_nothing(home, store, monkeypatch):
+    (home / "claude.in").unlink()
+
+    def interrupted(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(account_commands.subprocess, "run", interrupted)
+    monkeypatch.setattr(
+        type(ADAPTERS[Tool.CLAUDE]),
+        "signed_in",
+        lambda self, account: False,
+    )
+    assert main(ADD) == 130
+    assert store.accounts() == {}
+
+
+def test_command_replaces_its_own_process(work, folder, home):
+    """End to end, with nothing in the process replaced by a stand-in."""
+    code = "import sys; from cerberus.cli import main; sys.exit(main())"
+    argv = [sys.executable, "-c", code, "run", "--", "hi"]
+    (home / "claude.plan").unlink()
+    result = subprocess.run(argv, capture_output=True, timeout=30, check=False)
+    assert result.returncode == 0
+    assert calls(home) == [["hi"]]
