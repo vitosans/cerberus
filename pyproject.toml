@@ -3,6 +3,8 @@ name = "cerberus"
 version = "0.1.0"
 description = "Start Claude, Codex and agy on accounts labelled work or personal"
 requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
 dependencies = []
 
 [project.scripts]
