@@ -588,7 +588,7 @@ def test_failure_keeps_older_numbers_and_says_why(home, store, path):
     line = table([account], {account.name: usage}, first.measured_at + 7300, 200)
     assert "as of 2h ago" in line
     assert "unknown: claude exited with status 1" in line
-    assert "12% left" in line
+    assert "88% used" in line
 
 
 @pytest.mark.parametrize("identity", ["id-2", ""])
@@ -665,7 +665,7 @@ def test_table_fits_width(home):
 
     assert len(lines) == 3
     assert all(_width(line) <= 60 for line in lines)
-    assert "12% left" in lines[0]
+    assert "88% used" in lines[0]
 
 
 def test_table_never_cuts_a_number_or_drops_its_age(home):
@@ -673,10 +673,10 @@ def test_table_never_cuts_a_number_or_drops_its_age(home):
 
     for width in range(10, 120):
         line = table([_row(home)], usages, 7200, width)
-        assert line.count("%") == line.count("% left")
+        assert line.count("%") == line.count("% used")
         if "%" in line:
             assert "as of 2h ago" in line
-            assert "12% left" in line
+            assert "88% used" in line
 
 
 def test_table_cleans_control_characters_and_addresses(home):
@@ -703,7 +703,7 @@ def test_table_credits_small_numbers_and_missing(home):
 
     assert "unlimited credits" in a
     assert "406.27 credits" in b
-    assert "<1% left" in c and "99% left" in c
+    assert "<1% used" in c and "1% used" in c
     assert "unknown: not checked" in d
     assert "work" in d
 
@@ -904,7 +904,7 @@ FOUR = (
 @pytest.mark.parametrize("error", [None, "claude exited with status 1"])
 @pytest.mark.parametrize(
     ("windows", "tightest"),
-    [(THREE, "0% left"), (FOUR, "5h 0% left")],
+    [(THREE, "100% used"), (FOUR, "5h 100% used")],
 )
 def test_table_keeps_the_tightest_limit(home, width, error, windows, tightest):
     usages = {"claude-work": Usage(windows, measured_at=0, error=error)}
@@ -916,7 +916,7 @@ def test_table_keeps_the_tightest_limit(home, width, error, windows, tightest):
     assert "Fable" in line or windows is FOUR
     assert error is None or "unknown" in line
     assert "as of 2h ago" in line
-    assert line.index("0% left") == line.index("% left") - 1
+    assert line.index("100% used") == line.index("% used") - 3
 
 
 def _line(home, windows, width):
@@ -928,7 +928,7 @@ def test_table_shows_the_reset_of_the_tightest_window_only(home):
     line = _line(home, THREE, 160)
 
     assert line.count("resets") == 1
-    assert "week (Fable) 0% left, resets Dec 27, 9am · session 40% left" in line
+    assert "week (Fable) 100% used, resets Dec 27, 9am · session 60% used" in line
     assert "America" not in line
 
 
@@ -937,23 +937,23 @@ def test_table_writes_a_reset_time_in_local_words(home):
 
     line = _line(home, (Window("5h", 50, "anything", when),), 100)
 
-    assert "5h 50% left, resets Dec 26 22:00" in line
+    assert "5h 50% used, resets Dec 26 22:00" in line
 
 
 def test_table_drops_the_reset_then_shortens_then_omits(home):
     assert "week (all models)" in _line(home, THREE, 100)
     assert "resets" not in _line(home, THREE, 90)
     shortened = _line(home, THREE, 80)
-    assert "week 69% left" in shortened and "…" not in shortened
+    assert "week 31% used" in shortened and "…" not in shortened
     omitted = _line(home, THREE, 60)
-    assert "session 40% left" in omitted and "69%" not in omitted
+    assert "session 60% used" in omitted and "31%" not in omitted
     assert omitted.endswith("…")
 
 
 def test_table_shortens_agy_names(home):
     line = _line(home, FOUR, 120)
 
-    for name in ("Claude/GPT 5h 0%", "Gemini 5h 55%", "Gemini week 80%"):
+    for name in ("Claude/GPT 5h 100%", "Gemini 5h 45%", "Gemini week 20%"):
         assert name in line
 
 
@@ -961,10 +961,10 @@ def test_table_shortens_a_long_account_name_before_losing_the_tightest(home):
     account = Account("claude-personal-two", Tool.CLAUDE, Label.PERSONAL, home)
     usage = Usage(THREE, measured_at=0, error="claude exited with status 1")
 
-    line = table([account], {account.name: usage}, 7200, 60)
+    line = table([account], {account.name: usage}, 7200, 62)
 
-    assert _width(line) <= 60
-    assert "Fable 0% left" in line and "as of 2h ago" in line
+    assert _width(line) <= 62
+    assert "Fable 100% used" in line and "as of 2h ago" in line
     assert "unknown" in line and "personal" in line
 
 
@@ -1051,14 +1051,14 @@ def test_table_never_loses_the_tightest_limit(
     line = table([account], {name: usage}, 1000 + age, width)
 
     assert _width(line) <= width
-    assert f" {left}% left" in line
+    assert f" {100 - left}% used" in line
     # An extreme age may cost the window name its end.
     assert short in line or age > 7200
     assert name[:7] in line and label.value[:4] in line
     if error or age > 300:
         assert "as of " in line
     assert error is None or "unknown" in line
-    if line.count("% left") < len(usage.windows):
+    if line.count("% used") < len(usage.windows):
         assert line.endswith("…")
 
 

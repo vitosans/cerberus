@@ -8,6 +8,7 @@ from dataclasses import replace
 import pytest
 from fakes import (
     CODEX_LIMITS,
+    assert_stops,
     codex_meta,
     codex_server,
     codex_sign_in,
@@ -52,20 +53,8 @@ def _ask(account, timeout=5):
     return ask(account, env, timeout)
 
 
-def _runs(pid):
-    try:
-        with open(f"/proc/{pid}/stat") as file:
-            return file.read().rpartition(")")[2].split()[0] != "Z"
-    except (FileNotFoundError, ProcessLookupError):
-        return False
-
-
 def _assert_ended(account):
-    pids = [int(pid) for pid in (account.home / "pids").read_text().split()]
-    deadline = time.monotonic() + 2
-    while any(map(_runs, pids)) and time.monotonic() < deadline:
-        time.sleep(0.01)
-    assert not any(map(_runs, pids))
+    assert_stops(*map(int, (account.home / "pids").read_text().split()))
 
 
 def test_the_requests_are_exactly_these(home, codex):

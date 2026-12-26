@@ -241,8 +241,9 @@ def assert_stops(*pids):
 
 
 def is_running(pid):
+    """Not if it has ended: Z until its parent notices, then X for a moment."""
     try:
         with open(f"/proc/{pid}/stat") as file:
-            return file.read().rpartition(")")[2].split()[0] != "Z"
+            return file.read().rpartition(")")[2].split()[0] not in "ZX"
     except (FileNotFoundError, ProcessLookupError):
         return False

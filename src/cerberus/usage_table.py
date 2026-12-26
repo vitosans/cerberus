@@ -42,9 +42,14 @@ def pad(text: str, width: int) -> str:
     return text + " " * (width - text_width(text))
 
 
-def percent_text(left: float) -> str:
-    """Rounded down, and never to 0% while something is left."""
-    return "<1%" if 0 < left < 1 else f"{math.floor(round(left, 6))}%"
+def percent_used(window: Window) -> float:
+    return round(100 - window.percent_left, 6)
+
+
+def used_text(window: Window) -> str:
+    """Rounded down, so 100% only if nothing is left, and 0% only if all is."""
+    used = percent_used(window)
+    return f"{'<1' if 0 < used < 1 else math.floor(used)}% used"
 
 
 def _short(name: str) -> str:
@@ -70,7 +75,7 @@ def _numbers(usage: Usage, reset: bool, short: bool) -> list[str]:
     numbers = []
     for window in sorted(usage.windows, key=lambda window: window.percent_left):
         name = _short(window.name) if short else window.name
-        text = f"{name} {percent_text(window.percent_left)} left"
+        text = f"{name} {used_text(window)}"
         if reset and not numbers and (words := reset_words(window)):
             text += f", {words}"
         numbers.append(text)
@@ -101,8 +106,8 @@ def _compose(
 
 def _cut_window(number: str, width: int) -> str:
     """Cuts the end off a window's name, and nothing off its percentage."""
-    name, percent, left = number.rsplit(" ", 2)
-    return f"{cut(name, max(width, 1))} {percent} {left}"
+    name, percent, used = number.rsplit(" ", 2)
+    return f"{cut(name, max(width, 1))} {percent} {used}"
 
 
 def _squeeze(

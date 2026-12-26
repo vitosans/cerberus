@@ -9,18 +9,19 @@ from cerberus.usage_table import (
     cut,
     notes_on,
     pad,
-    percent_text,
+    percent_used,
     reset_words,
     text_width,
+    used_text,
 )
 
 LEAST_WIDTH = 60  # columns, below which the plain table is easier to read
-FULL, EMPTY = "█", "░"
+FULL, EMPTY = "━", "─"
 _CELLS = 20
-_BESIDE_NAME = 2 + 2 + _CELLS + 2 + len("100% left")
+_BESIDE_NAME = 2 + 2 + _CELLS + 2 + len("100% used")
 _BOLD, _DIM, _PLAIN = "\x1b[1m", "\x1b[2m", "\x1b[0m"
 _GREEN, _YELLOW, _RED = "\x1b[32m", "\x1b[33m", "\x1b[31m"
-_PLENTY, _LITTLE = 50, 20  # percent
+_PLENTY, _LITTLE = 50, 20  # percent left
 
 
 def _paint(text: str, style: str, color: bool) -> str:
@@ -33,22 +34,24 @@ def _style(left: float) -> str:
     return _YELLOW if left > _LITTLE else _RED
 
 
-def _bar(left: float, color: bool) -> str:
-    """Full only if all is left, and empty only if nothing is."""
-    full = max(math.floor(left / 100 * _CELLS), 1 if left > 0 else 0)
+def _bar(window: Window, color: bool) -> str:
+    """It fills up. Full only if nothing is left, and empty only if all is."""
+    used = percent_used(window)
+    full = max(math.floor(used / 100 * _CELLS), 1 if used > 0 else 0)
+    style = _style(window.percent_left)
     rest = EMPTY * (_CELLS - full)
-    return _paint(FULL * full, _style(left), color) + _paint(rest, _DIM, color)
+    return _paint(FULL * full, style, color) + _paint(rest, _DIM, color)
 
 
 def _limit(window: Window, names: int, width: int, color: bool) -> str:
     name = pad(cut(clean(window.name), names), names)
-    left = f"{percent_text(window.percent_left):>4} left"
-    left = _paint(left, _style(window.percent_left), color)
+    text = used_text(window).rjust(len("100% used"))
+    used = _paint(text, _style(window.percent_left), color)
     reset = clean(reset_words(window))
     if not reset or names + _BESIDE_NAME + 2 + text_width(reset) > width:
         reset = ""
     end = f"  {_paint(reset, _DIM, color)}" if reset else ""
-    return f"  {name}  {_bar(window.percent_left, color)}  {left}{end}"
+    return f"  {name}  {_bar(window, color)}  {used}{end}"
 
 
 def _heading(account: Account, notes: str, names: int, width: int, color: bool) -> str:

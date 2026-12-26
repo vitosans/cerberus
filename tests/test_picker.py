@@ -99,8 +99,8 @@ def test_render_at_80_columns():
     assert render(state(*rows, message="Hello"), 79) == [
         "cerberus ─ ~/code/project",
         "",
-        " ▸ claude-work  work      w12 12% left · w64 64% left  ★ pinned here",
-        "   claude-home  personal  w69 69% left                 default",
+        " ▸ claude-work  work      w12 88% used · w64 36% used  ★ pinned here",
+        "   claude-home  personal  w69 31% used                 default",
         "   codex        work      406.27 credits",
         "   agy          personal  checking…",
         "",
@@ -129,7 +129,7 @@ def test_unknown_usage_says_unknown():
 def test_a_marker_never_hides_the_tightest_limit():
     marked = row(usage=left(12, 64), pinned=True, inherited=True)
     for width in (40, 50, 60, 79):
-        assert "12% left" in render(state(marked), width)[2]
+        assert "88% used" in render(state(marked), width)[2]
 
 
 def test_text_is_cleaned_of_control_characters():
@@ -242,7 +242,7 @@ def launch(folder):
         each.close()
 
 
-BOTH_ARRIVED = "60% left"
+BOTH_ARRIVED = "40% used"
 
 
 def arrived(screen):
@@ -327,11 +327,11 @@ picker_command.gather = gather
 def test_an_open_list_drops_limits_as_they_reset(home, accounts, launch):
     later = home / "later"
     picker = launch(CLOCK.format(later=str(later)), columns=110)
-    text = picker.until(lambda screen: screen.text.count("10% left") == 2)
+    text = picker.until(lambda screen: screen.text.count("90% used") == 2)
     assert "as of" not in text
     later.touch()
     text = picker.until("unknown: limits have reset since the last reading")
-    assert "10% left" not in text and "20% left" in text
+    assert "90% used" not in text and "80% used" in text
     assert "as of 1h ago" in text
 
 

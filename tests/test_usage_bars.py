@@ -25,10 +25,10 @@ def test_each_limit_has_a_bar_on_its_own_line(home):
     lines = _draw(home, {"a": Usage((Window("5h", 100, None), week), measured_at=1)})
 
     assert lines[0] == "a  work"
-    assert "week (all models)  █" in lines[1]
-    assert "  60% left  resets Dec 26, 10pm" in lines[1]
-    assert lines[1].count("█") == 12 and lines[1].count("░") == 8
-    assert lines[2].count("█") == 20 and "100% left" in lines[2]
+    assert "week (all models)  ━" in lines[1]
+    assert "  40% used  resets Dec 26, 10pm" in lines[1]
+    assert lines[1].count("━") == 8 and lines[1].count("─") == 12
+    assert lines[2].count("━") == 0 and "0% used" in lines[2]
 
 
 def test_every_bar_starts_in_the_same_column(home):
@@ -36,19 +36,26 @@ def test_every_bar_starts_in_the_same_column(home):
         "a": Usage((Window("週 week", 50, None),), measured_at=1),
         "b": Usage((Window("a longer name", 10, None),), measured_at=1),
     }
-    lines = [line for line in _draw(home, usages) if "█" in line]
+    lines = [line for line in _draw(home, usages) if "━" in line]
 
-    assert len({_width(line[: line.index("█")]) for line in lines}) == 1
+    assert len(lines) == 2
+    assert len({_width(line[: line.index("━")]) for line in lines}) == 1
 
 
 @pytest.mark.parametrize(
     ("left", "cells", "says"),
-    [(0, 0, "0%"), (0.4, 1, "<1%"), (1, 1, "1%"), (99.6, 19, "99%"), (100, 20, "100%")],
+    [
+        (100, 0, "0%"),
+        (99.6, 1, "<1%"),
+        (99, 1, "1%"),
+        (0.4, 19, "99%"),
+        (0, 20, "100%"),
+    ],
 )
 def test_a_bar_is_never_empty_or_full_unless_that_is_true(home, left, cells, says):
     line = _draw(home, {"a": Usage((Window("5h", left, None),), measured_at=1)})[1]
 
-    assert line.count("█") == cells and f" {says} left" in line
+    assert line.count("━") == cells and f" {says} used" in line
 
 
 @pytest.mark.parametrize(
@@ -86,7 +93,7 @@ def test_it_fits_and_never_cuts_a_number(home, width):
     lines = _draw(home, usages, width)
 
     assert all(_width(line) <= width for line in lines)
-    assert "12% left" in lines[1] and "50% left" in lines[2]
+    assert "88% used" in lines[1] and "50% used" in lines[2]
 
 
 def test_control_characters_and_addresses_do_not_get_through(home):
