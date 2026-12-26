@@ -20,7 +20,8 @@ from cerberus.store import Store, check_name
 
 HOW_TO_ADD = (
     "No accounts yet. Add one: cerberus account add NAME "
-    "--tool claude|codex|agy --label work|personal"
+    "--tool TOOL --label LABEL, with claude, codex or agy for TOOL and work or "
+    "personal for LABEL"
 )
 _DEFAULT_HOMES = {
     Tool.CLAUDE: ".claude",
@@ -31,7 +32,24 @@ _ONE_AGY = (
     "Only one agy account is supported, in its default folder: users have "
     "reported suspensions after switching between agy accounts."
 )
+# Not work|personal, which a shell would take for a pipe and label as work.
+LABEL_TO_CHOOSE = "LABEL, with work or personal for LABEL"
 _ID_SHOWN = 8  # and the fewest that --identity accepts
+_FULL_ID = 36  # the length of an ID that is given in full
+
+
+def label_command(account: Account) -> str:
+    """With the label the account has, or else with how to fill it in."""
+    command = f"cerberus account label {account.name}"
+    if account.label is Label.UNKNOWN:
+        return f"{command} {LABEL_TO_CHOOSE}"
+    return f"{command} {account.label}"
+
+
+def sign_in_command(account: Account) -> str:
+    """The tool by itself would sign in to whatever account is its default."""
+    login = " ".join(adapter_for(account.tool).login_args())
+    return f"cerberus run {account.name} -- {login}"
 
 
 class CommandError(Exception):
@@ -126,7 +144,7 @@ def recognise(
             return recognise(stored, store, needed=needed, seen=seen)
     warn(
         f"A different login was found in {account.name}. To label it: "
-        f"cerberus account label {account.name} work|personal"
+        f"{label_command(account)}"
     )
     return account, seen
 
@@ -283,7 +301,7 @@ def _label_account(store: Store, name: str, label: Label) -> int:
     if identity == "" or (identity is None and account.identity is not None):
         raise CommandError(
             f"The login of {name} cannot be read, so nothing was changed. "
-            f"Sign in with {account.tool} first."
+            f"Sign in first: {sign_in_command(account)}"
         )
     changed = [name]
     if identity:
@@ -297,28 +315,29 @@ def _label_account(store: Store, name: str, label: Label) -> int:
 
 
 def _past_codex_logins(store: Store) -> set[str]:
-    """Those that started sessions, which doctor names by their first characters."""
-    found = set()
-    for account in store.accounts().values():
-        if account.tool is Tool.CODEX:
-            try:
-                found |= session_creators(account).keys()
-            except OSError as error:
-                raise CommandError(
-                    f"cannot list the sessions of {account.name}, so nothing was "
-                    f"changed: {error}"
-                ) from error
-    return found
+    """Those that started sessions, which doctor names by their first characters.
+
+    Raises OSError if the sessions of an account cannot be listed.
+    """
+    codex = [a for a in store.accounts().values() if a.tool is Tool.CODEX]
+    return {login for account in codex for login in session_creators(account)}
 
 
 def _full_identity(store: Store, tool: Tool, given: str) -> tuple[str, bool]:
     """The known login that given names, or starts, and whether there is one."""
     recorded = {a.identity for a in store.accounts().values() if a.tool is tool}
     known = store.identities(tool) | (recorded - {None})
+    if tool is Tool.CODEX and given not in known:
+        try:
+            known |= _past_codex_logins(store)
+        except OSError as error:
+            if len(given) < _FULL_ID:
+                raise CommandError(
+                    "cannot list past Codex sessions to find that login, so nothing "
+                    f"was changed. Give its whole ID. {error}"
+                ) from error
     if given in known:
         return given, True
-    if tool is Tool.CODEX:
-        known |= _past_codex_logins(store)
     found = [k for k in known if k.startswith(given)]
     if len(found) > 1:
         raise CommandError("More than one login starts like that. Give more of its ID.")

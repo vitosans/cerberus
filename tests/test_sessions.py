@@ -3,6 +3,7 @@ import io
 import json
 import os
 import sqlite3
+import time
 from dataclasses import replace
 from pathlib import Path
 
@@ -564,6 +565,22 @@ def test_agy_missing_or_damaged_database_gives_empty_list(index, accounts, repo)
     database = accounts["agy"].home / "conversation_summaries.db"
     database.write_bytes(b"not a database" * 100)
     assert index.list(accounts["agy"]) == []
+
+
+def test_stale_copies_of_agys_list_are_removed(index, accounts, repo, store):
+    _agy(accounts["agy"], repo)
+    state = store.state_folder
+    for name, age in (("agy-old", 3700), ("agy-new", 60), ("other-old", 3700)):
+        (state / name / "0").mkdir(parents=True)
+        when = time.time() - age
+        os.utime(state / name, (when, when))
+    (state / "agy-link").symlink_to(state / "other-old")
+
+    assert len(index.list(accounts["agy"])) == 1
+
+    left = {path.name for path in state.iterdir()}
+    assert {"agy-new", "other-old", "agy-link"} <= left
+    assert "agy-old" not in left
 
 
 def test_agy_database_is_not_modified(index, accounts, repo):

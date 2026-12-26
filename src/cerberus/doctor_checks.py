@@ -11,6 +11,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+from cerberus.account_commands import (
+    LABEL_TO_CHOOSE,
+    label_command,
+    sign_in_command,
+)
 from cerberus.adapters import adapter_for
 from cerberus.adapters.agy import has_transcripts
 from cerberus.adapters.codex import session_creators
@@ -18,12 +23,13 @@ from cerberus.launch import ToolMissing
 from cerberus.migrate_files import short
 from cerberus.migrate_texts import count_text
 from cerberus.models import Account, Label, Tool
-from cerberus.sessions import SessionIndex
+from cerberus.sessions import SessionIndex, Tried
 from cerberus.store import Store
 
 _TRIES = 5  # sessions read before the format counts as changed
 _SETTLED = 10.0  # seconds without a change after which a session is whole
 _ID_SHOWN = 8
+_ID_MOST_SHOWN = 16  # where logins start alike
 OTHERS = 0o077  # permissions of anyone but the owner
 _LOGIN_FILES = {
     Tool.CLAUDE: (".credentials.json",),
@@ -53,8 +59,9 @@ class Login:
     identity: str | None  # as the adapter gives it
 
 
-def label_command(account: Account, label: str = "work|personal") -> str:
-    return f"cerberus account label {account.name} {label}"
+def reason(error: OSError) -> str:
+    """Without the path, which strerror leaves out."""
+    return error.strerror or str(error)
 
 
 # Accounts
@@ -69,48 +76,54 @@ def tool(account: Account, version: Callable[[], str | None]) -> Check:
     except TimeoutError:
         return Check("tool", "fail", f"{binary} did not give its version in time")
     if found is None:
-        advice = f"See what it prints: {binary} --version"
+        advice = f"See what it prints: cerberus run {account.name} -- --version"
         return Check("tool", "fail", f"{binary} gave no version. {advice}")
     return Check("tool", "ok", f"{binary} {found}")
 
 
-def login(account: Account, ask: Callable[[], Login], store: Store) -> list[Check]:
-    """Whether somebody is signed in, whether it is who it should be, and the label."""
+def login(account: Account, ask: Callable[[], Login]) -> Check:
     adapter = adapter_for(account.tool)
     try:
         found = ask()
     except ToolMissing as error:
-        reason = f"cannot tell who is signed in: {error}"
+        return Check("login", "fail", f"cannot tell who is signed in: {error}")
     except TimeoutError:
-        reason = f"{adapter.binary} did not say in time whether it is signed in"
-    else:
-        reason = ""
-    if not reason and not found.signed_in:
-        command = f"cerberus run {account.name} -- {' '.join(adapter.login_args())}"
-        reason = f"not signed in, or {adapter.binary} did not say. Sign in: {command}"
-    if reason:
-        # agy never says who it is, signed in or not.
-        who = [_identity(account, None)] if account.tool is Tool.AGY else []
-        return [Check("login", "fail", reason), *who, _label(account, None, store)]
-    return [
-        Check("login", "ok", "signed in"),
-        _identity(account, found.identity),
-        _label(account, found.identity, store),
-    ]
+        detail = f"{adapter.binary} did not say in time whether it is signed in"
+        return Check("login", "fail", detail)
+    if not found.signed_in:
+        detail = (
+            f"not signed in, or {adapter.binary} did not say. Sign in: "
+            f"{sign_in_command(account)}"
+        )
+        return Check("login", "fail", detail)
+    return Check("login", "ok", "signed in")
 
 
-def _identity(account: Account, identity: str | None) -> Check:
+def _signed_in(ask: Callable[[], Login]) -> Login | None:
+    """None if nobody is, or it is not known, which the login check reports."""
+    try:
+        found = ask()
+    except (ToolMissing, TimeoutError):
+        return None
+    return found if found.signed_in else None
+
+
+def identity(account: Account, ask: Callable[[], Login]) -> Check | list[Check]:
+    """Nothing if nobody is signed in."""
     if account.tool is Tool.AGY:
         detail = "cannot verify: agy does not say who is signed in"
         return Check("identity", "ok", detail)
-    if not identity:
+    found = _signed_in(ask)
+    if found is None:
+        return []
+    if not found.identity:
         detail = (
             "the login cannot be read, so Cerberus cannot tell whose it is. Sign in "
-            f"again with {account.tool}, not with an API key"
+            f"again, not with an API key: {sign_in_command(account)}"
         )
     elif account.identity is None:
         detail = f"not recorded yet. Record it: {label_command(account)}"
-    elif identity != account.identity:
+    elif found.identity != account.identity:
         detail = (
             "a different login than the recorded one. If that is right: "
             f"{label_command(account)}"
@@ -120,12 +133,13 @@ def _identity(account: Account, identity: str | None) -> Check:
     return Check("identity", "warn", detail)
 
 
-def _label(account: Account, identity: str | None, store: Store) -> Check:
+def label(account: Account, ask: Callable[[], Login], store: Store) -> Check:
     """Of the login, or without one that can be read, of the recorded one."""
-    login = identity or account.identity
     if account.label is Label.UNKNOWN:
         detail = f"the account has no label. Set it: {label_command(account)}"
         return Check("label", "warn", detail)
+    found = _signed_in(ask)
+    login = (found and found.identity) or account.identity
     if login is None:
         whose = " for its folder" if account.tool is Tool.AGY else ""
         return Check("label", "ok", f"{account.label}{whose}")
@@ -136,7 +150,7 @@ def _label(account: Account, identity: str | None, store: Store) -> Check:
     if known is not account.label:
         detail = (
             f"this login is labelled {known}, but the account {account.label}. "
-            f"Set both: {label_command(account)}"
+            f"To make both {account.label}: {label_command(account)}"
         )
         return Check("label", "warn", detail)
     return Check("label", "ok", str(known))
@@ -152,7 +166,7 @@ def login_file(account: Account) -> Check:
         except FileNotFoundError:
             continue
         except OSError as error:
-            detail = f"cannot look at {short(path)}: {error.strerror}"
+            detail = f"cannot look at {short(path)}: {reason(error)}"
             return Check("login file", "warn", detail)
         count += 1
         if mode & OTHERS:
@@ -164,27 +178,57 @@ def login_file(account: Account) -> Check:
     return Check("login file", "ok", "private" if count else "none in its folder")
 
 
-def sessions(account: Account, index: SessionIndex) -> Check:
-    """Whether Cerberus still understands what the tool writes."""
+def _unread(account: Account, found: Tried) -> Check:
+    """What it means that no session could be read."""
     changed = "the format may have changed, so Cerberus may need an update"
-    try:
-        found = index.try_newest(account, _TRIES, _SETTLED)
-        unlisted = account.tool is Tool.AGY and has_transcripts(account)
-    except OSError as error:
-        detail = f"cannot list its sessions: {error.strerror}"
-        return Check("sessions", "fail", detail)
-    tried = f"{found.tried} tried"
-    if found.readable:
-        return Check("sessions", "ok", f"the newest can be read ({tried})")
     if found.tried:
-        return Check("sessions", "fail", f"none can be read ({tried}): {changed}")
-    if found.listed:
-        detail = "none to try: they are being written to, or were not typed in"
+        detail = f"none can be read ({found.tried} tried): {changed}"
+        return Check("sessions", "fail", detail)
+    if found.untyped:
+        detail = (
+            f"nobody typed in the newest ({found.untyped} looked at), so none shows "
+            "whether they can be read"
+        )
         return Check("sessions", "ok", detail)
-    if unlisted:
+    if found.listed:
+        return Check("sessions", "ok", "none to try, as they are being written to")
+    if account.tool is Tool.AGY and has_transcripts(account):
         detail = f"agy's list of conversations cannot be read: {changed}"
         return Check("sessions", "fail", detail)
     return Check("sessions", "ok", "no sessions yet")
+
+
+def sessions(account: Account, index: SessionIndex) -> Check:
+    """Whether Cerberus still understands what the tool writes."""
+    try:
+        found = index.try_newest(account, _TRIES, _SETTLED)
+        if not found.readable:
+            return _unread(account, found)
+    except OSError as error:
+        detail = f"cannot list its sessions: {reason(error)}"
+        return Check("sessions", "fail", detail)
+    return Check("sessions", "ok", f"the newest can be read ({found.tried} tried)")
+
+
+def _unlabelled(account: Account, identity: str, count: int, others: set[str]) -> Check:
+    """others are the logins that --identity could take for this one."""
+    lengths = range(_ID_SHOWN, _ID_MOST_SHOWN + 1)
+    starts = (identity[:length] for length in lengths)
+    start = next((s for s in starts if not any(o.startswith(s) for o in others)), None)
+    text = (
+        f"login {start or identity[:_ID_SHOWN]} started "
+        f"{count_text(count, 'past session')} but has no label"
+    )
+    if start:
+        given = shlex.quote(f"{account.tool}:{start}")
+        text += f". Set it: cerberus account label --identity {given} {LABEL_TO_CHOOSE}"
+    else:
+        text += (
+            f", and another login has the same first {_ID_MOST_SHOWN} characters. To "
+            "label it, give --identity its whole ID, the creator_account_id in the "
+            "first line of its session files"
+        )
+    return Check("past logins", "warn", text)
 
 
 def past_logins(account: Account, store: Store) -> list[Check]:
@@ -192,17 +236,14 @@ def past_logins(account: Account, store: Store) -> list[Check]:
     try:
         creators = session_creators(account)
     except OSError as error:
-        detail = f"cannot list its sessions: {error.strerror}"
+        detail = f"cannot list its sessions: {reason(error)}"
         return [Check("past logins", "fail", detail)]
+    recorded = {a.identity for a in store.accounts().values() if a.tool is account.tool}
+    known = creators.keys() | store.identities(account.tool) | (recorded - {None})
     found = [
-        Check(
-            "past logins",
-            "warn",
-            f"login {identity[:_ID_SHOWN]} started {count_text(count, 'past session')} "
-            "but has no label. Set it: cerberus account label --identity "
-            f"{account.tool}:{shlex.quote(identity[:_ID_SHOWN])} work|personal",
-        )
-        for identity, count in creators.most_common()
-        if store.identity_label(account.tool, identity) is Label.UNKNOWN
+        _unlabelled(account, login, count, known - {login})
+        for login, count in creators.most_common()
+        if store.identity_label(account.tool, login) is Label.UNKNOWN
     ]
-    return found or [Check("past logins", "ok", "all have a label")]
+    detail = "every login that started sessions here has a label"
+    return found or [Check("past logins", "ok", detail)]

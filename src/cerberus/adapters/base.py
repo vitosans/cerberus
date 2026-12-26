@@ -6,8 +6,10 @@ Adapters never start a session themselves.
 import json
 import os
 import re
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
+from enum import StrEnum
+from itertools import islice
 from pathlib import Path
 from typing import Protocol
 
@@ -19,6 +21,7 @@ BRIEF_MARKER = re.compile(
 )
 _SIGNED_IN_TIMEOUT = 10
 _TITLE_LENGTH = 80
+_LINES_LOOKED_AT = 200
 
 
 def marker_label(text: str) -> Label | None:
@@ -104,6 +107,31 @@ def title_line(text: str) -> str:
 def fallback_title(text: str) -> str:
     """A title from what was typed, without brief markers."""
     return title_line(BRIEF_MARKER.sub(" ", text))
+
+
+class Part(StrEnum):
+    """What a record is in a conversation, as far as Cerberus knows it."""
+
+    QUESTION = "question"  # what holds typed text, whether or not it does
+    ANSWER = "answer"
+    OTHER = "other"
+
+
+def only_untyped(path: Path, part: Callable[[dict], Part | None]) -> bool:
+    """Whether a session that gave no typed text is as it should be.
+
+    If not, its format is not the one Cerberus knows: no record is known, or
+    there are answers without a question. Raises OSError if unreadable.
+    """
+    found = set()
+    with open(path, "rb") as file:
+        for line in islice(file, _LINES_LOOKED_AT):
+            if line.strip():
+                record = parse_record(line)
+                found.add(part(record) if record else None)
+            if Part.QUESTION in found:
+                return True
+    return not found or (Part.OTHER in found and Part.ANSWER not in found)
 
 
 class Transcript:
@@ -221,6 +249,14 @@ class Adapter(Protocol):
         """None if nobody typed anything in it, or it is not one to list.
 
         Raises OSError if the file cannot be read, which says nothing about it.
+        """
+        ...
+
+    def is_untyped(self, path: Path) -> bool:
+        """Whether read_session gave None only because nobody typed there.
+
+        If not, the format is not the one Cerberus knows. Raises OSError if the
+        file cannot be read.
         """
         ...
 

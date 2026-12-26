@@ -24,7 +24,7 @@ from fakes import (
 
 from cerberus import account_commands, cli, launch
 from cerberus import store as store_module
-from cerberus.adapters import ADAPTERS
+from cerberus.adapters import ADAPTERS, agy
 from cerberus.adapters.claude import ClaudeAdapter, project_dir_name
 from cerberus.adapters.codex import CodexAdapter
 from cerberus.cli import main, resolve_account
@@ -1180,3 +1180,38 @@ def test_command_replaces_its_own_process(work, folder, home):
     result = subprocess.run(argv, capture_output=True, timeout=30, check=False)
     assert result.returncode == 0
     assert calls(home) == [["hi"]]
+
+
+@not_root
+def test_a_full_identity_needs_no_past_sessions(home, store, locked, capsys):
+    account = add(store, "codex", Tool.CODEX, identity="known", home=home / ".codex")
+    codex_session(account.home, home)
+    locked(account.home / "sessions")
+    full = "0f8fad5b-d9cb-469f-a165-70867728950e"
+
+    assert main(["account", "label", "--identity", f"codex:{full}", "work"]) == 0
+    assert store.identity_label(Tool.CODEX, full) is Label.WORK
+    assert main(["account", "label", "--identity", f"codex:{full[:9]}x", "work"]) == 1
+    assert "whole ID" in one_error_line(capsys)
+
+
+def test_an_exact_past_identity_wins_over_longer_ones(home, store, capsys):
+    account = add(store, "codex", Tool.CODEX, identity="known", home=home / ".codex")
+    for name, owner in (("c1", "past-login"), ("c2", "past-login-2")):
+        codex_session(account.home, home, name, owner)
+
+    assert main(["account", "label", "--identity", "codex:past-login", "work"]) == 0
+    assert store.identities(Tool.CODEX) == {"known", "past-login"}
+    assert "not seen before" not in capsys.readouterr().out
+
+
+def test_continue_stops_if_agys_list_cannot_be_read(
+    home, store, folder, started, monkeypatch, capsys
+):
+    account = add(store, "agy", Tool.AGY, home=home / ".gemini/antigravity-cli")
+    agy_database(account.home, ("a1", "x", None, json.dumps([folder.as_uri()])))
+    monkeypatch.setattr(agy, "_copy_unchanged", lambda files, target: False)
+
+    assert main(["continue", "agy"]) == 1
+    assert "keeps writing" in one_error_line(capsys)
+    assert started.calls == []

@@ -14,6 +14,11 @@ WORK = "<!-- cerberus-brief id=b1 label=work -->"
 PERSONAL = "<!-- cerberus-brief id=b2 label=personal -->"
 
 
+def _message(role):
+    payload = {"type": "message", "role": role, "content": []}
+    return {"type": "response_item", "payload": payload}
+
+
 @pytest.fixture
 def adapter():
     return CodexAdapter()
@@ -351,3 +356,21 @@ def test_files_that_vanish_are_passed_over(adapter, codex, home):
     kept.with_name("gone.jsonl").symlink_to(home / "nowhere")
 
     assert list(adapter.sessions(codex, home)) == [kept]
+
+
+@pytest.mark.parametrize(
+    ("records", "expected"),
+    [
+        ([codex_meta()], True),
+        ([codex_meta(source="exec"), {"kind": "new"}], True),
+        ([codex_meta(), codex_user("<environment_context>x")], True),
+        ([codex_meta(), _message("developer")], True),
+        ([codex_meta(), _message("assistant")], False),
+        ([{"kind": "new"}], False),
+    ],
+)
+def test_untyped_is_told_from_unknown(home, records, expected):
+    path = write_records(home / "a.jsonl", *records)
+
+    assert CodexAdapter().read_session(path) is None
+    assert CodexAdapter().is_untyped(path) is expected

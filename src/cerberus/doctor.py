@@ -14,6 +14,7 @@ from collections.abc import Callable, Hashable, Iterator, Sequence
 from concurrent.futures import Future
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, replace
+from functools import partial
 
 from cerberus import doctor_checks as checks
 from cerberus import doctor_claude as claude
@@ -27,7 +28,7 @@ from cerberus.adapters.query import (
     track_in,
 )
 from cerberus.confirm import can_ask, confirm
-from cerberus.doctor_checks import Check, Login
+from cerberus.doctor_checks import Check, Login, reason
 from cerberus.launch import find_program, login_key
 from cerberus.models import Account, Tool
 from cerberus.output import clean, one_line, say, warn
@@ -109,15 +110,16 @@ def _asking(accounts: Sequence[Account], store: Store) -> Iterator[_Answers]:
     for account in accounts:
         jobs.setdefault(account.tool, lambda account=account: _version(account))
         jobs.setdefault(login_key(account), lambda account=account: _login(account))
-    folder = store.state_folder / "usage-cwd"  # the tools run in there
-    made = not folder.exists()
+    # The tools run in the first, which is made for them if it is missing.
+    own = (store.state_folder / "usage-cwd", store.state_folder)
+    missing = [folder for folder in own if not folder.exists()]
     children = Children()
     with killed_on_signals(children):
         try:
             yield _Answers(jobs, children)
         finally:
             children.kill_all()
-            if made:
+            for folder in missing:
                 with suppress(OSError):  # not made, or no longer empty
                     folder.rmdir()
 
@@ -128,14 +130,12 @@ def _asking(accounts: Sequence[Account], store: Store) -> Iterator[_Answers]:
 def _account_steps(
     account: Account, answers: _Answers, store: Store, index: SessionIndex
 ) -> list[_Step]:
+    login = partial(answers.get, login_key(account))
     found = [
         ("tool", lambda: checks.tool(account, lambda: answers.get(account.tool))),
-        (
-            "login",
-            lambda: checks.login(
-                account, lambda: answers.get(login_key(account)), store
-            ),
-        ),
+        ("login", lambda: checks.login(account, login)),
+        ("identity", lambda: checks.identity(account, login)),
+        ("label", lambda: checks.label(account, login, store)),
         ("login file", lambda: checks.login_file(account)),
         ("sessions", lambda: checks.sessions(account, index)),
     ]
@@ -154,7 +154,7 @@ def _own_steps(accounts: Sequence[Account], store: Store) -> list[_Step]:
         _Step(own, "private files", lambda: files.private_files(store)),
         _Step(own, "caches", lambda: files.caches(store)),
         _Step(leftovers, "claude-accounts.sh", files.old_script),
-        _Step(leftovers, "shell functions", files.old_functions),
+        _Step(leftovers, "shell functions", lambda: files.old_functions(accounts)),
         _Step(leftovers, "leftover files", lambda: files.leftover_files(homes)),
     ]
 
@@ -218,7 +218,7 @@ def _repair(check: Check) -> bool:
     try:
         check.fix()
     except OSError as error:
-        warn(f"Could not repair {check.name}: {error.strerror}.")
+        warn(f"Could not repair {check.name}: {reason(error)}.")
         return False
     say(f"Repaired: {check.name}.")
     return True

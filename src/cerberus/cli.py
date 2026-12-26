@@ -216,11 +216,14 @@ def _add_account_commands(commands: argparse._SubParsersAction) -> None:
         "label",
         account_commands.set_label,
         "label whoever is signed in to an account now, or one login by its ID",
-        "cerberus account label (NAME | --identity TOOL:ID) LABEL",
+        "cerberus account label NAME LABEL\n"
+        "       cerberus account label --identity TOOL:ID LABEL",
     )
     label.add_argument("name", metavar="NAME", nargs="?")
     label.add_argument("--identity", metavar="TOOL:ID")
-    label.add_argument("label", metavar="LABEL", choices=labels, help="work|personal")
+    label.add_argument(
+        "label", metavar="LABEL", choices=labels, help="work or personal"
+    )
 
 
 def _add_migrate_command(commands: argparse._SubParsersAction) -> None:

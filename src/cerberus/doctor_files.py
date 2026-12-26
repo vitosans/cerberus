@@ -14,16 +14,17 @@ from dataclasses import replace
 from pathlib import Path
 
 from cerberus.account_commands import HOW_TO_ADD
-from cerberus.doctor_checks import OTHERS, Check
+from cerberus.doctor_checks import OTHERS, Check, reason
 from cerberus.migrate_files import short
 from cerberus.migrate_state import archive_folder, some
 from cerberus.migrate_texts import size_text
+from cerberus.models import Account, Label, Tool
 from cerberus.output import one_line
 from cerberus.store import Store
 
 _CACHES = ("sessions.json", "usage.json")
 _OLD_SCRIPT = "claude-accounts.sh"
-_REPLACEMENTS = {"claude-work": "cerberus run claude-work", "cld": "cerberus continue"}
+_WORK_FUNCTION, _LAST_FUNCTION = "claude-work", "cld"
 
 
 def records(store: Store) -> Check:
@@ -86,7 +87,7 @@ def private_files(store: Store) -> Check:
                     f"{one_line(short(path))}: mode {now:o} becomes {private:o}"
                 )
     except OSError as error:
-        detail = f"cannot look at all of them: {error.strerror}"
+        detail = f"cannot look at all of them: {reason(error)}"
         return Check("private files", "warn", detail)
     if not found:
         return Check("private files", "ok", "only you can read them")
@@ -128,7 +129,7 @@ def caches(store: Store) -> Check:
     try:
         damaged = tuple(path for path in paths if _is_damaged(path))
     except OSError as error:
-        return Check("caches", "warn", f"cannot be read: {error.strerror}")
+        return Check("caches", "warn", f"cannot be read: {reason(error)}")
     if not damaged:
         return Check("caches", "ok", "in order")
     names = some([short(path) for path in damaged])
@@ -171,22 +172,41 @@ def _bodies(text: str, name: str) -> Iterator[str]:
         yield text[match.end() : end]
 
 
-def old_functions() -> list[Check]:
+def _work_command(accounts: Sequence[Account]) -> str:
+    """What starts the work account, or adds it if there is none."""
+    work = [a.name for a in accounts if a.tool is Tool.CLAUDE and a.label is Label.WORK]
+    if work:
+        name = _WORK_FUNCTION if _WORK_FUNCTION in work else work[0]
+        return f"Let it call: cerberus run {name}"
+    names = {account.name for account in accounts}
+    name = "NAME" if _WORK_FUNCTION in names else _WORK_FUNCTION
+    home = shlex.quote(str(Path.home() / ".claude-work"))
+    return (
+        "There is no work account for it to start yet. Add it: cerberus account add "
+        f"{name} --tool claude --label work --home {home}"
+    )
+
+
+def old_functions(accounts: Sequence[Account]) -> list[Check]:
     path = Path.home() / ".zshrc"
     try:
         text = path.read_text(encoding="utf-8", errors="replace")
     except FileNotFoundError:
         text = ""
     except OSError as error:
-        detail = f"cannot read {short(path)}: {error.strerror}"
+        detail = f"cannot read {short(path)}: {reason(error)}"
         return [Check("shell functions", "warn", detail)]
     found = []
-    for name, command in _REPLACEMENTS.items():
+    advice = {
+        _WORK_FUNCTION: _work_command(accounts),
+        _LAST_FUNCTION: "Let it call: cerberus continue",
+    }
+    for name, command in advice.items():
         check = Check(f"{name} function", "ok", f"none in {short(path)} goes around it")
         if any("cerberus" not in body for body in _bodies(text, name)):
             detail = (
                 f"{name} in {short(path)} starts Claude without Cerberus, so without "
-                f"its checks. Let it call: {command}"
+                f"its checks. {command}"
             )
             check = replace(check, status="warn", detail=detail)
         found.append(check)

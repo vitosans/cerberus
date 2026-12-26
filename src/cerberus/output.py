@@ -4,7 +4,9 @@ import re
 import sys
 import unicodedata
 
-_EMAIL = re.compile(r"\S*@\S*")
+# An address on its own. One inside a path is part of a folder's name.
+_BREAK = r"\s<>()\[\]\"',;:"
+_EMAIL = re.compile(rf"(?<![^{_BREAK}])[^{_BREAK}/@]+@[\w-]+(?:\.[\w-]+)+(?![\w@/-])")
 
 
 def without_controls(text: str) -> str:

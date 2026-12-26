@@ -5,7 +5,6 @@ file is never looked at, and nothing is written in agy's folder. Its database is
 only ever copied, never opened, so that agy does not meet a lock of ours.
 """
 
-import errno
 import json
 import os
 import re
@@ -14,16 +13,18 @@ import sqlite3
 import tempfile
 import time
 from collections.abc import Iterable, Iterator
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import unquote
 
 from cerberus.adapters.base import (
+    Part,
     Transcript,
     build_env,
     folder_entries,
+    only_untyped,
     parse_record,
     resolved,
     succeeds,
@@ -41,9 +42,14 @@ from cerberus.adapters.query import (
 )
 from cerberus.models import Account, Session, Tool, Usage, Window
 
-_COPY_TRIES = 2
+_COPY_PAUSES = (0.0, 0.05, 0.15)  # seconds before each try
+_MOST_COPIED = 256 * 1024 * 1024  # bytes
+_COPY_PREFIX = "agy-"
+_COPY_STALE = 3600  # seconds after which a copy was left by a Cerberus that died
 # The database, and what SQLite needs beside it to see exactly what is committed.
 _DATABASE_PARTS = ("", "-wal", "-journal")
+# Of the disk and the copy on it, which say nothing about agy's format.
+_OUR_TROUBLE = (sqlite3.SQLITE_FULL, sqlite3.SQLITE_IOERR, sqlite3.SQLITE_CANTOPEN)
 _QUERY = (
     "SELECT conversation_id, title, last_modified_time, workspace_uris"
     " FROM conversation_summaries"
@@ -66,35 +72,60 @@ def _version(path: Path) -> tuple[int, int, int] | None:
     return info.st_ino, info.st_size, info.st_mtime_ns
 
 
+def _copy_file(source: Path, target: Path) -> None:
+    """To a new file that only its owner can read."""
+    with (
+        open(source, "rb") as reader,
+        open(target, "xb", opener=lambda name, how: os.open(name, how, 0o600)) as file,
+    ):
+        shutil.copyfileobj(reader, file)
+
+
 def _copy_unchanged(files: list[Path], folder: Path) -> bool:
     """Copy the files that exist. False if any of them changed meanwhile."""
     before = [_version(file) for file in files]
+    if sum(version[1] for version in before if version) > _MOST_COPIED:
+        raise OSError("agy's list is too large to read")
     try:
         for file, version in zip(files, before, strict=True):
             if version is not None:
-                shutil.copyfile(file, folder / file.name)
+                _copy_file(file, folder / file.name)
     except FileNotFoundError:
         return False  # it was there a moment ago
     return [_version(file) for file in files] == before
+
+
+def remove_stale_copies() -> None:
+    """Those of a Cerberus that was killed while it read one."""
+    limit = time.time() - _COPY_STALE
+    with suppress(OSError):  # such as one that another Cerberus removes now
+        for entry in folder_entries(state_folder()):
+            if (
+                entry.name.startswith(_COPY_PREFIX)
+                and entry.is_dir(follow_symlinks=False)
+                and entry.stat(follow_symlinks=False).st_mtime < limit
+            ):
+                shutil.rmtree(entry.path)
 
 
 @contextmanager
 def _copied(database: Path) -> Iterator[Path]:
     """A private copy of the database, removed afterwards.
 
-    Raises OSError if it cannot be copied, or keeps changing.
+    Raises OSError if it cannot be copied, is too large or keeps changing.
     """
     source = Path(os.path.realpath(database))  # where SQLite puts the other parts
-    source.stat()  # without a database there is nothing to make a folder for
     files = [source.with_name(source.name + end) for end in _DATABASE_PARTS]
-    with tempfile.TemporaryDirectory(prefix="agy-", dir=state_folder()) as folder:
-        for attempt in range(_COPY_TRIES):
-            target = Path(folder, str(attempt))
+    folder = tempfile.TemporaryDirectory(prefix=_COPY_PREFIX, dir=state_folder())
+    with folder as name:
+        for attempt, pause in enumerate(_COPY_PAUSES):
+            time.sleep(pause)
+            target = Path(name, str(attempt))
             target.mkdir(mode=0o700)
             if _copy_unchanged(files, target):
                 yield target / source.name
                 return
-    raise OSError(errno.EBUSY, "keeps changing", str(database))
+    raise OSError("agy keeps writing to its list: try again")
 
 
 def has_transcripts(account: Account) -> bool:
@@ -136,23 +167,38 @@ class Conversation:
     folders: tuple[str, ...] = ()
 
 
-def _conversations(home: Path, conversation: str | None = None) -> list[Conversation]:
-    """The listed conversations, or one of them.
+def _rows(database: Path, where: str, values: tuple) -> list[tuple]:
+    """Empty if the database is missing or not understood.
 
-    Empty if the database is missing, keeps changing or is not understood.
+    Raises OSError, with a short reason, if it cannot be read now.
     """
+    try:
+        database.stat()
+    except FileNotFoundError:
+        return []
+    try:
+        with (
+            _copied(database) as copy,
+            closing(sqlite3.connect(copy)) as connection,
+        ):
+            connection.text_factory = lambda text: text.decode("utf-8", "replace")
+            return connection.execute(_QUERY + where, values).fetchall()
+    except OSError as error:
+        reason = error.strerror and f"cannot copy agy's list: {error.strerror}"
+        raise OSError(reason or str(error)) from error
+    except sqlite3.Error as error:
+        # The low byte is the kind of error, the rest says more about it.
+        if getattr(error, "sqlite_errorcode", 0) & 0xFF in _OUR_TROUBLE:
+            raise OSError("cannot read the copy of agy's list") from error
+        return []
+
+
+def _conversations(home: Path, conversation: str | None = None) -> list[Conversation]:
+    """The listed conversations, or one of them. Fails like _rows."""
     where, values = "", ()
     if conversation is not None:
         where, values = " WHERE conversation_id = ?", (conversation,)
-    try:
-        with (
-            _copied(home / "conversation_summaries.db") as copy,
-            closing(sqlite3.connect(copy)) as database,
-        ):
-            database.text_factory = lambda text: text.decode("utf-8", "replace")
-            rows = database.execute(_QUERY + where, values).fetchall()
-    except (OSError, sqlite3.Error):
-        return []
+    rows = _rows(home / "conversation_summaries.db", where, values)
     return [
         Conversation(
             found,
@@ -203,6 +249,13 @@ def parse_agy(payload: dict) -> tuple[Window, ...]:
     return tuple(window for window in windows if window)
 
 
+def _part(record: dict) -> Part | None:
+    kind = record.get("type")
+    if kind == "USER_INPUT":
+        return Part.QUESTION if isinstance(record.get("content"), str) else None
+    return Part.ANSWER if kind == "PLANNER_RESPONSE" else None
+
+
 class _AgyTranscript(Transcript):
     user_tag = b'"USER_INPUT"'
 
@@ -238,7 +291,8 @@ class AgyAdapter:
     ) -> dict[Path, Conversation]:
         """The rows by transcript, from one look at the database.
 
-        Raises OSError if the folder of conversations cannot be listed.
+        Raises OSError if the folder of conversations, or agy's list of them,
+        cannot be read now.
         """
         folder_entries(account.home / "brain")
         wanted = None if cwd is None else resolved(cwd)
@@ -271,6 +325,9 @@ class AgyAdapter:
         if session is None or row.updated is None:
             return session
         return replace(session, updated=row.updated)
+
+    def is_untyped(self, path: Path) -> bool:
+        return only_untyped(path, _part)
 
     def usage(self, account: Account, timeout: float = USAGE_TIMEOUT) -> Usage:
         env, _ = build_env(self, account, os.environ)

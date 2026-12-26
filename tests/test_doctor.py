@@ -4,7 +4,10 @@ import io
 import json
 import os
 import re
+import shlex
+import shutil
 import stat
+import subprocess
 import sys
 import time
 from dataclasses import replace
@@ -26,12 +29,14 @@ from fakes import (
     sleeping_claude,
     write_records,
 )
-from migration import OLD, PROJECT, no_claude, world
+from migration import OLD, PROJECT, key, no_claude, world
 
-from cerberus import doctor
+from cerberus import cli, doctor
 from cerberus.adapters import ADAPTERS
+from cerberus.adapters import agy as agy_adapter
 from cerberus.cli import main
 from cerberus.doctor import run
+from cerberus.migrate import archive
 from cerberus.migrate_files import MigrationError
 from cerberus.migrate_status import state_text
 from cerberus.migrate_undo import undo
@@ -77,6 +82,15 @@ class Script(Terminal):
         if answer is None:
             raise KeyboardInterrupt
         return f"{answer}\n"
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch, request):
+    """With a parameter, a folder of that name."""
+    folder = tmp_path / getattr(request, "param", "")
+    folder.mkdir(exist_ok=True)
+    monkeypatch.setenv("HOME", str(folder))
+    return folder
 
 
 @pytest.fixture(autouse=True)
@@ -328,6 +342,12 @@ def test_a_damaged_accounts_file_is_a_failure(healthy, capsys):
     assert "Leftovers" in output
 
 
+def test_the_state_folder_is_not_left_behind(healthy):
+    shutil.rmtree(healthy.state)
+    results(healthy)
+    assert not healthy.state.exists()
+
+
 def test_other_damaged_records_are_a_failure(healthy):
     (healthy.state / "pins.json").write_text("{")
     found = check(healthy, "records", "Cerberus")
@@ -416,7 +436,7 @@ def test_another_login_is_a_warning(healthy, codex):
     codex_sign_in(codex.home, OTHER_ID)
     found = check(healthy, "identity", "codex")
     assert found.status == "warn"
-    assert "cerberus account label codex work|personal" in found.detail
+    assert found.detail.endswith("cerberus account label codex work")
     assert OTHER_ID not in found.detail
 
 
@@ -424,6 +444,20 @@ def test_an_unreadable_login_is_a_warning(healthy):
     (healthy.work.home / ".claude.json").write_text("cut off")
     found = check(healthy, "identity")
     assert found.status == "warn" and "cannot be read" in found.detail
+
+
+def test_signing_in_again_goes_through_cerberus(healthy):
+    (healthy.work.home / ".claude.json").write_text("cut off")
+    detail = check(healthy, "identity").detail
+    assert detail.endswith("cerberus run claude-work -- auth login")
+
+
+def test_unreadable_labels_leave_the_login_known(healthy):
+    (healthy.state / "identities.json").write_text("{")
+    assert check(healthy, "login").status == "ok"
+    assert check(healthy, "identity").status == "ok"
+    assert check(healthy, "label").status == "fail"
+    assert "identities.json" in check(healthy, "records", "Cerberus").detail
 
 
 def test_a_login_that_was_never_recorded_is_a_warning(healthy, codex):
@@ -453,7 +487,7 @@ def test_an_unlabelled_account_is_a_warning(healthy, agy):
     healthy.store.save_account(replace(agy, label=Label.UNKNOWN))
     found = check(healthy, "label", "agy")
     assert found.status == "warn"
-    assert "cerberus account label agy work|personal" in found.detail
+    assert "cerberus account label agy LABEL, with work or personal" in found.detail
 
 
 @pytest.mark.parametrize(
@@ -476,15 +510,40 @@ def test_past_logins_without_a_label(healthy, codex, capsys):
     codex_session(codex, "c2", OTHER_ID)
     codex_session(codex, "c3", OTHER_ID, source="exec")
     found = check(healthy, "past logins", "codex")
-    command = "cerberus account label --identity codex:dddddddd work|personal"
+    command = "cerberus account label --identity codex:dddddddd LABEL"
     assert found.status == "warn"
-    assert command in found.detail and "2 past sessions" in found.detail
+    assert f"{command}, with work or personal for LABEL" in found.detail
+    assert "2 past sessions" in found.detail
     assert OTHER_ID not in found.detail
 
-    argv = command.replace("work|personal", "personal").split()[1:]
+    argv = command.replace("LABEL", "personal").split()[1:]
     assert main(argv) == 0
     assert healthy.store.identity_label(Tool.CODEX, OTHER_ID) is Label.PERSONAL
     assert check(healthy, "past logins", "codex").status == "ok"
+
+
+@pytest.mark.parametrize(
+    ("other", "shown"),
+    [("dddddddd-other-full-9999", None), ("dddddddd-0", "dddddddd-o")],
+)
+def test_past_logins_that_start_alike(healthy, codex, other, shown, capsys):
+    codex_session(codex, "c2", OTHER_ID)
+    codex_session(codex, "c3", other)
+    healthy.store.set_identity_label(Tool.CODEX, other, Label.WORK)
+    found = check(healthy, "past logins", "codex")
+    assert OTHER_ID not in found.detail
+    if shown is None:
+        assert "same first 16 characters" in found.detail
+        shown = OTHER_ID
+    else:
+        assert f"--identity codex:{shown} LABEL" in found.detail
+    argv = ["account", "label", "--identity", f"codex:{shown}", "personal"]
+    assert main(argv) == 0
+    assert healthy.store.identity_label(Tool.CODEX, OTHER_ID) is Label.PERSONAL
+
+
+def test_only_logins_that_started_sessions_are_looked_at(healthy):
+    assert "started sessions" in check(healthy, "past logins", "codex").detail
 
 
 @not_root
@@ -542,9 +601,45 @@ def test_no_sessions_is_no_problem(healthy, codex):
     assert found.status == "ok" and "no sessions" in found.detail
 
 
+@pytest.mark.parametrize("newest", [7, 30])
+def test_sessions_nobody_typed_in_are_no_tries(healthy, newest):
+    """As after /clear, or a start that was given up."""
+    records = [
+        {"type": "user", "message": {"content": "<command-name>/clear</command-name>"}},
+        {"type": "system", "content": "x"},
+    ]
+    for number in range(newest):
+        path = healthy.work_projects / PROJECT / f"empty{number}.jsonl"
+        old(write_records(path, *records), OLD + 10)
+    found = check(healthy, "sessions")
+    assert found.status == "ok"
+    expected = "1 tried" if newest == 7 else "nobody typed in the newest (25 looked at)"
+    assert expected in found.detail
+
+
+@pytest.mark.parametrize(
+    "records",
+    [
+        [{"type": "human", "text": "Hi"}],
+        [{"type": "user", "message": {"parts": ["Hi"]}}],
+        [{"type": "summary"}, {"type": "assistant", "message": {"content": "Hi"}}],
+        ["not json"],
+    ],
+)
+def test_a_changed_claude_format_is_noticed(healthy, records):
+    old(write_records(healthy.copy("w1"), *records))
+    assert check(healthy, "sessions").status == "fail"
+
+
 def test_only_sessions_that_are_none(healthy, codex):
     codex_session(codex, "c1", source="exec")
     assert check(healthy, "sessions", "codex").status == "ok"
+
+
+def test_a_list_agy_is_writing_to_is_no_changed_format(healthy, monkeypatch):
+    monkeypatch.setattr(agy_adapter, "_copy_unchanged", lambda files, folder: False)
+    detail = check(healthy, "sessions", "agy").detail
+    assert "keeps writing" in detail and "format" not in detail
 
 
 @pytest.mark.parametrize("damage", ["gone", "changed"])
@@ -640,7 +735,74 @@ def test_a_separation_that_was_undone(healthy):
 def test_a_copy_that_went_missing(healthy):
     healthy.work_projects.rename(healthy.home / "moved")
     found = check(healthy, "history and plugins")
-    assert found.status == "warn" and "projects" in found.detail
+    assert found.status == "warn"
+    assert "no such folder any more: ~/.claude-work/projects" in found.detail
+
+
+def test_a_copy_that_was_replaced_by_another_link(healthy):
+    healthy.work_projects.rename(healthy.home / "moved")
+    healthy.work_projects.symlink_to(healthy.home / "moved")
+    found = check(healthy, "history and plugins")
+    assert found.status == "warn"
+    assert "a link that Cerberus did not make" in found.detail
+    assert "no such folder" not in found.detail
+
+
+def share_again(world, items, how):
+    for item in items:
+        folder = world.work.home / item
+        folder.rename(world.home / f"moved-{item}")
+        kept = world.work.home / f"{item}.cerberus-link"
+        if how == "put back":
+            kept.rename(folder)
+        else:
+            target = world.personal.home / item
+            folder.symlink_to(os.path.relpath(target, world.work.home))
+
+
+@pytest.mark.parametrize("archived", [False, True])
+@pytest.mark.parametrize("how", ["put back", "new link"])
+@pytest.mark.parametrize(
+    "items", [("projects",), ("plugins",), ("projects", "plugins")]
+)
+def test_shared_again_after_separating(healthy, fix, monkeypatch, items, how, archived):
+    if archived:
+        archive(healthy.state, [key("w1")])
+    if "projects" not in items:
+        healthy.new_work()  # which an undo would refuse to hide
+    share_again(healthy, items, how)
+    before = transcripts(healthy.home)
+
+    found = check(healthy, "history and plugins")
+    assert found.status == "warn" and "again" in found.detail
+    assert "no such folder" not in found.detail
+    wrong = "work sessions go into the personal history"
+    assert (wrong in found.detail) is ("projects" in items)
+    monkeypatch.setenv("PATH", f"{os.environ['PATH']}:/usr/bin:/bin")
+    for command in printed(found.detail):
+        if command.startswith("cerberus"):
+            answer_yes(monkeypatch, shlex.split(command)[1:])
+        else:
+            subprocess.run(command, shell=True, check=True)
+
+    assert check(healthy, "history and plugins").status == "ok"
+    assert before <= transcripts(healthy.home)
+
+
+def transcripts(root):
+    return {path.read_bytes() for path in root.rglob("*.jsonl")}
+
+
+def answer_yes(monkeypatch, argv):
+    class Yes(Terminal):
+        def readline(self, *args):
+            return "y\n"
+
+    output = Terminal()
+    monkeypatch.setattr(sys, "stdin", Yes())
+    monkeypatch.setattr(sys, "stdout", output)
+    monkeypatch.setattr(sys, "stderr", output)
+    assert main(argv) == 0, output.getvalue()
 
 
 def test_a_damaged_manifest_is_a_failure(healthy):
@@ -681,6 +843,14 @@ def test_what_personal_does_not_have_is_not_missing(healthy):
     (healthy.work.home / "rules").unlink()
     (healthy.personal.home / "rules").rmdir()
     assert check(healthy, "shared files").status == "ok"
+
+
+def test_a_link_to_what_personal_does_not_have(healthy):
+    (healthy.personal.home / "rules").rmdir()
+    found = check(healthy, "shared rules")
+    assert (found.status, found.fix) == ("warn", None)
+    assert "claude-home has no rules" in found.detail
+    assert "--fix" not in found.detail
 
 
 @pytest.mark.parametrize("kind", ["broken", "elsewhere", "file", "folder"])
@@ -810,6 +980,16 @@ def test_a_cache_that_was_repaired_meanwhile_is_kept(healthy):
 # Leftovers
 
 
+def test_a_function_without_an_account_to_start(healthy):
+    healthy.put(healthy.home / ".zshrc", "claude-work() { claude; }\n")
+    name = "claude-work function"
+    assert "cerberus run claude-work" in check(healthy, name, "Leftovers").detail
+    healthy.store.remove_account("claude-work")
+    detail = check(healthy, name, "Leftovers").detail
+    assert "cerberus account add claude-work" in detail
+    assert "cerberus run" not in detail
+
+
 def test_the_old_script_is_a_warning(healthy):
     name = "claude-accounts.sh"
     assert check(healthy, name, "Leftovers").status == "ok"
@@ -931,3 +1111,138 @@ def test_fix_never_replaces_what_appeared_meanwhile(healthy, fix):
     assert code == 1
     assert path.read_text() == "mine"
     assert re.search(r"Could not .*rules", output)
+
+
+def test_fix_makes_no_link_to_what_has_gone(healthy, fix):
+    path = healthy.work.home / "rules"
+    path.unlink()
+    target = healthy.personal.home / "rules"
+    code, output = fix("y", asked=lambda output: target.rmdir())
+    assert code == 1
+    assert not os.path.lexists(path)
+    assert "no longer there" in output
+
+
+# Every command it prints
+
+START = (
+    r"(?:cerberus (?:account|continue|doctor|migrate|pin|run|usage)"
+    r"|chmod|cp|diff|ln|mkdir|mv|rm) "
+)
+END = r"(?=$|(?<!/)\. |; |, then |, with )"
+PLACEHOLDERS = {"LABEL": "work", "NAME": "some-name", "TOOL": "claude"}
+
+
+def printed(detail):
+    return re.findall(f"{START}.*?{END}", f"{detail} ".replace("  ", " ").strip())
+
+
+def sign_out(world):
+    for name in ("claude", "agy"):
+        (world.home / f"{name}.out").touch()
+    (world.home / ".codex/fake-login.json").unlink()
+
+
+def lose_labels(world):
+    accounts = world.store.accounts().values()
+    for account in accounts:
+        world.store.save_account(replace(account, label=Label.UNKNOWN))
+
+
+def change_logins(world):
+    codex_sign_in(world.home / ".codex", OTHER_ID)
+    (world.work.home / ".claude.json").write_text("cut off")
+    codex_session(world.store.accounts()["codex"], "c2", OTHER_ID)
+
+
+def loosen(world):
+    for name in LOGIN_FILES:
+        (world.home / name).chmod(0o644)
+    world.put(world.home / "bin" / "claude-accounts.sh", "echo")
+    fake_tool(world.home, "agy")
+
+
+def name_each_other(world):
+    entry = {"installPath": world.path(world.work)}
+    data = {"plugins": {"a@shop": [entry]}}
+    world.put_json(world.plugins / "installed_plugins.json", data)
+    entry["installPath"] = world.path(world.personal, "gone")
+    world.put_json(world.work_plugins / "installed_plugins.json", data)
+
+
+def forget_accounts(world):
+    world.put(world.home / ".zshrc", "claude-work() { claude; }\n")
+    for name in world.store.accounts():
+        world.store.remove_account(name)
+
+
+def begin_undo(world):
+    data = {**world.saved(), "undo": "20261226-100000"}
+    world.manifest.write_text(json.dumps(data))
+
+
+def damage_manifest(world):
+    world.manifest.write_text("{")
+
+
+def block_links(world):
+    (world.work.home / "rules").unlink()
+    (world.work.home / "rules").mkdir()
+
+
+STATES = {
+    "healthy": lambda world: None,
+    "broken": break_everything,
+    "signed out": sign_out,
+    "no labels": lose_labels,
+    "other logins": change_logins,
+    "open files": loosen,
+    "plugin lists": name_each_other,
+    "no accounts": forget_accounts,
+    "undone": lambda world: undo(world.state),
+    "undo half done": begin_undo,
+    "damaged manifest": damage_manifest,
+    "blocked links": block_links,
+    "history again": lambda world: share_again(world, ("projects",), "new link"),
+    "plugins again": lambda world: share_again(world, ("plugins",), "new link"),
+}
+
+
+@pytest.mark.parametrize("state", STATES)
+@pytest.mark.parametrize("home", ["odd @home.example dir"], indirect=True)
+def test_every_printed_command_can_be_pasted(healthy, state, capsys):
+    STATES[state](healthy)
+    main(["doctor"])
+    lines = capsys.readouterr().out.splitlines()
+    main(["doctor", "--fix"])
+    lines += capsys.readouterr().out.splitlines()
+    commands = [command for line in lines for command in printed(line)]
+    assert commands or state in ("healthy",)
+    for line in lines:
+        assert "[hidden]" not in line
+        assert not re.search(r"[A-Za-z]\|[a-z]", line)
+    for command in commands:
+        lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+        lexer.whitespace_split = True
+        assert not {"|", "||", "&", "&&", ";", "<", ">", "(", ")"} & set(lexer)
+        words = shlex.split(command)
+        for word in words:
+            if str(healthy.home.name) in word:
+                assert word.startswith(str(healthy.home))
+        # A home with spaces in pieces would be an unquoted path.
+        assert not {"odd", "dir"} & set(words)
+        if words[0] == "cerberus":
+            assert cli._parse([PLACEHOLDERS.get(word, word) for word in words[1:]])
+
+
+def test_help_texts_offer_no_pipe(capsys):
+    for argv in (["account", "add"], ["account", "label"], ["account"], []):
+        main([*argv, "--help"])
+        assert "work|personal" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("target", [["codex"], ["--identity", "codex:dddddddd"]])
+def test_the_word_label_is_no_label(healthy, target, capsys):
+    before = snapshot(healthy.home)
+    assert main(["account", "label", *target, "LABEL"]) == 2
+    assert snapshot(healthy.home) == before

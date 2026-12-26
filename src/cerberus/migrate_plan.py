@@ -5,6 +5,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
+from cerberus.account_commands import sign_in_command
 from cerberus.adapters import adapter_for
 from cerberus.adapters.claude import prompt_history_ids, untyped_session
 from cerberus.migrate_files import Entry, Kind, MigrationError, Tree, scan
@@ -75,7 +76,7 @@ def _check_account(account: Account, label: Label) -> None:
     if not identity or identity != account.identity:
         raise MigrationError(
             f"the login of {account.name} is not readable or not the recorded "
-            "one. Sign in with claude there, then use: "
+            f"one. Sign in: {sign_in_command(account)}, then use: "
             f"cerberus account label {account.name} {label}"
         )
 
@@ -88,7 +89,7 @@ def _sharing(claude: Sequence[Account], personal: Account) -> Account:
         raise MigrationError(
             "exactly one other Claude account must share the history of "
             f"{personal.name} through a projects link. Found: {names}. "
-            "Add or remove accounts with: cerberus account"
+            "See how to add or remove accounts: cerberus account --help"
         )
     return sharing[0]
 

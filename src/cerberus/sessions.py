@@ -7,14 +7,14 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from cerberus.adapters import adapter_for
-from cerberus.adapters.agy import AgyAdapter, Conversation
+from cerberus.adapters.agy import AgyAdapter, Conversation, remove_stale_copies
 from cerberus.adapters.claude import prompt_history_ids, shares_folder_name
-from cerberus.adapters.codex import is_exec
 from cerberus.models import Account, Label, Session, Tool
 from cerberus.policy import content_label
 from cerberus.store import Store, StoreError, write_private
 
 _CACHE_VERSION = 2
+_MOST_LOOKED_AT = 25  # files, by try_newest
 
 
 @dataclass(frozen=True)
@@ -149,7 +149,8 @@ class Tried:
     """What came of reading an account's newest sessions."""
 
     listed: int  # session files
-    tried: int  # of those, without any that are no session or still written to
+    tried: int  # of those, the ones with something in them to read
+    untyped: int  # and the ones that nobody typed in
     readable: bool
 
 
@@ -164,6 +165,8 @@ class SessionIndex:
 
     def list(self, account: Account, cwd: Path | None = None) -> list[Session]:
         """Newest first. Raises OSError if the account's folder is unreadable."""
+        if account.tool is Tool.AGY:
+            remove_stale_copies()
         files = _files(account, cwd)
         cached = _load(self._cache_file) if self._cache is None else self._cache
         entries = dict(cached)
@@ -191,8 +194,9 @@ class SessionIndex:
     def try_newest(self, account: Account, tries: int, settled: float) -> Tried:
         """Read the newest sessions, without the cache, until one can be read.
 
-        Files that changed in the last settled seconds are left out, as one may
-        be half written. Raises OSError if the account's folder is unreadable.
+        Those that nobody typed in are no tries. Files that changed in the last
+        settled seconds are left out, as one may be half written. Raises OSError
+        if the account's folder is unreadable.
         """
         found = []
         for path, row in _files(account, None).items():
@@ -202,22 +206,22 @@ class SessionIndex:
                 changed = 0.0  # listed but not there, which reading it will show
             found.append((row and row.updated or changed, changed, path, row))
         found.sort(key=lambda each: each[0], reverse=True)
-        tried, limit = 0, time.time() - settled
-        for _, changed, path, row in found:
+        limit = time.time() - settled
+        whole = [(path, row) for _, changed, path, row in found if changed <= limit]
+        tried = untyped = 0
+        for path, row in whole[:_MOST_LOOKED_AT]:
             if tried == tries:
                 break
-            if changed > limit:
-                continue
             try:
-                if account.tool is Tool.CODEX and is_exec(path):
+                if _read(account.tool, path, row):
+                    return Tried(len(found), tried + 1, untyped, True)
+                if adapter_for(account.tool).is_untyped(path):
+                    untyped += 1
                     continue
-                readable = _read(account.tool, path, row) is not None
             except OSError:
-                readable = False
+                pass  # a try that failed
             tried += 1
-            if readable:
-                return Tried(len(found), tried, True)
-        return Tried(len(found), tried, False)
+        return Tried(len(found), tried, untyped, False)
 
     def _save(self, entries: dict[str, _Entry]) -> None:
         raw = {name: _entry_to_json(entry) for name, entry in entries.items()}

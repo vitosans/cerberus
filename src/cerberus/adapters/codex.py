@@ -13,10 +13,12 @@ from dataclasses import replace
 from pathlib import Path
 
 from cerberus.adapters.base import (
+    Part,
     Transcript,
     build_env,
     folder_entries,
     is_typed,
+    only_untyped,
     parse_record,
     resolved,
     succeeds,
@@ -62,12 +64,17 @@ def _is_in(path: Path, folder: str | None) -> bool:
     return cwd is not None and resolved(cwd) == folder
 
 
-def is_exec(path: Path) -> bool:
-    """Whether it is a codex exec run, which is not a session to list.
-
-    Raises OSError if the file is unreadable.
-    """
-    return _first_meta(path).get("source") == "exec"
+def _part(record: dict) -> Part | None:
+    if _payload(record, "session_meta"):
+        return Part.OTHER
+    item = _payload(record, "response_item")
+    if not item:
+        return None
+    if item.get("type") != "message" or item.get("role") == "assistant":
+        return Part.ANSWER
+    if item.get("role") == "user":
+        return Part.QUESTION if isinstance(item.get("content"), list) else None
+    return Part.OTHER  # instructions that Codex adds
 
 
 def session_creators(account: Account) -> Counter[str]:
@@ -271,6 +278,10 @@ class CodexAdapter:
             transcript.cwd = Path(cwd)
         session_id = text_value(meta.get("id")) or _file_id(path)
         return transcript.session(self.tool, path, session_id)
+
+    def is_untyped(self, path: Path) -> bool:
+        """Also for a codex exec run, which is not a session to list."""
+        return _first_meta(path).get("source") == "exec" or only_untyped(path, _part)
 
     def usage(self, account: Account, timeout: float = USAGE_TIMEOUT) -> Usage:
         return self.usage_and_identity(account, timeout)[0]

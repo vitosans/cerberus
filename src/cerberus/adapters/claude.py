@@ -11,10 +11,12 @@ from collections.abc import Iterable
 from pathlib import Path
 
 from cerberus.adapters.base import (
+    Part,
     Transcript,
     build_env,
     folder_entries,
     is_typed,
+    only_untyped,
     parse_record,
     resolved,
     succeeds,
@@ -259,6 +261,25 @@ def untyped_session(path: Path) -> Session:
     return transcript.session(Tool.CLAUDE, path, path.stem)
 
 
+_BESIDE_MESSAGES = (
+    "session-owner",
+    "ai-title",
+    "summary",
+    "system",
+    "file-history-snapshot",
+    "queue-operation",
+)
+
+
+def _part(record: dict) -> Part | None:
+    kind = record.get("type")
+    if kind == "user":
+        return Part.QUESTION if isinstance(_content(record), str | list) else None
+    if kind == "assistant":
+        return Part.ANSWER
+    return Part.OTHER if kind in _BESIDE_MESSAGES else None
+
+
 class ClaudeAdapter:
     tool = Tool.CLAUDE
     binary = "claude"
@@ -327,6 +348,9 @@ class ClaudeAdapter:
         transcript = _ClaudeTranscript()
         transcript.read(path)
         return transcript.session(self.tool, path, path.stem)
+
+    def is_untyped(self, path: Path) -> bool:
+        return only_untyped(path, _part)
 
     def usage(self, account: Account, timeout: float = USAGE_TIMEOUT) -> Usage:
         env, _ = build_env(self, account, os.environ)

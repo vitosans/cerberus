@@ -12,9 +12,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from cerberus.doctor_checks import Check
-from cerberus.migrate import interrupted
+from cerberus.doctor_split import split
 from cerberus.migrate_files import MigrationError, short
-from cerberus.migrate_places import is_folder, standing
 from cerberus.migrate_plan import shares
 from cerberus.migrate_registry import (
     REGISTRIES,
@@ -22,16 +21,14 @@ from cerberus.migrate_registry import (
     personal_roots,
     roots,
 )
-from cerberus.migrate_state import ITEMS, Manifest, load, manifest_path, some
-from cerberus.migrate_status import state_text
-from cerberus.migrate_texts import COMMAND, count_text, path_text, separate_text
+from cerberus.migrate_state import ITEMS, load, some
+from cerberus.migrate_texts import COMMAND, count_text, path_text
 from cerberus.models import Account, Tool
 from cerberus.output import one_line
 from cerberus.store import Store
 
 _SHARED = ("CLAUDE.md", "rules", "agents", "skills", "commands")
 _KEEP_DAYS = 30  # what Claude does without the setting
-_SPLIT = "history and plugins"
 _MISSING = object()
 
 
@@ -77,56 +74,6 @@ def personal_account(store: Store) -> Account | None:
     return next((a for a in claude if a.home == default), None)
 
 
-# History and plugins
-
-
-def _incomplete(manifest: Manifest) -> bool:
-    """Whether the migration has something left to do."""
-    if manifest.undo or interrupted(manifest):
-        return True
-    base = standing(manifest)
-    return base is None or set(base.done) != set(ITEMS)
-
-
-def _never_separated(account: Account, personal: Account, store: Store) -> Check:
-    shared = [item for item in ITEMS if shares(account, item, personal)]
-    if not shared:
-        return Check(_SPLIT, "ok", f"not shared with {personal.name}")
-    record = manifest_path(store.state_folder)
-    undone = any(record.parent.glob("claude-undone-*.json"))
-    after = "The separation was undone. " if undone else ""
-    detail = (
-        f"{separate_text(shared)} shared with {personal.name}. {after}"
-        f"To separate them: {COMMAND}"
-    )
-    return Check(_SPLIT, "warn", detail)
-
-
-def split(account: Account, personal: Account, store: Store) -> Check:
-    """What the migration has done, by its own record of it."""
-    if account.label is personal.label:
-        return Check(_SPLIT, "ok", f"{personal.name} has the same label")
-    try:
-        manifest = load(store.state_folder)
-        if manifest is None or manifest.work != account.home:
-            return _never_separated(account, personal, store)
-        if _incomplete(manifest):
-            return Check(_SPLIT, "warn", state_text(store))
-    except MigrationError:
-        record = short(manifest_path(store.state_folder))
-        detail = (
-            f"cannot tell what was separated: {record} cannot be used. Do not delete "
-            f"it, as undoing needs it. More about it: {COMMAND}"
-        )
-        return Check(_SPLIT, "fail", detail)
-    gone = [item for item in ITEMS if not is_folder(account.home / item)]
-    if gone:
-        folders = some([short(account.home / item) for item in gone])
-        detail = f"were separated, but there is no such folder any more: {folders}"
-        return Check(_SPLIT, "warn", detail)
-    return Check(_SPLIT, "ok", f"separate from {personal.name}")
-
-
 # The links that stay
 
 
@@ -141,6 +88,13 @@ def _is_linked(account: Account, personal: Account, store: Store) -> bool:
     return manifest is not None and manifest.work == account.home
 
 
+def _make_link(link: Path, target: Path) -> None:
+    """Raises OSError if anything is there, or the target has gone since."""
+    if not target.exists():
+        raise OSError(f"{short(target)} is no longer there")
+    os.symlink(target, link)
+
+
 def _missing_link(link: Path, target: Path, names: tuple[str, str]) -> Check:
     account, personal = names
     return Check(
@@ -148,8 +102,7 @@ def _missing_link(link: Path, target: Path, names: tuple[str, str]) -> Check:
         "warn",
         f"{short(link)} is missing, so {account} goes without what {personal} has. "
         "Link it: cerberus doctor --fix",
-        # Fails if anything has appeared there since.
-        fix=lambda: os.symlink(target, link),
+        fix=lambda: _make_link(link, target),
         change=(
             (
                 f"{path_text(link)}: nothing is there now. It becomes a link to "
@@ -184,7 +137,11 @@ def links(account: Account, personal: Account, store: Store) -> list[Check]:
         link, target = account.home / item, personal.home / item
         if not target.exists():
             if link.is_symlink() and not link.exists():
-                found.append(_in_the_way(link, target))
+                detail = (
+                    f"{short(link)} is a link that leads nowhere, and {personal.name} "
+                    f"has no {item} to share. It is left alone"
+                )
+                found.append(Check(f"shared {item}", "warn", detail))
         elif not os.path.lexists(link):
             found.append(_missing_link(link, target, (account.name, personal.name)))
         elif not shares(account, item, personal):
@@ -208,10 +165,11 @@ def settings(account: Account, personal: Account) -> Check:
     )
     if not keys:
         return Check("settings", "ok", f"the same as those of {personal.name}")
+    homes = (account.home, personal.home)
+    files = " ".join(shlex.quote(str(home / "settings.json")) for home in homes)
     detail = (
         f"not the same as those of {personal.name}: {some(keys)}. If that is not "
-        f"meant, compare the two: diff {short(account.home / 'settings.json')} "
-        f"{short(personal.home / 'settings.json')}"
+        f"meant, compare the two: diff {files}"
     )
     return Check("settings", "warn", detail)
 
@@ -258,7 +216,10 @@ def _plugin_advice(account: Account, found: list[_Named]) -> str:
     correctable = any(len(n.paths) > n.broken and not n.shared for n in found)
     if correctable and account.home == Path.home() / ".claude":
         return f"To correct those that lead somewhere: {COMMAND}"
-    return f"Install or remove those plugins with /plugin in Claude on {account.name}"
+    return (
+        "Install or remove those plugins with /plugin in this account's Claude: "
+        f"cerberus run {account.name}"
+    )
 
 
 def plugin_lists(account: Account, others: list[Account]) -> Check:
@@ -291,7 +252,7 @@ def steps(account: Account, store: Store) -> list[tuple[str, Callable]]:
         found.append(("shared files", _nobody_to_share_with))
     elif account.name != personal.name:
         found += [
-            (_SPLIT, lambda: split(account, personal, store)),
+            ("history and plugins", lambda: split(account, personal, store)),
             ("shared files", lambda: links(account, personal, store)),
             ("settings", lambda: settings(account, personal)),
         ]

@@ -1,6 +1,6 @@
+import errno
 import json
 import os
-import shutil
 import sqlite3
 import stat
 from contextlib import closing
@@ -314,39 +314,141 @@ def test_what_is_not_committed_yet_is_not_read(adapter, account):
         writer.execute("ROLLBACK")
 
 
-@pytest.mark.parametrize(("changes", "expected"), [(1, 1), (2, 0)])
-def test_copying_is_tried_again_once(
-    adapter, account, home, monkeypatch, changes, expected
+@pytest.fixture
+def no_pause(monkeypatch):
+    monkeypatch.setattr(agy.time, "sleep", lambda seconds: None)
+
+
+@pytest.fixture
+def after_copying(monkeypatch):
+    """Do something right after each file is copied. Gives what was copied."""
+    real, copied = agy._copy_file, []
+
+    def install(act):
+        def copy(source, target):
+            real(source, target)
+            copied.append(source)
+            act(len(copied))
+
+        monkeypatch.setattr(agy, "_copy_file", copy)
+        return copied
+
+    return install
+
+
+def test_a_list_that_changes_is_copied_again(
+    adapter, account, home, after_copying, no_pause
 ):
     path = agy_database(account.home, _row())
-    real, copied = shutil.copyfile, []
+    copied = after_copying(lambda n: n < 3 and os.utime(path, (n, n)))
 
-    def copyfile(source, target):
-        real(source, target)
-        copied.append(source)
-        if len(copied) <= changes:
-            os.utime(path, (len(copied), len(copied)))
-
-    monkeypatch.setattr(agy.shutil, "copyfile", copyfile)
-
-    assert len(list(adapter.sessions(account, None))) == expected
-    assert len(copied) == 2
+    assert len(list(adapter.sessions(account, None))) == 1
+    assert len(copied) == 3
     assert _copies(home) == []
 
 
-def test_a_log_that_goes_while_copying_is_tried_again(adapter, account, monkeypatch):
+def test_a_list_that_keeps_changing_is_an_error(
+    adapter, account, home, after_copying, monkeypatch
+):
+    pauses = []
+    monkeypatch.setattr(agy.time, "sleep", pauses.append)
+    path = agy_database(account.home, _row())
+    after_copying(lambda n: os.utime(path, (n, n)))
+
+    with pytest.raises(OSError, match="keeps writing"):
+        adapter.sessions(account, None)
+    assert 0 < sum(pauses) <= 0.2
+    assert _copies(home) == []
+
+
+def test_a_log_that_goes_while_copying_is_tried_again(
+    adapter, account, monkeypatch, no_pause
+):
     path = agy_database(account.home, _row())
     log = path.with_name(f"{path.name}-wal")
     log.touch()
-    real = shutil.copyfile
+    real = agy._copy_file
 
-    def copyfile(source, target):
+    def copy(source, target):
         log.unlink(missing_ok=True)
         real(source, target)
 
-    monkeypatch.setattr(agy.shutil, "copyfile", copyfile)
+    monkeypatch.setattr(agy, "_copy_file", copy)
 
     assert len(list(adapter.sessions(account, None))) == 1
+
+
+def test_a_full_disk_is_an_error(adapter, account, monkeypatch):
+    agy_database(account.home, _row())
+
+    def full(source, target):
+        raise OSError(errno.ENOSPC, "No space left on device", str(target))
+
+    monkeypatch.setattr(agy, "_copy_file", full)
+
+    with pytest.raises(OSError) as caught:
+        adapter.sessions(account, None)
+    assert str(caught.value) == "cannot copy agy's list: No space left on device"
+
+
+def test_trouble_with_the_copy_is_an_error(adapter, account, monkeypatch):
+    agy_database(account.home, _row())
+
+    def full(*args):
+        error = sqlite3.OperationalError("database or disk is full")
+        error.sqlite_errorcode = sqlite3.SQLITE_FULL
+        raise error
+
+    monkeypatch.setattr(agy.sqlite3, "connect", full)
+
+    with pytest.raises(OSError, match="cannot read the copy"):
+        adapter.sessions(account, None)
+
+
+def test_a_huge_list_is_not_copied(adapter, account, home):
+    path = agy_database(account.home, _row())
+    with open(path.with_name(f"{path.name}-wal"), "wb") as file:
+        file.truncate(256 * 1024 * 1024)  # which takes no space
+
+    with pytest.raises(OSError, match="^agy's list is too large to read$"):
+        adapter.sessions(account, None)
+    assert _copies(home) == []
+
+
+def test_copied_files_are_private(adapter, account, home, monkeypatch):
+    agy_database(account.home, _row(), journal="wal").chmod(0o644)
+    real, modes = sqlite3.connect, []
+
+    def recording(database, *args, **kwargs):
+        modes.append(stat.S_IMODE(Path(database).stat().st_mode))
+        return real(database, *args, **kwargs)
+
+    monkeypatch.setattr(agy.sqlite3, "connect", recording)
+    adapter.sessions(account, None)
+
+    assert modes == [0o600]
+
+
+@pytest.mark.parametrize(
+    ("items", "expected"),
+    [
+        (["user"], True),
+        ([], True),
+        (["model"], False),
+        (["else"], False),
+    ],
+)
+def test_untyped_is_told_from_unknown(adapter, account, items, expected):
+    records = {
+        "user": {"type": "USER_INPUT", "content": " "},
+        "model": {"type": "PLANNER_RESPONSE", "content": "Hi"},
+        "else": {"kind": "new"},
+    }
+    path = agy_transcript(account.home, "a1")
+    write_records(path, *(records[item] for item in items))
+
+    assert adapter.read_session(path) is None
+    assert adapter.is_untyped(path) is expected
 
 
 @pytest.mark.parametrize("journal", ["delete", "wal"])
