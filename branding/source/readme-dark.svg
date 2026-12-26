@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1280" height="360" viewBox="0 0 1280 360">
+  <defs>
+    <linearGradient id="bg" x1="0" x2="1" y1="0" y2="1"><stop stop-color="#101722"/><stop offset="1" stop-color="#151A29"/></linearGradient>
+    <pattern id="grid" width="36" height="36" patternUnits="userSpaceOnUse"><path d="M36 0H0V36" fill="none" stroke="#A4B6D1" opacity=".045"/></pattern>
+  </defs>
+  <rect width="1280" height="360" rx="24" fill="url(#bg)"/>
+  <rect width="1280" height="360" rx="24" fill="url(#grid)"/>
+  <rect x="1" y="1" width="1278" height="358" rx="24" fill="none" stroke="#2E394E" stroke-width="2"/>
+  <path d="M80 336H1200" stroke="#343D50"/>
+  <path d="M80 336H242" stroke="#00D8E5" stroke-width="3"/>
+  <image xlink:href="../cerberus-logo.png" x="48" y="31" width="298" height="298"/>
+  <path d="M378 64V296" stroke="#43506A" stroke-width="1"/>
+  <text x="430" y="150" font-family="Space Grotesk" font-size="92" font-weight="700" letter-spacing="-4" fill="#F4F7FA">Cerberus<tspan fill="#00E5ED">.</tspan></text>
+  <text x="436" y="204" font-family="Inter" font-size="27" fill="#CFD9E7">Many agents. One guardian.</text>
+  <text x="436" y="255" font-family="DejaVu Sans Mono" font-size="18" fill="#8C9FB9">One CLI for your AI coding accounts.</text>
+</svg>

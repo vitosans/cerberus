@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1280" height="360" viewBox="0 0 1280 360">
+  <defs><pattern id="grid" width="36" height="36" patternUnits="userSpaceOnUse"><path d="M36 0H0V36" fill="none" stroke="#43506A" opacity=".045"/></pattern></defs>
+  <rect width="1280" height="360" rx="24" fill="#F5F7FB"/>
+  <rect width="1280" height="360" rx="24" fill="url(#grid)"/>
+  <rect x="1" y="1" width="1278" height="358" rx="24" fill="none" stroke="#D6DEE9" stroke-width="2"/>
+  <path d="M80 336H1200" stroke="#D6DEE9"/>
+  <path d="M80 336H242" stroke="#008B98" stroke-width="3"/>
+  <image xlink:href="../cerberus-logo.png" x="48" y="31" width="298" height="298"/>
+  <path d="M378 64V296" stroke="#CDD5E1" stroke-width="1"/>
+  <text x="430" y="150" font-family="Space Grotesk" font-size="92" font-weight="700" letter-spacing="-4" fill="#151B29">Cerberus<tspan fill="#007E8A">.</tspan></text>
+  <text x="436" y="204" font-family="Inter" font-size="27" fill="#344154">Many agents. One guardian.</text>
+  <text x="436" y="255" font-family="DejaVu Sans Mono" font-size="18" fill="#64748B">One CLI for your AI coding accounts.</text>
+</svg>
