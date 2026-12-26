@@ -87,7 +87,8 @@ def labels_in(
     was may be from either.
     """
     ended = [
-        use.until if use.prompts[session_id] is None else use.prompts[session_id]
+        # Not after the login went, which a clock that was ahead would say.
+        min(use.until, use.prompts[session_id] or use.until)
         for use in uses
         if use.folder == folder
         and session_id in use.prompts

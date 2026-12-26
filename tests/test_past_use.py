@@ -146,6 +146,18 @@ def test_a_prompt_after_the_switch_counts_for_the_new_login_too(claude, label):
     assert claude.label("new") is OTHER[label]
 
 
+def test_a_clock_that_was_ahead_does_not_hide_a_prompt_after_the_switch(claude):
+    claude.add("claude", Label.PERSONAL)
+    ahead = time.time() + 3600
+    claude.session("past", LOGINS[Label.PERSONAL], when=ahead)
+    sign_in(claude.folder, LOGINS[Label.WORK])
+    claude.command("label", "claude", Label.WORK)
+
+    claude.prompt("past")
+
+    assert claude.label("past") is Label.WORK
+
+
 def test_a_prompt_that_does_not_say_when_makes_a_past_session_unknown(claude):
     claude.add("claude", Label.PERSONAL)
     claude.session("past", LOGINS[Label.PERSONAL])
