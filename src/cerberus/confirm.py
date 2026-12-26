@@ -51,8 +51,13 @@ def _is_terminal(stream: TextIO | None) -> bool:
     return stream is not None and stream.isatty()
 
 
-def _ask(view: str | None, stdin: TextIO, stdout: TextIO) -> bool:
-    prompt = "[y]es  [N]o "
+def can_ask() -> bool:
+    """Whether there is a terminal to ask questions at."""
+    return _is_terminal(sys.stdin) and _is_terminal(sys.stdout)
+
+
+def _ask(view: str | None, default: bool, stdin: TextIO, stdout: TextIO) -> bool:
+    prompt = "[Y]es  [n]o " if default else "[y]es  [N]o "
     if view is not None:
         prompt = f"[v]iew  {prompt}"
     while True:
@@ -60,7 +65,7 @@ def _ask(view: str | None, stdin: TextIO, stdout: TextIO) -> bool:
         _say(prompt, stdout, end="")
         answer = stdin.readline().strip().lower()
         if answer != "v" or view is None:
-            return answer == "y"
+            return answer not in ("n", "no") if default else answer == "y"
         _say(view, stdout)
 
 
@@ -68,10 +73,16 @@ def confirm(
     lines: Sequence[str],
     *,
     view: str | None = None,
+    default: bool = False,
+    cancel: bool = False,
     stdin: TextIO | None = None,
     stdout: TextIO | None = None,
 ) -> bool:
     """Show lines and return True only if the user answers yes at a terminal.
+
+    default is the safe answer, given for anything unclear. Only a question
+    whose yes changes nothing may set it. With cancel, Ctrl-C is raised as
+    KeyboardInterrupt instead of counting as the safe answer.
 
     Newlines in lines and view are kept, so callers must collapse them in
     titles, paths and names before building lines. Otherwise such a value can
@@ -83,9 +94,14 @@ def confirm(
         _say(line, stdout)
     if not (_is_terminal(stdin) and _is_terminal(stdout)):
         _say("Refused: this question needs a terminal.", stdout)
-        return False
+        return default
     try:
-        return _ask(view, stdin, stdout)
-    except (KeyboardInterrupt, UnicodeDecodeError):
+        return _ask(view, default, stdin, stdout)
+    except KeyboardInterrupt:
         _say("", stdout)
-        return False
+        if cancel:
+            raise
+        return default
+    except UnicodeDecodeError:
+        _say("", stdout)
+        return default

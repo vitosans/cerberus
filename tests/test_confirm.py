@@ -252,3 +252,23 @@ def test_streams_are_looked_up_at_call_time(monkeypatch):
     monkeypatch.setattr(sys, "stdout", stdout)
     assert confirm(["cross"]) is True
     assert "cross" in stdout.getvalue()
+
+
+@pytest.mark.parametrize(
+    "answer, expected",
+    [("\n", True), ("y\n", True), ("x\n", True), ("n\n", False), ("no\n", False)],
+)
+def test_a_question_whose_safe_answer_is_yes(answer, expected):
+    result, output = ask(answer, default=True)
+    assert result is expected
+    assert "[Y]es  [n]o" in output
+
+
+def test_without_a_terminal_the_safe_answer_is_given():
+    out = io.StringIO()
+    assert confirm(["Leave?"], default=True, stdin=io.StringIO("n\n"), stdout=out)
+
+
+def test_ctrl_c_can_be_told_from_no():
+    with pytest.raises(KeyboardInterrupt):
+        confirm(["Go?"], cancel=True, stdin=Interrupted(), stdout=Terminal())

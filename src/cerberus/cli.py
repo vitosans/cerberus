@@ -20,6 +20,7 @@ from cerberus.account_commands import (
 )
 from cerberus.adapters import NoAdapter
 from cerberus.launch import Seen, ToolMissing, login_key, start
+from cerberus.migrate_command import migrate_claude
 from cerberus.models import Account, Label, Session, Tool, Usage
 from cerberus.output import age_text, clean, say, warn
 from cerberus.picker_command import can_draw, choose
@@ -221,6 +222,30 @@ def _add_account_commands(commands: argparse._SubParsersAction) -> None:
     label.add_argument("label", metavar="LABEL", choices=labels, help="work|personal")
 
 
+def _add_migrate_command(commands: argparse._SubParsersAction) -> None:
+    group = commands.add_parser(
+        "migrate", help="separate work and personal data", allow_abbrev=False
+    )
+    actions = group.add_subparsers(required=True, metavar="TOOL")
+    about = (
+        "give the work Claude account its own history and plugins, after showing "
+        "a plan and asking"
+    )
+    claude = actions.add_parser(
+        "claude", help=about, description=about, allow_abbrev=False
+    )
+    choice = claude.add_mutually_exclusive_group()
+    choice.add_argument(
+        "--undo", action="store_true", help="share the personal folders again"
+    )
+    choice.add_argument(
+        "--archive",
+        action="store_true",
+        help="move originals that were copied to work out of the personal history",
+    )
+    claude.set_defaults(handler=migrate_claude)
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="cerberus",
@@ -256,6 +281,7 @@ def _parser() -> argparse.ArgumentParser:
     choice.add_argument("--clear", action="store_true", help="remove this folder's pin")
     pin.set_defaults(handler=_pin)
     _add_account_commands(commands)
+    _add_migrate_command(commands)
     return parser
 
 

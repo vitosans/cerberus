@@ -244,6 +244,18 @@ class _ClaudeTranscript(Transcript):
             self.first.take(_content(record), _user_text(record))
 
 
+def untyped_session(path: Path) -> Session:
+    """A session file as read_session gives it, but even if nobody typed in it.
+
+    It can still name its owner. Raises OSError if unreadable.
+    """
+    transcript = _ClaudeTranscript()
+    transcript.read(path)
+    if transcript.first.text is None:
+        transcript.first.text = "(no typed message)"
+    return transcript.session(Tool.CLAUDE, path, path.stem)
+
+
 class ClaudeAdapter:
     tool = Tool.CLAUDE
     binary = "claude"
