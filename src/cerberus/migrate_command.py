@@ -13,13 +13,13 @@ from cerberus import migrate_texts as texts
 from cerberus.account_commands import CommandError
 from cerberus.confirm import can_ask, confirm
 from cerberus.migrate import Manifest, MigrationError, Plan, make_plan
-from cerberus.migrate_archive import archive_folder, waiting
+from cerberus.migrate_archive import waiting
 from cerberus.migrate_checks import refuse_while_claude_runs
 from cerberus.migrate_files import short
-from cerberus.migrate_places import is_found
+from cerberus.migrate_places import is_found, unused_copies
 from cerberus.migrate_plan import find_accounts
 from cerberus.migrate_progress import Progress
-from cerberus.migrate_state import ITEMS, Copied, save, settled
+from cerberus.migrate_state import ITEMS, Copied, archive_folder, save, settled
 from cerberus.migrate_status import state_text
 from cerberus.migrate_texts import COMMAND, count_text
 from cerberus.migrate_undo import Review
@@ -225,7 +225,11 @@ def _separate(store: Store) -> int:
         say(f"Already separated: work has its own history in {short(work.home)}.")
         return 0
     _print(texts.plan_lines(plan, *accounts))
-    _print(texts.changes_section(_blocks(plan, work, base), personal))
+    _print(
+        texts.changes_section(
+            _blocks(plan, work, base), personal, unused_copies(work.home, done)
+        )
+    )
     if not can_ask():
         say("Only the plan was made: going on needs a terminal.")
         _warn_if_running(accounts)
@@ -246,6 +250,14 @@ def _blocks(plan: Plan, work: Account, base: Manifest | None) -> list[texts.Bloc
     return blocks
 
 
+def _declined(store: Store, work: Account) -> int:
+    """Leave all of Claude's as it is, and clear up what is Cerberus's own."""
+    say("Nothing was changed.")
+    with Progress() as progress:
+        migrate.forget_unfinished(store.state_folder, work.home, progress.report)
+    return 0
+
+
 def _ask_and_apply(
     store: Store, plan: Plan, accounts: tuple[Account, Account], base: Manifest | None
 ) -> int:
@@ -253,16 +265,20 @@ def _ask_and_apply(
     refuse_while_claude_runs(*accounts)
     choice = _choose(plan, work, base)
     if not choice.items and not choice.lists:
-        say("Nothing was changed.")
-        return 0
+        return _declined(store, work)
     _print(
         texts.summary_lines(
-            plan, work, choice.items, choice.lists, choice.sessions, choice.memory
+            plan,
+            work,
+            choice.items,
+            choice.lists,
+            choice.sessions,
+            choice.memory,
+            base.done if base else (),
         )
     )
     if not _ask("Make these changes?"):
-        say("Nothing was changed.")
-        return 0
+        return _declined(store, work)
     with Progress() as progress:
         manifest = migrate.apply(
             plan,

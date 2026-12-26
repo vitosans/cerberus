@@ -2,6 +2,8 @@ import io
 import itertools
 import json
 import os
+import re
+import shutil
 import signal
 import sys
 
@@ -11,9 +13,9 @@ from migration import PROJECT, contents, key, no_claude, tree_hash, world
 
 from cerberus import (
     migrate,
+    migrate_archive,
     migrate_command,
     migrate_status,
-    migrate_texts,
     migrate_undo,
 )
 from cerberus.cli import main
@@ -156,7 +158,7 @@ def test_a_failed_apply_logs_no_crossing(world, run, monkeypatch):
     assert crossings(world) == []
     assert not world.store.has_consent("m1", world.work)
     assert "no luck" in output and "as it was" in output
-    assert "projects.cerberus-staging" in output and "clears" in output
+    assert "projects.cerberus-staging" in output and "deletes them" in output
 
 
 def test_crossings_that_could_not_be_logged_are_logged_later(world, run, monkeypatch):
@@ -569,52 +571,251 @@ def plan_of(world, *items):
     )
 
 
-STATES = [
-    (items, archived, moves)
-    for items in (("projects",), ("plugins",), ("projects", "plugins"))
-    for archived in (False, True)
-    for moves in (None, 1)
-    if not (archived and items == ("plugins",))
-    if not (archived and moves and items == ("projects",))
-]
+PARTS = ("projects", "plugins")
+LINKS = {"projects": "history", "plugins": "plugins"}
+WAS_ARCHIVED = {"no": False, "begun": False, "some": True, "all": True}
 
 
-@pytest.mark.parametrize("items, archived, moves", STATES)
-def test_the_undo_hint_is_what_undo_does(
-    world, run, monkeypatch, items, archived, moves
-):
-    if archived:
-        world.apply(items=("projects",), lists=False)
-        migrate.archive(world.state, [key("w1")])
-        left = items[1:]
-        options = {"plan": plan_of(world, *left), "items": left, "lists": False}
-    else:
-        options = {"items": items, "lists": False}
-    if moves:
-        stop_between_renames(world, monkeypatch, moves, **options)
-    elif options["items"]:
-        world.apply(**options)
-    assert set(load(world.state).items) == set(items)
-    hint = migrate_texts.undo_hint(load(world.state))
-    assert hint in migrate_status.state_text(world.store)
-    before = client_files(world)
-    links = {"history": world.work_projects, "plugins": world.work_plugins}
-    if "--undo" not in hint:
-        assert run("--undo")[0] == 1
-        assert client_files(world) == before
-        assert "archived" in hint
+def subsets(items):
+    counts = range(len(items) + 1)
+    return [c for n in counts for c in itertools.combinations(items, n)]
+
+
+def possible_states():
+    """(done, later, how far later got, archived), with every combination."""
+    for done, archived in itertools.product(subsets(PARTS), WAS_ARCHIVED):
+        if archived != "no" and "projects" not in done:
+            continue  # only a separate history can be archived
+        yield done, (), "", archived
+        rest = tuple(item for item in PARTS if item not in done)
+        for later in subsets(rest)[1:]:
+            yield done, later, "staged", archived
+            yield done, later, "renamed", archived
+        if "plugins" in done:
+            yield done, ("lists",), "staged", archived
+
+
+STATES = list(possible_states())
+
+
+def fail_with(monkeypatch, module, name, after, action):
+    """Run action, whose call number after + 1 of this function fails."""
+    real, count = getattr(module, name), [after]
+
+    def failing(*args, **kwargs):
+        if count[0] == 0:
+            raise OSError("power cut")
+        count[0] -= 1
+        return real(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(module, name, failing)
+        with pytest.raises(OSError, match="power cut"):
+            action()
+
+
+def make_state(world, monkeypatch, done, later, how, archived):
+    if done:
+        world.apply(*(("m1",) if "projects" in done else ()), items=done, lists=False)
+    both = [key("w1"), key("m1")]
+    if archived == "begun":
+        fail_with(
+            monkeypatch,
+            migrate_archive,
+            "move",
+            0,
+            lambda: migrate.archive(world.state, both),
+        )
+    elif archived != "no":
+        chosen = both[:1] if archived == "some" else both
+        assert migrate.archive(world.state, chosen) == []
+    if later == ("lists",):
+        options = {"plan": plan_of(world), "items": (), "lists": True}
+        name, after = "change_registries", 0
+    elif later:
+        options = {"plan": plan_of(world, *later), "items": later, "lists": False}
+        name, after = "move", int(how == "renamed")
+    if later:
+        fail_with(monkeypatch, migrate, name, after, lambda: world.apply(**options))
+
+
+@pytest.fixture
+def always(world, monkeypatch):
+    """Run a printed command, giving the same answer to every question."""
+
+    class Same(Terminal):
+        def __init__(self, answer):
+            super().__init__()
+            self.answer = answer
+
+        def readline(self, *args):
+            return f"{self.answer}\n"
+
+    def command(text, answer="y"):
+        output = Terminal()
+        monkeypatch.setattr(sys, "stdin", Same(answer))
+        monkeypatch.setattr(sys, "stdout", output)
+        monkeypatch.setattr(sys, "stderr", output)
+        return main(text.split()[1:]), output.getvalue()
+
+    return command
+
+
+def commands_in(text):
+    found = re.findall(r"cerberus migrate claude(?: --[a-z]+)?", text)
+    return list(dict.fromkeys(found))
+
+
+def is_shared(world, item):
+    return (world.work.home / item).is_symlink()
+
+
+def no_staging(world):
+    return not list(world.work.home.glob("*.cerberus-staging"))
+
+
+def client_contents(world):
+    """What is in Claude's folders and the archive, without unused copies."""
+    found = contents(world.personal.home) | contents(world.archived)
+    for path in world.work.home.iterdir():
+        if not path.name.endswith(".cerberus-staging") and not path.is_symlink():
+            found |= contents(path) if path.is_dir() else {path.read_bytes()}
+    return found
+
+
+def check_separated(world, text):
+    if "To finish it" in text:
+        assert load(world.state).state != "staged"
+        assert no_staging(world)
         return
-    command = hint.split("To share ")[1].split(" again")[0]
+    assert not is_shared(world, "projects") and not is_shared(world, "plugins")
+    assert load(world.state).lists == "done"
+    assert no_staging(world)
+
+
+def check_archived(world, text):
+    for session in load(world.state).copied:
+        name = f"{session.key}.jsonl"
+        assert not (world.projects / name).exists()
+        assert (world.archived / name).exists()
+
+
+def check_undone(world, text):
+    named = text.split("To share the ")[1].split(" again")[0]
+    kept = "history stays separate" in text
+    assert is_shared(world, "projects") == ("history" in named or not kept)
+    assert is_shared(world, "plugins")
+    assert not ("history" in named and kept)
+    assert no_staging(world)
+
+
+CHECKS = {
+    "cerberus migrate claude": check_separated,
+    "cerberus migrate claude --archive": check_archived,
+    "cerberus migrate claude --undo": check_undone,
+}
+
+
+@pytest.fixture
+def again(world):
+    """Put the home back as it was when this was first called."""
+    copy = world.home.parent / f"{world.home.name}-before"
+
+    def restore():
+        if copy.exists():
+            shutil.rmtree(world.home)
+            shutil.copytree(copy, world.home, symlinks=True)
+        else:
+            shutil.copytree(world.home, copy, symlinks=True)
+
+    yield restore
+    shutil.rmtree(copy, ignore_errors=True)
+
+
+@pytest.mark.parametrize("done, later, how, archived", STATES)
+def test_the_undo_hint_is_what_undo_does(
+    world, always, again, monkeypatch, done, later, how, archived
+):
+    make_state(world, monkeypatch, done, later, how, archived)
+    text = migrate_status.state_text(world.store)
+    before = client_contents(world)
+    assert ("originals were archived" in text) == WAS_ARCHIVED[archived]
+    in_place = bool(done) or how == "renamed"
+    assert ("your Claude data is as it was" in text) == (not in_place)
+    for item in done:
+        if how != "renamed" and later != ("lists",):
+            separate = text.split("Separate now: ")[1].split(".")[0]
+            assert LINKS[item] in separate
+    if how == "staged" and later != ("lists",):
+        for item in later:
+            assert f"~/.claude-work/{item}.cerberus-staging (" in text
+    printed = commands_in(text)
+    assert printed
+    if "projects" in done and archived != "all" and how != "renamed":
+        assert later == ("lists",) or "cerberus migrate claude --archive" in printed
+    for command in printed:
+        again()
+        code, output = always(command)
+        assert code == 0, (command, output)
+        CHECKS[command](world, text)
+        assert contents(world.home) >= before
+
+
+@pytest.mark.parametrize(
+    "done, later, how, archived", [s for s in STATES if s[2] == "staged"]
+)
+def test_declining_an_unfinished_part_forgets_it(
+    world, always, monkeypatch, done, later, how, archived
+):
+    make_state(world, monkeypatch, done, later, how, archived)
+    links = {item: is_shared(world, item) for item in PARTS}
+    code, output = always("cerberus migrate claude", "n")
+    assert code == 0
+    assert {item: is_shared(world, item) for item in PARTS} == links
+    current = load(world.state)
+    if later == ("lists",):
+        assert migrate.interrupted(current)  # it has begun, so it can only go on
+        return
+    assert no_staging(world)
+    for item in later:
+        assert f"Removed the unused copies in ~/.claude-work/{item}." in output
+    if done:
+        assert (current.done, current.pending) == (done, ())
+        assert current.state != "staged"
+    else:
+        assert current is None
+
+
+def test_an_undo_discards_an_unfinished_copy(world, run, monkeypatch):
+    make_state(world, monkeypatch, ("projects",), ("plugins",), "staged", "no")
     code, output = run("--undo", answers=["y"])
     assert code == 0
-    for name, link in links.items():
-        if name in command:
-            assert link.is_symlink()
-        else:
-            assert f"~/.claude-work/{link.name} becomes" not in output
-    if archived:
-        assert not world.work_projects.is_symlink()
-        assert "history stays separate" in hint and "history stays separate" in output
+    before, after = output.split("[y]es")
+    assert "~/.claude-work/plugins.cerberus-staging" in before
+    assert "Removed the unused copies in ~/.claude-work/plugins." in after
+    assert not list(world.work.home.glob("plugins.cerberus-*"))
+    assert is_shared(world, "projects")
+
+
+def test_an_undo_names_copies_without_a_manifest(world, run):
+    world.apply(items=("projects",), lists=False)
+    world.put(world.work.home / "plugins.cerberus-staging/x", "half")
+    code, output = run("--undo", answers=["y"])
+    assert code == 0
+    assert "~/.claude-work/plugins.cerberus-staging" in output.split("[y]es")[0]
+    assert no_staging(world)
+
+
+def test_an_archive_folder_that_cannot_be_made_changes_nothing(world, run):
+    world.apply(items=("projects",), lists=False)
+    world.put(world.state / "archive", "a file in the way")
+    before = world.manifest.read_bytes()
+    code, output = run("--archive", answers=["y", "y"])
+    assert code == 1
+    assert world.manifest.read_bytes() == before
+    assert "originals were archived" not in output
+    assert run("--undo", answers=["y"])[0] == 0
+    assert world.work_projects.is_symlink()
 
 
 def undo_line(text, title):

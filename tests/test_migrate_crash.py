@@ -190,7 +190,8 @@ def test_apply_can_die_anywhere_and_be_undone(world, mortal, again):
     before = contents(world.home)
     personal = contents(world.personal.home)
     for _ in each_death(mortal, again, world.apply):
-        if load(world.state) is None:
+        stopped = load(world.state)
+        if stopped is None or (stopped.pending and not migrate.started(stopped)):
             with pytest.raises(MigrationError, match="[Nn]othing"):
                 undo(world.state)
             assert contents(world.personal.home) >= personal

@@ -20,7 +20,6 @@ from cerberus.migrate_files import (
     Tick,
     copy_path,
     differences,
-    discard,
     make_folder,
     move,
     no_report,
@@ -30,9 +29,11 @@ from cerberus.migrate_files import (
 )
 from cerberus.migrate_places import (
     Place,
+    forget_unfinished,
     found_path,
     found_text,
     link_path,
+    remove_unused,
     staging_path,
     started,
     unexpected,
@@ -74,6 +75,7 @@ __all__ = [
     "archive",
     "exclusive",
     "finish",
+    "forget_unfinished",
     "load",
     "make_plan",
     "started",
@@ -145,15 +147,6 @@ def _refuse_if_changed(job: _Job) -> None:
         history="projects" in job.items,
         lists="plugins" in job.items or job.lists,
     )
-
-
-def _remove_unused(work: Account, done: Sequence[str], report: Report) -> None:
-    """Delete what a run that stopped had copied, also of a part not chosen now."""
-    for item in ITEMS:
-        staging = staging_path(work.home, item)
-        if item not in done and os.path.lexists(staging):
-            discard(staging)
-            report(f"Removed the unused copies in {short(staging)}")
 
 
 def _check_space(job: _Job) -> None:
@@ -379,7 +372,7 @@ def apply(
     check_links(personal, work, job.items)
     refuse_while_claude_runs(personal, work)
     _refuse_if_changed(job)
-    _remove_unused(work, done, report)
+    remove_unused(work.home, done, report)
     _check_space(job)
     manifest = _stage(job, base, tick)
     save(manifest, state_dir)

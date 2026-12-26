@@ -20,12 +20,16 @@ from cerberus.migrate_files import (
 from cerberus.migrate_places import (
     Place,
     aside_path,
+    forget_unfinished,
     found_path,
     found_text,
     is_folder,
     is_found,
     link_path,
+    remove_unused,
     staging_path,
+    standing,
+    unused_copies,
     where,
 )
 from cerberus.migrate_registry import clear_temporary
@@ -53,6 +57,7 @@ class Review:
     only_copies: int  # history files whose original is gone, but not the copy
     backups: tuple[Path, ...]  # of the personal lists, which stay as they are
     keeps_history: bool = False  # as originals were archived
+    unused: tuple[Path, ...] = ()  # copies never put in place, to be deleted
 
 
 @dataclass(frozen=True)
@@ -148,6 +153,7 @@ def _review(manifest: Manifest, name: str, tick: Tick) -> Review:
         only_copies=only,
         backups=tuple(path for path in backups if path.is_file()),
         keeps_history=manifest.archive_begun,
+        unused=tuple(unused_copies(manifest.work, manifest.items)),
     )
 
 
@@ -177,6 +183,8 @@ def _release(manifest: Manifest, state_dir: Path) -> None:
 
 def _undoable(state_dir: Path) -> Manifest:
     manifest = load(state_dir)
+    if manifest is not None and not manifest.undo:
+        manifest = standing(manifest)
     if manifest is None:
         raise MigrationError("nothing to undo: the accounts were not separated")
     if not undo_items(manifest):
@@ -238,6 +246,8 @@ def undo(
         raise
     refuse_while_claude_runs(*accounts)
     if manifest.undo is None:
+        forget_unfinished(state_dir, manifest.work, report)
+        remove_unused(manifest.work, manifest.items, report)
         manifest = replace(manifest, undo=name)
         save(manifest, state_dir)
     items = undo_items(manifest)

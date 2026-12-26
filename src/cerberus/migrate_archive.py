@@ -27,7 +27,16 @@ from cerberus.migrate_files import (
     short,
     sync_folder,
 )
-from cerberus.migrate_state import Copied, Manifest, account_homes, load, save
+from cerberus.migrate_places import standing
+from cerberus.migrate_state import (
+    Copied,
+    Manifest,
+    account_homes,
+    archive_folder,
+    load,
+    partial_path,
+    save,
+)
 
 
 @dataclass(frozen=True)
@@ -38,10 +47,6 @@ class _Part:
     target: Path
     copy: Path  # on the work account
     hashes: dict[str, str]  # by path in the part. A transcript itself is ""
-
-
-def archive_folder(state_dir: Path) -> Path:
-    return state_dir / "archive" / "claude"
 
 
 def _hashes(manifest: Manifest, session: Copied) -> dict[str, dict[str, str]]:
@@ -145,7 +150,7 @@ def _remove_source(part: _Part) -> None:
 
 def _move_across(part: _Part) -> None:
     """Copy to the archive's file system and check that. The source stays."""
-    partial = part.target.with_name(f"{part.target.name}.cerberus-part")
+    partial = partial_path(part.target)
     if partial.is_file():
         os.unlink(partial)
     discard(partial)
@@ -173,6 +178,8 @@ def _move(part: _Part, report: Report) -> None:
 
 def _usable(state_dir: Path) -> Manifest:
     manifest = load(state_dir)
+    if manifest is not None and not manifest.undo:
+        manifest = standing(manifest)
     if manifest is None or "projects" not in manifest.items:
         raise MigrationError("the history is not separated, so nothing can be archived")
     if manifest.undo:
@@ -198,6 +205,14 @@ def waiting(state_dir: Path) -> dict[Copied, list[tuple[Path, Path]]]:
     return found
 
 
+def _begin(manifest: Manifest, ready: dict[str, list[_Part]], state_dir: Path) -> None:
+    """Save what will be moved before the first move, as undo must know of it."""
+    for parts in ready.values():
+        make_folder(parts[0].target.parent)  # so that it cannot fail later
+    keys = tuple(dict.fromkeys((*manifest.archiving, *ready)))
+    save(replace(manifest, state="archived", archiving=keys), state_dir)
+
+
 def archive(
     state_dir: Path,
     chosen: Sequence[str],
@@ -215,21 +230,19 @@ def archive(
     if unknown:
         raise MigrationError(f"not copied, so not archived: {', '.join(unknown)}")
     refuse_while_claude_runs(*account_homes(manifest))
-    ready, skipped = [], []
+    ready, skipped = {}, []
     for session in manifest.copied:
         if session.key not in chosen:
             continue
         tick("Checking")
         parts = _parts(manifest, session, state_dir)
         if all(map(_can_move, parts)) and all(map(_has_copy, parts)):
-            ready.append(parts)
+            ready[session.key] = parts
         else:
             skipped.append(session.key)
-    if ready and manifest.state != "archived":
-        # First, since undo must not run once a single original is moved.
-        begun = replace(manifest, state="archived", archive_begun=True)
-        save(begun, state_dir)
-    for parts in ready:
+    if ready:
+        _begin(manifest, ready, state_dir)
+    for parts in ready.values():
         tick("Moving")
         for part in parts:
             _move(part, report)

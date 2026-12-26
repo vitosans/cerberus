@@ -63,7 +63,7 @@ class Manifest:
     pending: tuple[str, ...] = ()  # items being put in place
     lists: Literal["no", "pending", "done"] = "no"  # the personal plugin lists
     registries: tuple[Registry, ...] = ()
-    archive_begun: bool = False
+    archiving: tuple[str, ...] = ()  # sessions whose originals were to be moved
     # Keys of the sessions copied on a yes that the store does not know of yet.
     to_log: tuple[str, ...] = ()
     to_consent: tuple[str, ...] = ()
@@ -73,6 +73,10 @@ class Manifest:
     def sessions(self) -> tuple[str, ...]:
         """The key of each copied session: PROJECT/ID."""
         return tuple(session.key for session in self.copied)
+
+    @property
+    def archive_begun(self) -> bool:
+        return bool(self.archiving)
 
     @property
     def items(self) -> tuple[str, ...]:
@@ -180,8 +184,7 @@ def _check_progress(data: dict) -> None:
     _require(data["state"] in _STATES and lists in _LISTS)
     _require((data["state"] == "staged") == bool(pending or lists == "pending"))
     _require(lists == "no" or "plugins" in items)
-    begun = data["archive_begun"]
-    _require(isinstance(begun, bool))
+    begun = bool(data["archiving"])
     _require(begun or data["state"] != "archived")
     _require(not begun or ("projects" in done and data["state"] != "done"))
     links = data["links"]
@@ -200,7 +203,7 @@ def _from_json(data: dict) -> Manifest:
     _check_hashes(hashes, items)
     copied = tuple(_copied(raw, hashes) for raw in data["sessions"])
     keys = {session.key for session in copied}
-    _require(set(data["to_log"]) | set(data["to_consent"]) <= keys)
+    _require({*data["to_log"], *data["to_consent"], *data["archiving"]} <= keys)
     return Manifest(
         state=data["state"],
         hashes=hashes,
@@ -214,7 +217,7 @@ def _from_json(data: dict) -> Manifest:
         registries=tuple(
             _registry(raw, personal / "plugins") for raw in data["registries"]
         ),
-        archive_begun=data["archive_begun"],
+        archiving=tuple(data["archiving"]),
         to_log=tuple(data["to_log"]),
         to_consent=tuple(data["to_consent"]),
         undo=data["undo"],
@@ -243,11 +246,51 @@ def undone_path(state_dir: Path, name: str) -> Path:
     return manifest_path(state_dir).with_name(f"claude-undone-{name}.json")
 
 
+def archive_folder(state_dir: Path) -> Path:
+    return state_dir / "archive" / "claude"
+
+
+def partial_path(target: Path) -> Path:
+    """Where a copy for the archive is made, on another file system."""
+    return target.with_name(f"{target.name}.cerberus-part")
+
+
+def _moved_nothing(manifest: Manifest, state_dir: Path) -> bool:
+    """Whether an archive that was about to move originals stopped before it did.
+
+    Any sign to the contrary counts: the shared history could miss a session.
+    """
+    for session in manifest.copied:
+        archived = archive_folder(state_dir) / session.project
+        for name in {*session.names, session.id}:
+            target = archived / name
+            if os.path.lexists(target) or os.path.lexists(partial_path(target)):
+                return False
+        original = manifest.personal / "projects" / session.project
+        if session.key in manifest.archiving and not all(
+            os.path.lexists(original / name) for name in session.names
+        ):
+            return False
+    return True
+
+
+def _as_archived(manifest: Manifest, state_dir: Path) -> Manifest:
+    """The manifest as if an archive that moved nothing was never begun."""
+    if not manifest.archiving or not _moved_nothing(manifest, state_dir):
+        return manifest
+    state = "done" if manifest.state == "archived" else manifest.state
+    return replace(manifest, state=state, archiving=())
+
+
 def load(state_dir: Path) -> Manifest | None:
-    """None if there is none. One that cannot be understood is an error."""
+    """None if there is none. One that cannot be understood is an error.
+
+    Whether originals were archived goes by what was really moved.
+    """
     path = manifest_path(state_dir)
     try:
-        return _from_json(json.loads(path.read_bytes()))
+        manifest = _from_json(json.loads(path.read_bytes()))
+        return _as_archived(manifest, state_dir)
     except FileNotFoundError:
         return None
     except (OSError, KeyError, TypeError, ValueError, RecursionError) as error:

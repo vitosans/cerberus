@@ -10,6 +10,7 @@ from migration import OLD, PROJECT, contents, key, no_claude, tree_hash, world, 
 
 from cerberus import (
     migrate,
+    migrate_archive,
     migrate_checks,
     migrate_files,
     migrate_plan,
@@ -818,6 +819,47 @@ def test_archive_moves_only_unchanged_originals(world):
     assert world.original("u1").exists() and world.original("p1").exists()
     assert (world.projects / PROJECT / "memory/MEMORY.md").exists()
     assert load(world.state).state == "archived"
+
+
+def stopped_archive(world, monkeypatch, fail):
+    world.apply("m1")
+    with monkeypatch.context() as patch:
+        patch.setattr(migrate_archive, "move", fail)
+        with pytest.raises(OSError, match="stopped"):
+            archive(world.state, [key("w1")])
+    assert world.saved()["state"] == "archived"
+
+
+def test_an_archive_that_moved_nothing_has_not_begun(world, monkeypatch):
+    def fail(*args):
+        raise OSError("stopped")
+
+    stopped_archive(world, monkeypatch, fail)
+    # Not one that it would have moved, so it says nothing about the archive.
+    world.original("m1").unlink()
+    assert (load(world.state).state, load(world.state).archiving) == ("done", ())
+    assert undo(world.state)
+    assert world.work_projects.is_symlink()
+
+
+@pytest.mark.parametrize(
+    "sign",
+    [
+        lambda w: w.original("w1").unlink(),
+        lambda w: w.put(w.archived / PROJECT / "w1.jsonl", "x"),
+        lambda w: w.put(w.archived / PROJECT / "w1.jsonl.cerberus-part", "x"),
+        lambda w: w.put(w.archived / PROJECT / "w1.cerberus-part/x", "x"),
+        lambda w: w.put(w.archived / PROJECT / "m1.jsonl", "x"),
+    ],
+)
+def test_any_sign_of_a_move_means_archiving_began(world, monkeypatch, sign):
+    def fail(*args):
+        raise OSError("stopped")
+
+    stopped_archive(world, monkeypatch, fail)
+    sign(world)
+    assert load(world.state).state == "archived"
+    assert undo(world.state).review.keeps_history
 
 
 def relink(path):

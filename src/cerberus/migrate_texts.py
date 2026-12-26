@@ -17,11 +17,11 @@ from cerberus.migrate_places import (
     is_found,
     link_path,
     staging_path,
+    unused_copies,
 )
 from cerberus.migrate_plan import Plan, file_count, tree_size
 from cerberus.migrate_registry import personal_changes
 from cerberus.migrate_state import (
-    ITEMS,
     Copied,
     Manifest,
     Registry,
@@ -206,11 +206,15 @@ def lists_block(lists: Iterable[Registry]) -> Block:
     return tuple(lines)
 
 
-def changes_section(blocks: Sequence[Block], personal: Account) -> Block:
+def changes_section(
+    blocks: Sequence[Block], personal: Account, unused: Sequence[Path]
+) -> Block:
     """All that would change, before the first question."""
     lines = ["", "This changes files that belong to Claude:"]
     for block in blocks:
         lines += ["", *block]
+    if unused:
+        lines += ["", "Whatever you answer:", *unused_lines(unused)]
     home = one_line(short(personal.home))
     return (
         *lines,
@@ -224,14 +228,19 @@ def changes_section(blocks: Sequence[Block], personal: Account) -> Block:
     )
 
 
-def leftovers(work: Path) -> list[str]:
-    """The unused copies that a run that stopped has left, with their size."""
-    folders = [staging_path(work, item) for item in ITEMS]
+def leftovers(folders: Iterable[Path]) -> list[str]:
+    """Unused copies, with their size."""
     return [
         f"{path_text(folder)} ({size_text(tree_size(scan(folder)[0]))})"
         for folder in folders
-        if os.path.lexists(folder)
     ]
+
+
+def unused_lines(folders: Iterable[Path]) -> Block:
+    return tuple(
+        f"  Unused copies from a run that stopped are deleted: {text}"
+        for text in leftovers(folders)
+    )
 
 
 def summary_lines(
@@ -241,6 +250,7 @@ def summary_lines(
     lists: bool,
     sessions: Sequence[Session],
     memory: Sequence[Path],
+    done: Sequence[str],
 ) -> Block:
     """What was chosen, all together."""
     lines = ["", "This will now happen:"]
@@ -266,10 +276,7 @@ def summary_lines(
         kept.append("the personal plugin lists")
     if kept:
         lines.append(f"  Left as it is: {', '.join(kept)}")
-    lines += [
-        f"  Unused copies from a run that stopped are removed: {text}"
-        for text in leftovers(work.home)
-    ]
+    lines += unused_lines(unused_copies(work.home, done))
     return tuple(lines)
 
 
@@ -302,7 +309,8 @@ def undo_lines(review: Review) -> Block:
     lines = ["This changes files that belong to Claude:"]
     for source, target in review.renames:
         lines += _rename_lines(source, target)
-    lines.append(f"  Nothing is deleted. To separate them again: {COMMAND}")
+    lines += unused_lines(review.unused)
+    lines.append(f"  Nothing else is deleted. To separate them again: {COMMAND}")
     if review.keeps_history:
         lines.append(f"The {_KEPT}: the shared history would miss them.")
     if review.missing:
