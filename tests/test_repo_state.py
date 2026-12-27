@@ -283,6 +283,136 @@ def test_a_linked_worktree_and_a_link_to_a_folder(home, repo):
     assert repo_state(home / "link").branch == "side"
 
 
+ELSEWHERE = Unreadable("the repository's files are elsewhere")
+
+
+@pytest.fixture
+def private(home):
+    """A repository that another folder has nothing to do with."""
+    folder = home / "private"
+    folder.mkdir()
+    git(folder, "init", "-b", "main")
+    (folder / "secret-plan").touch()
+    git(folder, "add", ".")
+    commit(folder, "quarterly numbers")
+    git(folder, "worktree", "add", "-b", "side", home / "side")
+    return folder
+
+
+@pytest.fixture
+def unpacked(home):
+    """A folder as it came out of an archive."""
+    folder = home / "unpacked"
+    folder.mkdir()
+    return folder
+
+
+@pytest.mark.parametrize("where", ["private/.git", "private/.git/worktrees/side"])
+@pytest.mark.parametrize("form", ["file", "relative file", "link"])
+def test_a_folder_that_claims_another_repository(private, unpacked, home, where, form):
+    if form == "link":
+        (unpacked / ".git").symlink_to(home / where)
+    else:
+        start = ".." if form == "relative file" else home
+        (unpacked / ".git").write_text(f"gitdir: {start}/{where}\n")
+    (unpacked / "sub").mkdir()
+
+    assert repo_state(unpacked) == repo_state(unpacked / "sub") == ELSEWHERE
+    assert repo_state(private).branch == "main"
+    assert repo_state(home / "side").branch == "side"
+
+
+@pytest.mark.parametrize("form", ["folder", "file"])
+def test_a_folder_that_claims_the_history_of_another_repository(
+    private, unpacked, form
+):
+    own = unpacked / (".git" if form == "folder" else "own")
+    own.mkdir()
+    (own / "HEAD").write_text("ref: refs/heads/main\n")
+    (own / "commondir").write_text(f"{private}/.git\n")
+    (own / "gitdir").write_text(f"{unpacked}/.git\n")
+    if form == "file":
+        (unpacked / ".git").write_text("gitdir: own\n")
+
+    assert repo_state(unpacked) == ELSEWHERE
+
+
+def test_a_worktree_with_relative_paths(home, repo):
+    """As newer versions of git can write them."""
+    commit(repo, "first")
+    git(repo, "worktree", "add", "-b", "side", home / "linked")
+    (home / "linked" / ".git").write_text("gitdir: ../repo/.git/worktrees/linked\n")
+    (repo / ".git/worktrees/linked/gitdir").write_text("../../../../linked/.git\n")
+
+    assert repo_state(home / "linked").branch == "side"
+
+
+def test_a_worktree_that_was_moved_by_hand_is_elsewhere(home, repo):
+    commit(repo, "first")
+    git(repo, "worktree", "add", "-b", "side", home / "linked")
+    (home / "linked").rename(home / "moved")
+
+    assert repo_state(home / "moved") == ELSEWHERE
+
+
+@pytest.mark.parametrize("name", ["side", "part"])
+def test_a_link_to_the_file_of_a_worktree_or_a_submodule(
+    private, repo, unpacked, home, name
+):
+    commit(repo, "first")
+    allowed = ("-c", "protocol.file.allow=always")
+    git(private, *allowed, "submodule", "add", repo, home / "private/part")
+    folder = {"side": home / "side", "part": private / "part"}[name]
+    assert isinstance(repo_state(folder), RepoState)
+    (unpacked / ".git").symlink_to(folder / ".git")
+
+    assert repo_state(unpacked) == ELSEWHERE
+
+
+def test_nothing_is_written_in_another_repository(private, unpacked):
+    """Git itself would note the folder there as a moved worktree after a day."""
+    back = private / ".git/worktrees/side/gitdir"
+    before = back.read_text()
+    os.utime(back, (0, 0))
+    (unpacked / ".git").write_text(f"gitdir: {private}/.git/worktrees/side\n")
+
+    assert repo_state(unpacked) == repo_state(unpacked) == ELSEWHERE
+    assert back.read_text() == before
+
+
+def test_a_file_that_git_does_not_take_is_refused(unpacked):
+    (unpacked / ".git").write_text("something else")
+
+    assert repo_state(unpacked) == Unreadable("git refused the folder")
+
+
+def test_a_submodule_and_its_worktree(home, repo):
+    commit(repo, "first")
+    other = home / "other"
+    git(home, "clone", repo, other)
+    allowed = ("-c", "protocol.file.allow=always")
+    git(repo, *allowed, "submodule", "add", "-b", "main", other, "part")
+    assert (repo / "part" / ".git").is_file()
+    git(repo / "part", "worktree", "add", "-b", "side", home / "linked")
+
+    assert repo_state(repo / "part").branch == "main"
+    assert repo_state(home / "linked").branch == "side"
+
+
+@pytest.mark.parametrize("content", [None, "", "\0", "x" * 100_000])
+def test_a_worktree_of_which_the_way_back_is_no_path(home, repo, content):
+    commit(repo, "first")
+    git(repo, "worktree", "add", "-b", "side", home / "linked")
+    back = repo / ".git/worktrees/linked/gitdir"
+    back.unlink()
+    if content is None:
+        os.mkfifo(back)
+    else:
+        back.write_text(content)
+
+    assert isinstance(repo_state(home / "linked"), Unreadable)
+
+
 def test_a_folder_that_no_longer_exists_as_the_current_one(home, monkeypatch):
     gone = home / "gone"
     gone.mkdir()
