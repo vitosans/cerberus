@@ -115,9 +115,15 @@ cerberus handoff agy --from claude-personal   # say whose session it is
 cerberus handoff codex --session 1a2b3c4d     # a session by the start of its ID
 ```
 
-Or press `h` on a session in `cerberus sessions` and choose the account.
-Without `--from`, the session is one of the account that is pinned or the
-default here.
+Or press `h` on a session in `cerberus sessions` and choose the account. The
+accounts with the label of the session come first there, and no other one is
+selected for you.
+
+A handoff needs a terminal. Both accounts must have a label, and the one you leave
+must be signed in with the login that Cerberus recorded. Without `--from`, the
+session is one of the account that is pinned or the default here. If the other
+account shares that session, Cerberus first offers to resume it there as it is,
+without a brief.
 
 Cerberus writes a brief of the session and of the state of the repository, and
 shows you what it is about to do:
@@ -140,10 +146,13 @@ There are two kinds of brief:
 - **Basic.** Cerberus puts it together itself from the session and from git. No
   model is involved.
 - **Written.** The account you are leaving writes it with its own model, which
-  uses a little of its limits. This happens only if the session has the same
-  label as that account and the folder is not pinned to one with another label.
-  Codex is not asked to write one for now. A section that the model left out says
-  `(not given)`, and the review names it.
+  uses a little of its limits. The model is sent the basic brief, with the secrets
+  that were found taken out and with more of the conversation in it. That happens as
+  soon as the handoff starts, before you see the review. It happens only if the
+  account has 10% or more of its limits left, as far as that is known, if the
+  session has the same label as the account, and if the folder is not pinned to an
+  account with another label. Codex is not asked to write one for now. A section
+  that the model left out says `(not given)`, and the review names it.
 
 The basic brief is always made. It is used when there is no written one, `b`
 switches between the two, and `--basic` leaves the model out.
@@ -155,8 +164,19 @@ What to know before you use it:
   prompt, so it is in the process list, where other users of the machine can
   read it while the tool runs.
 - **agy can only receive.** Its sessions cannot be read for a brief yet.
+- **Open pull requests are not in the brief.** Cerberus would have to ask the
+  network for them. It lists the branch, the changed files and the last commits.
+- **Some repositories are not described**: those whose `.git` leads to files or
+  objects elsewhere, such as a clone made with `--shared`. Worktrees and submodules
+  are fine.
 - **Briefs are kept for 30 days** in `~/.local/state/cerberus`, readable only by
-  you. Older ones are deleted on the next handoff.
+  you, with a record of each one's label. That is so even if you quit at the
+  review. Older ones are deleted on the next handoff, or by `cerberus doctor --fix`.
+  After that, Cerberus no longer takes a session that was started from a personal
+  brief for personal, and asks before it resumes it. One of work stays work.
+- **Arguments after `--` go to the tool unchecked.** `cerberus handoff codex --
+  resume --last`, for example, puts the brief into an old session, which keeps the
+  label it had.
 
 The sections of the brief follow [hatswap](https://github.com/orvi2014/hatswap)
 (MIT).
