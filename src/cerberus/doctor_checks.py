@@ -138,6 +138,10 @@ def identity(
 def label(account: Account, ask: Callable[[], Login], store: Store) -> Check:
     """Of the login, or without one that can be read, of the recorded one."""
     found = _signed_in(ask)
+    if found is not None and found.identity == "":
+        return Check(
+            "label", "warn", "cannot tell whose login is signed in. See identity"
+        )
     login = (found and found.identity) or account.identity
     # The identity check has said it already for a login that is not recorded.
     said = login != account.identity
@@ -160,7 +164,7 @@ def label(account: Account, ask: Callable[[], Login], store: Store) -> Check:
 
 def login_file(account: Account) -> Check:
     """By its permissions only."""
-    open_to_others, count = [], 0
+    open_to_others, unread, count = [], [], 0
     for name in _LOGIN_FILES[account.tool]:
         path = Path(os.path.normpath(account.home / name))
         try:
@@ -168,15 +172,18 @@ def login_file(account: Account) -> Check:
         except FileNotFoundError:
             continue
         except OSError as error:
-            detail = f"cannot look at {short(path)}: {reason(error)}"
-            return Check("login file", "warn", detail)
+            unread.append(f"cannot look at {short(path)}: {reason(error)}")
+            continue
         count += 1
         if mode & OTHERS:
             open_to_others.append(path)
     if open_to_others:
         paths = " ".join(shlex.quote(str(path)) for path in open_to_others)
-        detail = f"others can use it. Make it private: chmod 600 {paths}"
+        extra = f" ({'; '.join(unread)})" if unread else ""
+        detail = f"others can use it. Make it private: chmod 600 {paths}{extra}"
         return Check("login file", "fail", detail)
+    if unread:
+        return Check("login file", "warn", "; ".join(unread))
     return Check("login file", "ok", "private" if count else "none in its folder")
 
 
@@ -214,9 +221,22 @@ def sessions(account: Account, index: SessionIndex) -> Check:
 
 def _unlabelled(account: Account, identity: str, count: int, others: set[str]) -> Check:
     """others are the logins that --identity could take for this one."""
-    lengths = range(ID_SHOWN, _ID_MOST_SHOWN + 1)
-    starts = (identity[:length] for length in lengths)
-    start = next((s for s in starts if not any(o.startswith(s) for o in others)), None)
+    if len(identity) < ID_SHOWN:
+        text = (
+            f"login {identity} started {count_text(count, 'past session')} but has no "
+            "label, and its ID is shorter than --identity accepts"
+        )
+        return Check("past logins", "warn", text)
+    max_len = min(_ID_MOST_SHOWN, len(identity))
+    starts = (identity[:length] for length in range(ID_SHOWN, max_len + 1))
+    start = next(
+        (
+            s
+            for s in starts
+            if s == identity or not any(o.startswith(s) for o in others)
+        ),
+        None,
+    )
     text = (
         f"login {start or identity[:ID_SHOWN]} started "
         f"{count_text(count, 'past session')} but has no label"
@@ -240,8 +260,21 @@ def past_logins(account: Account, store: Store) -> list[Check]:
     except OSError as error:
         detail = f"cannot list its sessions: {reason(error)}"
         return [Check("past logins", "fail", detail)]
-    recorded = {a.identity for a in store.accounts().values() if a.tool is account.tool}
-    known = creators.keys() | store.identities(account.tool) | (recorded - {None})
+    all_codex = [a for a in store.accounts().values() if a.tool is account.tool]
+    recorded = {a.identity for a in all_codex}
+    other_creators: set[str] = set()
+    for other in all_codex:
+        if other.name != account.name:
+            try:
+                other_creators |= session_creators(other).keys()
+            except OSError:
+                pass
+    known = (
+        creators.keys()
+        | other_creators
+        | store.identities(account.tool)
+        | (recorded - {None})
+    )
     found = [
         _unlabelled(account, login, count, known - {login})
         for login, count in creators.most_common()

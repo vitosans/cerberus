@@ -12,14 +12,39 @@ from cerberus.models import Account
 _PROC = Path("/proc")
 _NAME = "claude"
 _PS_TIMEOUT = 10
+_RUNTIMES = {b"node", b"bun", b"deno"}
+
+
+def _is_zombie(folder: Path) -> bool:
+    try:
+        stat = (folder / "stat").read_bytes()
+    except OSError:
+        return False
+    fields = stat.rpartition(b")")[2].split()
+    return bool(fields and fields[0] in (b"Z", b"X"))
+
+
+def _is_claude_argv(argv: list[bytes]) -> bool:
+    if not argv:
+        return False
+    program = argv[0]
+    base = os.path.basename(program)
+    if base == _NAME.encode() or b"/claude/versions/" in program:
+        return True
+    if base in _RUNTIMES and len(argv) > 1:
+        script = argv[1]
+        return os.path.basename(script) == _NAME.encode() or b"claude-code/" in script
+    return False
 
 
 def _named_claude(folder: Path) -> bool:
     """Whether the process was started, or calls itself, claude."""
+    if _is_zombie(folder):
+        return False
     if (folder / "comm").read_bytes().strip() == _NAME.encode():
         return True
-    program = (folder / "cmdline").read_bytes().split(b"\0")[0]
-    return os.path.basename(program) == _NAME.encode()
+    argv = [arg for arg in (folder / "cmdline").read_bytes().split(b"\0") if arg]
+    return _is_claude_argv(argv)
 
 
 def _from_proc() -> list[int]:
@@ -31,13 +56,13 @@ def _from_proc() -> list[int]:
             if folder.stat().st_uid == os.getuid() and _named_claude(folder):
                 found.append(int(folder.name))
         except (FileNotFoundError, ProcessLookupError):
-            continue  # it ended meanwhile
+            continue  # ended meanwhile
     return found
 
 
 def _from_ps() -> list[int]:
     listing = subprocess.run(
-        ["ps", "-U", str(os.getuid()), "-o", "pid=", "-o", "comm="],
+        ["ps", "-U", str(os.getuid()), "-o", "pid=", "-o", "args="],
         capture_output=True,
         text=True,
         errors="replace",
@@ -48,7 +73,10 @@ def _from_ps() -> list[int]:
     return [
         int(row[0])
         for row in rows
-        if len(row) == 2 and os.path.basename(row[1].strip()) == _NAME
+        if len(row) == 2
+        and _is_claude_argv(
+            [part.encode("utf-8", "replace") for part in row[1].split()]
+        )
     ]
 
 

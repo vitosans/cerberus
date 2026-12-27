@@ -7,10 +7,11 @@ ends it.
 import errno
 import os
 import re
-import select
+import selectors
 import signal
 import termios
 import threading
+import time
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 
@@ -87,9 +88,9 @@ class Keys:
         return keys
 
     def expire(self) -> list[str]:
-        """Nothing followed in time, so an Escape at the end was the key."""
+        """Nothing followed in time, so a bare Escape was the key."""
         pending, self._pending = self._pending, b""
-        return ["escape"] if pending.endswith(_ESCAPE) else []
+        return ["escape"] if pending in (_ESCAPE, _ESCAPE * 2) else []
 
 
 class _Waker:
@@ -158,6 +159,18 @@ def _key_by_key(modes: list) -> list:
     return changed
 
 
+def _get_modes(terminal: int) -> list:
+    """Read terminal modes, retrying EINTR. Raises TerminalGone, or termios.error."""
+    while True:
+        try:
+            return termios.tcgetattr(terminal)
+        except termios.error as error:
+            if error.args[0] in _GONE:
+                raise TerminalGone from None
+            if error.args[0] != errno.EINTR:
+                raise
+
+
 def _set_modes(terminal: int, modes: list) -> None:
     """Drops input that was not read. Raises TerminalGone, or termios.error."""
     while True:
@@ -175,11 +188,14 @@ class Terminal:
     """Use everything but the constructor and wake inside opened()."""
 
     def __init__(self, stdin: int, stdout: int, encoding: str = "utf-8"):
-        self._stdin, self._stdout, self._encoding = stdin, stdout, encoding
+        self._stdin, self._stdout = stdin, stdout
+        self._encoding = encoding or "utf-8"
         self._keys = Keys()
         self._drawn: tuple | None = None
         self._waker: _Waker | None = None
         self._ended_by: int | None = None
+        self._saved_modes: list | None = None
+        self._escape_at: float | None = None
 
     @property
     def ended(self) -> bool:
@@ -188,8 +204,16 @@ class Terminal:
 
     @contextmanager
     def opened(self) -> Iterator[None]:
+        self._ended_by = None
+        self._drawn = None
+        self._escape_at = None
+        self._keys = Keys()
         self._waker = _Waker()
-        handlers = {signal.SIGWINCH: self._resized}
+        handlers: dict[int, Callable] = {signal.SIGWINCH: self._resized}
+        if hasattr(signal, "SIGTSTP"):
+            handlers[signal.SIGTSTP] = self._suspend
+        if hasattr(signal, "SIGCONT"):
+            handlers[signal.SIGCONT] = self._resume
         handlers |= dict.fromkeys(_ENDING, self._end)
         try:
             with _handling(handlers, self._waker), self._changed_modes():
@@ -202,14 +226,16 @@ class Terminal:
     @contextmanager
     def _changed_modes(self) -> Iterator[None]:
         """Input typed before the list could be seen, or left over, is dropped."""
-        modes = termios.tcgetattr(self._stdin)
+        modes = _get_modes(self._stdin)
+        self._saved_modes = modes
         try:
             _set_modes(self._stdin, _key_by_key(modes))
             self._write(_HIDE_CURSOR)
             yield
         finally:
+            self._saved_modes = None
             try:
-                self._write(_ERASE + _WRAP + _SHOW_CURSOR)
+                self._write(_ERASE + _WRAP + _SHOW_CURSOR, ignore_ended=True)
             except TerminalGone:
                 pass  # nothing left to clean
             try:
@@ -220,6 +246,33 @@ class Terminal:
     def _resized(self, _signum: int, _frame: object) -> None:
         """Only there so that the signal ends the wait for keys."""
 
+    def _suspend(self, _signum: int, _frame: object) -> None:
+        """Restore the terminal before suspending on external SIGTSTP."""
+        if self._saved_modes is not None:
+            try:
+                self._write(_ERASE + _WRAP + _SHOW_CURSOR, ignore_ended=True)
+            except TerminalGone:
+                pass
+            try:
+                _set_modes(self._stdin, self._saved_modes)
+            except (TerminalGone, termios.error):
+                pass
+        signal.signal(signal.SIGTSTP, signal.SIG_DFL)
+        signal.raise_signal(signal.SIGTSTP)
+
+    def _resume(self, _signum: int, _frame: object) -> None:
+        """Re-enter raw mode and force a full redraw after SIGCONT."""
+        if hasattr(signal, "SIGTSTP"):
+            signal.signal(signal.SIGTSTP, self._suspend)
+        if self._saved_modes is not None:
+            try:
+                _set_modes(self._stdin, _key_by_key(self._saved_modes))
+                self._write(_HIDE_CURSOR, ignore_ended=True)
+            except (TerminalGone, termios.error):
+                pass
+        self._drawn = None
+        self.wake()
+
     def _end(self, signum: int, _frame: object) -> None:
         self._ended_by = signum
 
@@ -227,6 +280,13 @@ class Terminal:
         """Make keys return at once. Safe from any thread, also after closing."""
         if self._waker is not None:
             self._waker.wake()
+
+    def discard_input(self) -> None:
+        """Drop unread terminal input (e.g., before showing a confirmation)."""
+        try:
+            termios.tcflush(self._stdin, termios.TCIFLUSH)
+        except (OSError, termios.error):
+            pass
 
     def size(self) -> tuple[int, int]:
         """Columns and lines."""
@@ -242,21 +302,51 @@ class Terminal:
         Empty after a wake, a resize or the whole wait.
         """
         waiting = self._keys.waiting
-        timeout = min(_ESCAPE_WAIT, longest) if waiting else longest
-        inputs = [self._stdin, self._waker.reader]
-        ready, _, _ = select.select(inputs, [], [], timeout)
-        if not ready:
-            return self._keys.expire() if waiting else []
-        if self._waker.reader in ready:
+        if waiting:
+            now = time.monotonic()
+            if self._escape_at is None:
+                self._escape_at = now + _ESCAPE_WAIT
+            left = self._escape_at - now
+            if left <= 0:
+                self._escape_at = None
+                return self._keys.expire()
+            timeout = min(left, longest)
+        else:
+            self._escape_at = None
+            timeout = longest
+        try:
+            with selectors.DefaultSelector() as selector:
+                selector.register(self._stdin, selectors.EVENT_READ, "stdin")
+                selector.register(self._waker.reader, selectors.EVENT_READ, "waker")
+                events = selector.select(timeout)
+        except (OSError, ValueError):
+            raise TerminalGone from None
+        if not events:
+            if waiting:
+                self._escape_at = None
+                return self._keys.expire()
+            return []
+        ready = {key.data for key, _ in events}
+        if "waker" in ready:
             self._waker.clear()
-        if self._stdin not in ready:
+        if "stdin" not in ready:
+            if (
+                waiting
+                and self._escape_at is not None
+                and time.monotonic() >= self._escape_at
+            ):
+                self._escape_at = None
+                return self._keys.expire()
             return []
         try:
             data = os.read(self._stdin, _READ_SIZE)
+        except BlockingIOError:
+            return []
         except OSError:
             data = b""
         if not data:
             raise TerminalGone
+        self._escape_at = None
         return self._keys.feed(data)
 
     def draw(self, lines: Sequence[str]) -> None:
@@ -273,12 +363,21 @@ class Terminal:
         self._write(_ERASE + _NO_WRAP + "\r\n".join(lines) + _WRAP + back + "\r")
         self._drawn = drawing
 
-    def _write(self, text: str) -> None:
+    def _write(self, text: str, *, ignore_ended: bool = False) -> None:
         data = text.encode(self._encoding, "replace")
         while data:
+            if self._ended_by is not None and not ignore_ended:
+                raise TerminalGone
             try:
                 data = data[os.write(self._stdout, data) :]
             except BlockingIOError:  # another program left it that way
-                select.select([], [self._stdout], [])
+                if ignore_ended:
+                    return
+                try:
+                    with selectors.DefaultSelector() as selector:
+                        selector.register(self._stdout, selectors.EVENT_WRITE)
+                        selector.select(0.1)
+                except (OSError, ValueError):
+                    raise TerminalGone from None
             except OSError:
                 raise TerminalGone from None

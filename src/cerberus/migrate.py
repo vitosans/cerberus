@@ -235,6 +235,12 @@ def _stage(job: _Job, base: Manifest | None, state_dir: Path, tick: Tick) -> Man
     asked = tuple(session for session in copied if session.asked)
     crossed = (session.key for session in asked if session.content != Label.WORK)
     links = {item: os.readlink(work / item) for item in job.items}
+    if job.lists:
+        new_paths = {registry.path for registry in job.plan.lists}
+        kept = [r for r in base.registries if r.path not in new_paths]
+        registries = tuple(sorted((*kept, *job.plan.lists), key=lambda r: r.path))
+    else:
+        registries = base.registries
     return replace(
         base,
         state="staged",
@@ -243,7 +249,7 @@ def _stage(job: _Job, base: Manifest | None, state_dir: Path, tick: Tick) -> Man
         links=base.links | links,
         pending=job.items,
         lists="pending" if job.lists else base.lists,
-        registries=job.plan.lists if job.lists else base.registries,
+        registries=registries,
         to_log=(*base.to_log, *crossed),
         to_consent=(*base.to_consent, *(session.key for session in asked)),
     )
@@ -385,8 +391,11 @@ def apply(
     remove_unused(state_dir, personal.home, work.home, done, report, tick)
     _check_space(job)
     manifest = _stage(job, base, state_dir, tick)
-    save(manifest, state_dir)
+    if job.items:
+        save(manifest, state_dir)
     _refuse_if_changed(job)
     check_links(personal, work, job.items)
     refuse_while_claude_runs(personal, work)
+    if not job.items:
+        save(manifest, state_dir)
     return _put_in_place(manifest, state_dir, report)

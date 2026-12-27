@@ -25,7 +25,10 @@ class UsageError(Exception):
 def state_folder() -> Path:
     """Cerberus's own private folder, made if it is missing. Raises OSError."""
     folder = Path.home() / ".local" / "state" / "cerberus"
+    created = not folder.exists()
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if created:
+        folder.chmod(0o700)
     return folder
 
 
@@ -33,7 +36,10 @@ def usage_folder() -> Path:
     """An empty folder of Cerberus's own to run the tools in."""
     try:
         folder = state_folder() / "usage-cwd"
+        created = not folder.exists()
         folder.mkdir(mode=0o700, exist_ok=True)
+        if created:
+            folder.chmod(0o700)
     except OSError:
         raise UsageError("cannot make the folder to run in") from None
     return folder
@@ -80,8 +86,9 @@ class Children:
     def kill_all(self) -> None:
         with self._lock:
             self._killing = True
-            for process in list(self._live):
-                signal_group(process)
+            live = tuple(self._live)
+        for process in live:
+            signal_group(process)
 
 
 _thread = threading.local()
@@ -103,6 +110,7 @@ def killed_on_signals(children: Children) -> Iterator[None]:
     previous = {}
 
     def stop(signum: int, _frame: object) -> None:
+        # Waits for a tool that another thread is starting, to kill it too.
         children.kill_all()
         signal.signal(signum, previous[signum])
         signal.raise_signal(signum)
@@ -163,15 +171,15 @@ def started(
     with nullcontext() if shared else killed_on_signals(children):
         process = children.start(lambda: _spawn(argv, env, pipes))
         try:
-            with process:
-                yield process
+            yield process
         finally:
             children.forget(process)
+            process.__exit__(None, None, None)
 
 
 def run_tool(argv: Sequence[str], env: Mapping[str, str], timeout: float) -> bytes:
     """What the program printed, if it exited with 0 in time."""
-    pipes = {"stdin": subprocess.DEVNULL, "stderr": subprocess.PIPE}
+    pipes = {"stdin": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
     with started(argv, env, **pipes) as process:
         try:
             output, _ = process.communicate(timeout=timeout)

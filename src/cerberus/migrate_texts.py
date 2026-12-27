@@ -62,9 +62,14 @@ def path_text(path: Path | str) -> str:
     """The path, and the folder that it is really in if a link leads there."""
     path = Path(path)
     real = Path(os.path.realpath(path.parent)) / path.name
-    beside = Path(os.path.realpath(Path.home())) / path.relative_to(path.anchor)
+    home = Path.home()
+    beside = (
+        Path(os.path.realpath(home)) / path.relative_to(home)
+        if path.is_relative_to(home)
+        else None
+    )
     text = one_line(short(path))
-    if real in (path, beside):
+    if real == path or (beside is not None and real == beside):
         return text
     return f"{text} (really {one_line(short(real))})"
 

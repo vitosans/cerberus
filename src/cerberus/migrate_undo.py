@@ -184,8 +184,17 @@ def _release(manifest: Manifest, state_dir: Path) -> None:
     """Forget an undo that was begun, if it has not moved anything yet."""
     if manifest.undo is None:
         return
-    asides = (aside_path(manifest.work, i, manifest.undo) for i in manifest.items)
-    if not any(map(os.path.lexists, asides)):  # the first rename is always to one
+    items = undo_items(manifest)
+    moved_aside = any(
+        os.path.lexists(aside_path(manifest.work, i, manifest.undo)) for i in items
+    )
+    # Shared with nothing staged, as a link that was never replaced is shared too.
+    restored_link = any(
+        where(manifest, i) is Place.SHARED
+        and not os.path.lexists(staging_path(manifest.work, i))
+        for i in items
+    )
+    if not moved_aside and not restored_link:
         save(replace(manifest, undo=None), state_dir)
 
 

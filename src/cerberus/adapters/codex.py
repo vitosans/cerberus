@@ -16,6 +16,7 @@ from cerberus.adapters.base import (
     Part,
     Transcript,
     build_env,
+    check_session_id,
     folder_entries,
     is_typed,
     only_untyped,
@@ -227,6 +228,7 @@ class CodexAdapter:
         "OPENAI_BASE_URL",
     )
     slow_identity = True
+    has_identity = True
 
     def env(self, account: Account) -> dict[str, str]:
         if account.home == Path.home() / ".codex":
@@ -251,7 +253,7 @@ class CodexAdapter:
         return ("login",)
 
     def resume_args(self, session_id: str) -> tuple[str, ...]:
-        return ("resume", session_id)
+        return ("resume", check_session_id(session_id))
 
     def sessions(self, account: Account, cwd: Path | None) -> Iterable[Path]:
         """Raises OSError if a folder is there but cannot be listed."""
@@ -272,6 +274,8 @@ class CodexAdapter:
         if cwd is None:
             return paths
         wanted = resolved(cwd)
+        if wanted is None:
+            return []
         return [path for path in paths if _is_in(path, wanted)]
 
     def read_session(self, path: Path) -> Session | None:

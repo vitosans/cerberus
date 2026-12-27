@@ -31,7 +31,7 @@ from fakes import (
 )
 from migration import OLD, PROJECT, key, no_claude, sign_in, world
 
-from cerberus import cli, doctor, launch
+from cerberus import cli, doctor, doctor_files, launch
 from cerberus.adapters import ADAPTERS
 from cerberus.adapters import agy as agy_adapter
 from cerberus.cli import main
@@ -1100,14 +1100,14 @@ def test_one_file_that_cannot_be_made_private_does_not_stop_the_rest(
     for file in files:
         file.chmod(0o644)
     found = check(healthy, "private files", "Cerberus")
-    real = Path.chmod
+    real = doctor_files._chmod_no_follow
 
-    def chmod(self, mode):
-        if self == files[1]:
+    def chmod(root, relative):
+        if root / relative == files[1]:
             raise PermissionError(1, "Operation not permitted")
-        real(self, mode)
+        real(root, relative)
 
-    monkeypatch.setattr(Path, "chmod", chmod)
+    monkeypatch.setattr(doctor_files, "_chmod_no_follow", chmod)
     files[0].unlink()
     with pytest.raises(PermissionError):
         found.fix()

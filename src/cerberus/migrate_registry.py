@@ -81,9 +81,11 @@ def rewritten(
     if they exist there. copy is where own is until it is put in place.
     """
     try:
+        if path.is_symlink():
+            raise MigrationError(f"cannot use {path}: not a file with a JSON object")
         content = path.read_bytes()
         data = json.loads(content)
-        if path.is_symlink() or not isinstance(data, dict):
+        if not isinstance(data, dict):
             raise MigrationError(f"cannot use {path}: not a file with a JSON object")
         entries = []
         for entry, key in named_places(path.name, data):
@@ -91,7 +93,7 @@ def rewritten(
             relative = new[len(str(own)) :].lstrip("/")
             if new == old or ".." in relative.split("/"):
                 continue
-            if os.path.exists((copy or own) / relative):
+            if os.path.lexists((copy or own) / relative):
                 entry[key] = new
                 entries.append((old, new))
         text = json.dumps(data, indent=2, ensure_ascii=False)
@@ -147,6 +149,10 @@ def clear_temporary(path: Path, changed: str, report: Report = no_report) -> Non
         )
 
 
+def _private_create(path: str, flags: int) -> int:
+    return os.open(path, flags | os.O_NOFOLLOW, 0o600)
+
+
 def replace_registry(
     path: Path, new: bytes, backup: Path, report: Report = no_report
 ) -> None:
@@ -157,12 +163,13 @@ def replace_registry(
         copy_file(path, temporary)
         move(temporary, backup)
     clear_temporary(path, changed, report)
-    with open(temporary, "xb") as file:
+    with open(temporary, "xb", opener=_private_create) as file:
         file.write(new)
         file.flush()
-        shutil.copymode(path, temporary)
+        shutil.copymode(path, temporary, follow_symlinks=False)
         os.fsync(file.fileno())
     if not is_copy(path, backup):
+        temporary.unlink(missing_ok=True)
         raise MigrationError(f"{backup} is not a copy of {path}, so that is kept")
     os.replace(temporary, path)
     sync_folder(path.parent)

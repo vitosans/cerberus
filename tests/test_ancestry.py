@@ -377,7 +377,7 @@ def test_a_cache_without_parents_is_read_again(index, store, home, personal, ope
     put(personal, "parent", "acct-w")
     index.list(personal)
     data = json.loads((home / CACHE).read_text())
-    assert data["version"] == 3
+    assert data["version"] == sessions._CACHE_VERSION
     for entry in data["entries"].values():
         del entry["session"]["parents"]
     (home / CACHE).write_text(json.dumps({**data, "version": 2}))

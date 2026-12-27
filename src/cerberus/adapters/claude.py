@@ -14,7 +14,9 @@ from cerberus.adapters.base import (
     Part,
     Transcript,
     build_env,
+    check_session_id,
     folder_entries,
+    is_dangling,
     is_typed,
     only_untyped,
     parse_record,
@@ -122,6 +124,16 @@ def prompt_history(account: Account) -> History:
     return {name: frozenset(times) for name, times in found.items()}
 
 
+def _proc_fields(pid: int) -> list[bytes] | None:
+    """Fields after the process name in /proc/<pid>/stat, or None if unknown."""
+    try:
+        stat = (_PROC / str(pid) / "stat").read_bytes()
+    except OSError:
+        return None
+    # The process name may hold spaces and ")", so count after the last ")".
+    return stat.rpartition(b")")[2].split()
+
+
 def _alive(pid: int) -> bool:
     try:
         os.kill(pid, 0)
@@ -129,18 +141,16 @@ def _alive(pid: int) -> bool:
         return True
     except (ProcessLookupError, OverflowError):
         return False
-    return True
+    fields = _proc_fields(pid)
+    return not (fields and fields[0] in (b"Z", b"X"))
 
 
 def _start_time(pid: int) -> str | None:
     """When the process started, as Linux counts it, or None if unknown."""
-    try:
-        stat = (_PROC / str(pid) / "stat").read_bytes()
-    except OSError:
-        return None
-    # The process name may hold spaces and ")", so count after the last ")".
-    fields = stat.rpartition(b")")[2].split()
-    return fields[19].decode("ascii", "replace") if len(fields) > 19 else None
+    fields = _proc_fields(pid)
+    return (
+        fields[19].decode("ascii", "replace") if fields and len(fields) > 19 else None
+    )
 
 
 def _registered_start(entry: Path) -> str | None:
@@ -330,9 +340,7 @@ def _listed(folder: Path) -> list[os.DirEntry]:
         return list(entries)
 
 
-def _is_dangling(path: Path) -> bool:
-    """Whether a missing path is so because a link on the way leads nowhere."""
-    return any(p.is_symlink() and not p.exists() for p in (path, *path.parents))
+_is_dangling = is_dangling
 
 
 def _in_project(entry: os.DirEntry) -> list[Path]:
@@ -370,6 +378,7 @@ class ClaudeAdapter:
     tool = Tool.CLAUDE
     binary = "claude"
     slow_identity = False
+    has_identity = True
     scrub = (
         "CLAUDE_CONFIG_DIR",
         "ANTHROPIC_API_KEY",
@@ -404,10 +413,11 @@ class ClaudeAdapter:
         return {"CLAUDE_CONFIG_DIR": str(account.home)}
 
     def identity(self, account: Account) -> str | None:
+        path = state_file(account)
         try:
-            state = parse_record(state_file(account).read_bytes())
+            state = parse_record(path.read_bytes())
         except FileNotFoundError:
-            return None
+            return "" if is_dangling(path) else None
         except OSError:
             return ""
         if state is None:
@@ -425,7 +435,7 @@ class ClaudeAdapter:
         return ("auth", "login")
 
     def resume_args(self, session_id: str) -> tuple[str, ...]:
-        return ("--resume", session_id)
+        return ("--resume", check_session_id(session_id))
 
     def sessions(self, account: Account, cwd: Path | None) -> Iterable[Path]:
         """Raises OSError if a folder is there but cannot be listed."""

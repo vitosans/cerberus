@@ -35,25 +35,42 @@ def records(store: Store) -> Check:
     return Check("records", "ok", "accounts, pins and labels can be read")
 
 
-def _own_paths(store: Store) -> Iterator[Path]:
-    """Cerberus's folders and files. Links are left out.
+def _own_paths(store: Store) -> tuple[list[tuple[Path, Path]], list[OSError]]:
+    """Cerberus's folders and files as (root, relative). Links are left out.
 
-    So is what is inside the archive, whose folder is private: the originals
-    in there keep the permissions that Claude gave them.
+    Symlinked roots are skipped so doctor --fix never touches files outside
+    Cerberus's own folders. So is what is inside the archive, whose folder is
+    private: the originals in there keep the permissions that Claude gave them.
     """
     roots = (store.config_folder, store.state_folder)
-    waiting = [Path(os.path.realpath(root)) for root in roots if root.is_dir()]
     archive = Path(os.path.realpath(archive_folder(store.state_folder)))
-    while waiting:
-        folder = waiting.pop()
-        yield folder
-        if folder == archive:
+    found: list[tuple[Path, Path]] = []
+    errors: list[OSError] = []
+    for root in roots:
+        if root.is_symlink() or not root.is_dir():
             continue
-        for entry in os.scandir(folder):
-            if entry.is_dir(follow_symlinks=False):
-                waiting.append(Path(entry.path))
-            elif entry.is_file(follow_symlinks=False):
-                yield Path(entry.path)
+        waiting = [Path(".")]
+        while waiting:
+            relative = waiting.pop()
+            folder = root if relative == Path(".") else root / relative
+            found.append((root, relative))
+            if Path(os.path.realpath(folder)) == archive:
+                continue
+            try:
+                with os.scandir(folder) as entries:
+                    for entry in entries:
+                        child = (
+                            Path(entry.name)
+                            if relative == Path(".")
+                            else relative / entry.name
+                        )
+                        if entry.is_dir(follow_symlinks=False):
+                            waiting.append(child)
+                        elif entry.is_file(follow_symlinks=False):
+                            found.append((root, child))
+            except OSError as error:
+                errors.append(error)
+    return found, errors
 
 
 def _private_mode(path: Path) -> tuple[int, int]:
@@ -62,13 +79,43 @@ def _private_mode(path: Path) -> tuple[int, int]:
     return mode, mode & ~OTHERS
 
 
-def _make_private(paths: Sequence[Path]) -> None:
+def _chmod_no_follow(root: Path, relative: Path) -> None:
+    """Tighten permissions stepping from root with O_NOFOLLOW at every level."""
+    dir_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY
+    fd = os.open(root, dir_flags)
+    try:
+        if relative == Path("."):
+            mode = stat.S_IMODE(os.fstat(fd).st_mode)
+            os.fchmod(fd, mode & ~OTHERS)
+            return
+        for part in relative.parts[:-1]:
+            nxt = os.open(part, dir_flags, dir_fd=fd)
+            os.close(fd)
+            fd = nxt
+        leaf = relative.name
+        info = os.lstat(leaf, dir_fd=fd)
+        if stat.S_ISLNK(info.st_mode):
+            return
+        private = stat.S_IMODE(info.st_mode) & ~OTHERS
+        try:
+            leaf_fd = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd)
+        except PermissionError:
+            os.chmod(leaf, private, dir_fd=fd)
+            return
+        try:
+            os.fchmod(leaf_fd, private)
+        finally:
+            os.close(leaf_fd)
+    finally:
+        os.close(fd)
+
+
+def _make_private(items: Sequence[tuple[Path, Path]]) -> None:
     """Of all that can be, before the first error is raised."""
     errors = []
-    for path in paths:
+    for root, relative in items:
         try:
-            if not path.is_symlink():
-                path.chmod(_private_mode(path)[1])
+            _chmod_no_follow(root, relative)
         except FileNotFoundError:
             continue  # it went meanwhile
         except OSError as error:
@@ -78,24 +125,38 @@ def _make_private(paths: Sequence[Path]) -> None:
 
 
 def private_files(store: Store) -> Check:
-    found = {}
-    try:
-        for path in _own_paths(store):
+    found: dict[tuple[Path, Path], str] = {}
+    paths, errors = _own_paths(store)
+    for root, relative in paths:
+        path = root if relative == Path(".") else root / relative
+        try:
             now, private = _private_mode(path)
-            if now != private:
-                found[path] = (
-                    f"{one_line(short(path))}: mode {now:o} becomes {private:o}"
-                )
-    except OSError as error:
-        detail = f"cannot look at all of them: {reason(error)}"
+        except OSError as error:
+            errors.append(error)
+            continue
+        if now != private:
+            found[(root, relative)] = (
+                f"{one_line(short(path))}: mode {now:o} becomes {private:o}"
+            )
+    linked = [
+        root for root in (store.config_folder, store.state_folder) if root.is_symlink()
+    ]
+    if not found and linked and not errors:
+        detail = f"{one_line(short(linked[0]))} is a link, so it was not checked"
+        return Check("private files", "warn", detail)
+    if not found and errors:
+        detail = f"cannot look at all of them: {reason(errors[0])}"
         return Check("private files", "warn", detail)
     if not found:
         return Check("private files", "ok", "only you can read them")
-    names = some([short(path) for path in found])
+    names = some(
+        [short(root if rel == Path(".") else root / rel) for root, rel in found]
+    )
+    extra = f" (some could not be read: {reason(errors[0])})" if errors else ""
     return Check(
         "private files",
         "warn",
-        f"others may read {names}. Make them private: cerberus doctor --fix",
+        f"others may read {names}{extra}. Make them private: cerberus doctor --fix",
         fix=lambda: _make_private(tuple(found)),
         change=tuple(found.values()),
     )
@@ -103,6 +164,8 @@ def private_files(store: Store) -> Check:
 
 def _is_damaged(path: Path) -> bool:
     """Whether it is there but no cache at all. Raises OSError if unreadable."""
+    if path.is_symlink():
+        return True
     try:
         data = json.loads(path.read_bytes())
     except FileNotFoundError:
@@ -111,16 +174,22 @@ def _is_damaged(path: Path) -> bool:
         return True
     return not (
         isinstance(data, dict)
-        and isinstance(data.get("version"), int)
+        and type(data.get("version")) is int
         and isinstance(data.get("entries"), dict)
     )
 
 
 def _delete_damaged(paths: Sequence[Path]) -> None:
     """Unless another Cerberus has written a good one since."""
+    errors = []
     for path in paths:
-        if _is_damaged(path):
-            path.unlink()
+        try:
+            if _is_damaged(path):
+                path.unlink(missing_ok=True)
+        except OSError as error:
+            errors.append(error)
+    if errors:
+        raise errors[0]
 
 
 def caches(store: Store) -> Check:
@@ -139,7 +208,7 @@ def caches(store: Store) -> Check:
         f"damaged, which only costs time: {names}. Delete: cerberus doctor --fix",
         fix=lambda: _delete_damaged(damaged),
         change=tuple(
-            f"{short(path)}: deleted. It only saves time, and is made again"
+            f"{one_line(short(path))}: deleted. It only saves time, and is made again"
             for path in damaged
         ),
     )
@@ -214,11 +283,11 @@ def old_functions(accounts: Sequence[Account]) -> list[Check]:
 
 
 def _sizes(name: str, paths: Sequence[Path], none: str, about: str) -> Check:
-    """A note on files that Cerberus leaves alone, by stat only."""
+    """A note on files that Cerberus leaves alone, by lstat only."""
     sizes = {}
     for path in paths:
         try:
-            sizes[path] = path.stat().st_size
+            sizes[path] = path.lstat().st_size
         except OSError:
             continue  # it went, or leads nowhere
     if not sizes:
@@ -230,9 +299,11 @@ def _sizes(name: str, paths: Sequence[Path], none: str, about: str) -> Check:
 
 def leftover_files(claude_homes: Sequence[Path]) -> list[Check]:
     home = Path.home()
-    folders = dict.fromkeys((home, home / ".claude", *claude_homes))
+    seen: dict[str, Path] = {}
+    for folder in (home, home / ".claude", *claude_homes):
+        seen.setdefault(os.path.realpath(folder), folder)
     copies = [
-        p for folder in folders for p in sorted(folder.glob(".claude.json.tmp.*"))
+        p for folder in seen.values() for p in sorted(folder.glob(".claude.json.tmp.*"))
     ]
     logs = sorted((home / ".claude").glob("*.log"))
     old = sorted(p for p in (home / ".config" / "claude").glob("*") if p.is_file())

@@ -5,6 +5,7 @@ a Claude account changes, or the account is removed, what its history names is
 kept with the label it had. Only later prompts count for the login after that.
 """
 
+import math
 import time
 from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass, replace
@@ -43,7 +44,12 @@ def to_json(use: PastUse) -> dict:
 
 
 def _is_time(value: object) -> bool:
-    return isinstance(value, int | float) and not isinstance(value, bool)
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
 
 
 def is_valid(raw: object) -> bool:
@@ -86,16 +92,19 @@ def labels_in(
     the folder that this one was copied from. A prompt that does not say when it
     was may be from either.
     """
+    relevant = [
+        use for use in uses if use.folder == folder and session_id in use.prompts
+    ]
     ended = [
         # Not after the login went, which a clock that was ahead would say.
-        min(use.until, use.prompts[session_id] or use.until)
-        for use in uses
-        if use.folder == folder
-        and session_id in use.prompts
-        and use.prompts[session_id] in (None, *times)
+        use.until
+        if use.prompts[session_id] is None
+        else min(use.until, use.prompts[session_id])
+        for use in relevant
+        if use.prompts[session_id] in (None, *times)
     ]
     if not ended:
-        return (label,)
+        return (label, Label.UNKNOWN) if relevant and None in times else (label,)
     later = any(when is not None and when > max(ended) for when in times)
     found = (label,) if later else ()
     return (*found, Label.UNKNOWN) if None in times else found
@@ -127,7 +136,8 @@ def _brought(use: PastUse, folder: str, history: History) -> PastUse:
     prompts = {
         session_id: last
         for session_id, last in use.prompts.items()
-        if last is not None and last in history.get(session_id, ())
+        if (last is None and session_id in history)
+        or (last is not None and last in history.get(session_id, ()))
     }
     return replace(use, folder=folder, prompts=prompts)
 

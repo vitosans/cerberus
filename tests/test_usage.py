@@ -1054,7 +1054,8 @@ def test_table_never_loses_the_tightest_limit(
     assert f" {100 - left}% used" in line
     # An extreme age may cost the window name its end.
     assert short in line or age > 7200
-    assert name[:7] in line and label.value[:4] in line
+    shown = "unla" if label is Label.UNKNOWN else label.value[:4]
+    assert name[:7] in line and shown in line
     if error or age > 300:
         assert "as of " in line
     assert error is None or "unknown" in line

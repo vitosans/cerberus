@@ -158,6 +158,10 @@ def sync_folder(folder: Path) -> None:
         os.close(handle)
 
 
+def _private_create(path: str, flags: int) -> int:
+    return os.open(path, flags | os.O_NOFOLLOW, 0o600)
+
+
 def copy_file(source: Path, target: Path, expected: Entry | None = None) -> str:
     """Copy to a new file, with times and mode, and give the hash of the source.
 
@@ -166,13 +170,13 @@ def copy_file(source: Path, target: Path, expected: Entry | None = None) -> str:
     digest = hashlib.sha256()
     with (
         open(source, "rb", opener=_no_follow) as reader,
-        open(target, "xb") as writer,
+        open(target, "xb", opener=_private_create) as writer,
     ):
         while chunk := reader.read(_CHUNK):
             digest.update(chunk)
             writer.write(chunk)
         writer.flush()
-        shutil.copystat(source, target)
+        shutil.copystat(source, target, follow_symlinks=False)
         os.fsync(writer.fileno())
     if expected is not None and look(source) != expected:
         raise MigrationError(f"{source} changed while it was copied")
@@ -218,7 +222,7 @@ def copy_tree(
             hashes[relative] = copy_file(old, new, entry)
     for relative in reversed(ordered):
         if tree[relative].kind is Kind.FOLDER:
-            times = inside(source, relative).stat()
+            times = inside(source, relative).lstat()
             folder = inside(target, relative)
             os.utime(folder, ns=(times.st_atime_ns, times.st_mtime_ns))
             sync_folder(folder)
@@ -233,6 +237,8 @@ def copy_path(
     link_target: Callable[[str], str] = _same_target,
 ) -> dict[str, str]:
     """copy_tree, for a single file too."""
+    if tree[""].kind is Kind.SPECIAL:
+        return {}
     if tree[""].kind is Kind.FILE:
         tick("Copying")
         return {"": copy_file(source, target, tree[""])}
@@ -274,6 +280,8 @@ def move(source: Path, target: Path) -> None:
 
 def make_folder(folder: Path) -> None:
     """Make a private folder and any above it that are missing."""
+    if folder.is_symlink():
+        raise MigrationError(f"{folder} is a link, not a real folder")
     if folder.is_dir():
         return
     make_folder(folder.parent)

@@ -23,7 +23,7 @@ from cerberus.labels import (
 )
 from cerberus.launch import Seen, find_program, login_key, read_login
 from cerberus.models import Account, Label, Tool
-from cerberus.output import one_line, say, warn
+from cerberus.output import one_line, safe_print, say, warn
 from cerberus.past_use import departs
 from cerberus.store import HistoryUnreadable, Store, check_name
 
@@ -81,7 +81,7 @@ def resolve_account(store: Store, name: str | None, cwd: Path) -> tuple[Account,
     """
     if name is not None:
         return find_account(store, name), "named"
-    accounts = store.accounts()
+    accounts, default = store.accounts_and_default()
     if pin := store.pin_for(cwd):
         folder, pinned = pin
         if pinned not in accounts:
@@ -90,7 +90,6 @@ def resolve_account(store: Store, name: str | None, cwd: Path) -> tuple[Account,
                 f"{replace_missing(pinned)}"
             )
         return accounts[pinned], f"pinned at {folder}"
-    default = store.default()
     if default is None:
         raise NoChoice(
             "No account is named, pinned or the default. Name one, or use: "
@@ -193,8 +192,7 @@ def _check_login(account: Account, store: Store) -> None:
     if account.identity == "":
         raise CommandError("The login cannot be read. Nothing was saved.")
     if account.identity is None:
-        if adapter_for(account.tool).slow_identity:
-            # Asked itself, the tool contradicts the sign-in that succeeded.
+        if adapter_for(account.tool).has_identity:
             raise CommandError(f"{account.tool} names no login. Nothing was saved.")
         return
     known = store.identity_label(account.tool, account.identity)
@@ -213,17 +211,21 @@ def _history(account: Account) -> History | None:
         return None
 
 
-def _confirm_past(account: Account, store: Store) -> None:
+def _lost_histories(account: Account, store: Store) -> list[str]:
+    if account.tool is not Tool.CLAUDE or not _history(account):
+        return []
+    claude = [a for a in store.accounts().values() if a.tool is Tool.CLAUDE]
+    return [a.name for a in claude if _history(a) is None]
+
+
+def _confirm_past(account: Account, store: Store) -> tuple[str, ...]:
     """Ask if its folder may be the one that another account lost.
 
-    Raises CommandError without a yes.
+    Returns the accounts agreed to, or raises CommandError without a yes.
     """
-    if account.tool is not Tool.CLAUDE:
-        return
-    claude = [a for a in store.accounts().values() if a.tool is Tool.CLAUDE]
-    lost = [a.name for a in claude if _history(a) is None]
-    if not lost or not _history(account):
-        return
+    lost = tuple(_lost_histories(account, store))
+    if not lost:
+        return ()
     lines = (
         f"The prompt history of {' and '.join(lost)} cannot be read.",
         (
@@ -234,6 +236,11 @@ def _confirm_past(account: Account, store: Store) -> None:
     )
     if not confirm(lines):
         raise CommandError("Nothing was saved.")
+    if read_login(account) != account.identity:
+        raise CommandError(
+            f"The login of {account.name} changed meanwhile. Nothing was saved."
+        )
+    return lost
 
 
 def _say_agy_reach(label: Label) -> None:
@@ -249,12 +256,16 @@ def add(args: argparse.Namespace, store: Store) -> int:
     _sign_in(adapter, account, make_home=args.home is not None)
     signed_in = replace(account, identity=read_login(account))
     _check_login(signed_in, store)
-    _confirm_past(signed_in, store)
+    agreed_lost = set(_confirm_past(signed_in, store))
 
     def check() -> None:
         """Again, as signing in can take minutes."""
         _check_new(signed_in, store)
         _check_login(signed_in, store)
+        if not set(_lost_histories(signed_in, store)) <= agreed_lost:
+            raise CommandError(
+                "Another account's prompt history became unreadable meanwhile: try again."
+            )
 
     pinned = store.folders_pinned_to(account.name)
     is_default = store.add_account(signed_in, check)
@@ -285,13 +296,13 @@ def _state(account: Account) -> str:
     if account.identity is None:
         return "not recorded"
     if identity is None:
-        return "login cannot be read"
+        return "not signed in"
     same = identity == account.identity
     return "signed in as recorded" if same else "different login"
 
 
 def show(args: argparse.Namespace, store: Store) -> int:
-    accounts, default = store.accounts(), store.default()
+    accounts, default = store.accounts_and_default()
     if not accounts:
         say(HOW_TO_ADD)
         return 0
@@ -303,13 +314,13 @@ def show(args: argparse.Namespace, store: Store) -> int:
     widths = [max(map(len, column)) for column in zip(*rows, strict=True)]
     for row in rows:
         cells = (c.ljust(w) for c, w in zip(row, widths, strict=True))
-        print("  ".join(cells).rstrip())
+        safe_print("  ".join(cells).rstrip())
     return 0
 
 
 def set_default(args: argparse.Namespace, store: Store) -> int:
     account = find_account(store, args.name)
-    store.set_default(account.name)
+    store.set_default(account.name, check=lambda: find_account(store, account.name))
     say(f"{account.name} is now the default account.")
     return 0
 
@@ -339,7 +350,14 @@ def _remove(account: Account, store: Store) -> bool:
         )
         if not confirm(lines):
             raise CommandError("Nothing was changed.") from error
-        store.remove_account(account.name, without_history=True)
+
+        def unchanged(current: Account) -> None:
+            if current != account:
+                raise CommandError(
+                    f"Account {account.name} changed meanwhile: try again."
+                )
+
+        store.remove_account(account.name, without_history=True, check=unchanged)
         return False
 
 
@@ -420,10 +438,13 @@ def _label_account(store: Store, name: str, label: Label) -> int:
     changed, now = [name], replace(account, identity=identity, label=label)
     if identity:
         changed = _relabel(store, account.tool, identity, label, account)
-    elif not _agrees_without_login(account, label):
-        raise CommandError("Nothing was changed.")
-    elif not store.replace_account(account, now):
-        raise CommandError(f"Account {name} changed meanwhile: try again.")
+    else:
+        if not _agrees_without_login(account, label):
+            raise CommandError("Nothing was changed.")
+        if account.tool is Tool.CLAUDE and read_login(account) is not None:
+            raise CommandError(f"The login of {name} changed meanwhile.")
+        if not store.replace_account(account, now):
+            raise CommandError(f"Account {name} changed meanwhile: try again.")
     say(f"Labelled {label}: {', '.join(changed)}.")
     if departs(account, now) and account.label is not label:
         _say_past(account.label)
@@ -467,10 +488,19 @@ def _label_identity(store: Store, value: str, label: Label) -> int:
     given = given.strip()
     if name not in list(Tool) or not given:
         raise CommandError("--identity needs TOOL:ID, such as claude:1234abcd", 2)
+    tool = Tool(name)
+    if not adapter_for(tool).has_identity:
+        raise CommandError(f"{tool} names no login, so --identity does not apply.", 2)
+    if any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in given):
+        raise CommandError("--identity cannot contain spaces or control characters.", 2)
     if len(given) < ID_SHOWN:
         raise CommandError(f"--identity needs at least {ID_SHOWN} characters of ID.", 2)
-    tool = Tool(name)
     identity, known = _full_identity(store, tool, given)
+    if not known and len(identity) <= ID_SHOWN:
+        raise CommandError(
+            f"No known {tool} login starts with {given}. Give its whole ID to label "
+            "a login not seen before."
+        )
     changed = _relabel(store, tool, identity, label)
     note = "" if known else " (not seen before)"
     say(f"Labelled {tool} login {identity[:ID_SHOWN]} as {label}{note}.")

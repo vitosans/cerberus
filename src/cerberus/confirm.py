@@ -38,11 +38,15 @@ def _say(text: str, stdout: TextIO, end: str = "\n") -> None:
 
 
 def _discard_typed_ahead(stdin: TextIO) -> None:
-    """Drop input typed before the question could be seen."""
+    """Drop input typed before the question could be seen.
+
+    Raises OSError or termios.error if a terminal does not let it, as an
+    answer could then be one that was typed to something else.
+    """
     try:
         fd = stdin.fileno()
-    except (AttributeError, OSError, ValueError):
-        return
+    except (AttributeError, ValueError):
+        return  # not a real terminal, so nothing is waiting in one
     if os.isatty(fd):
         termios.tcflush(fd, termios.TCIFLUSH)
 
@@ -63,7 +67,11 @@ def _ask(view: str | None, default: bool, stdin: TextIO, stdout: TextIO) -> bool
     while True:
         _discard_typed_ahead(stdin)
         _say(prompt, stdout, end="")
-        answer = stdin.readline().strip().lower()
+        raw = stdin.readline()
+        if raw == "":
+            _say("", stdout)
+            return default
+        answer = raw.strip().lower()
         if answer != "v" or view is None:
             return answer not in ("n", "no") if default else answer in ("y", "yes")
         _say(view, stdout)
@@ -102,6 +110,6 @@ def confirm(
         if cancel:
             raise
         return default
-    except UnicodeDecodeError:
+    except (UnicodeDecodeError, OSError, termios.error):
         _say("", stdout)
         return default

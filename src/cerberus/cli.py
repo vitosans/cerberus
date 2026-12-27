@@ -4,6 +4,7 @@ import argparse
 import json
 import math
 import os
+import shlex
 import shutil
 import sys
 import time
@@ -33,7 +34,7 @@ from cerberus.picker_command import can_draw, choose
 from cerberus.pins import pin_question, unpin_question
 from cerberus.sessions import SessionIndex
 from cerberus.store import Store, StoreError
-from cerberus.usage import gather, table
+from cerberus.usage import gather, table, unexpired
 from cerberus.usage_bars import EMPTY, FULL, LEAST_WIDTH, bars
 
 _FAILED = 1
@@ -83,8 +84,11 @@ def _name_older(
     index.save()
     if found is None:
         return
+    try:
+        resume = shlex.join(adapter_for(account.tool).resume_args(found.id))
+    except ValueError:
+        return
     age = age_text(max(0, time.time() - found.updated))
-    resume = " ".join(adapter_for(account.tool).resume_args(found.id))
     warn(
         f"An older session here is {label}, like the account, from {age} ago. To "
         f"open it: cerberus run {account.name} -- {resume}"
@@ -96,9 +100,10 @@ def _continue(args: argparse.Namespace, store: Store) -> int:
     chosen, _ = resolve_account(store, args.account, cwd)
     index = SessionIndex(store)
     try:
-        session, *older = index.list(chosen, cwd) or [None]
+        listed, own_paths = index.list_with_files(chosen, cwd)
+        session, *older = listed or [None]
         since = session.updated if session else 0
-        newer = index.latest_elsewhere(cwd, chosen, since)
+        newer = index.latest_elsewhere(cwd, chosen, since, own_paths=own_paths)
     except OSError as error:
         raise CommandError(
             f"cannot list the sessions of {chosen.name}: {error}"
@@ -170,6 +175,8 @@ def _usage(args: argparse.Namespace, store: Store) -> int:
         say(HOW_TO_ADD)
         return 0
     usages = gather(accounts.values(), store)
+    now = time.time()
+    usages = {name: unexpired(usage, now) for name, usage in usages.items()}
     accounts = _with_labels_now(accounts, store)
     if args.json:
         data = {n: _usage_json(a, usages[n]) for n, a in accounts.items()}
@@ -180,9 +187,9 @@ def _usage(args: argparse.Namespace, store: Store) -> int:
         width = shutil.get_terminal_size().columns
         if shows_bars(sys.stdout, width):
             color = not os.environ.get("NO_COLOR")
-            print(bars(accounts.values(), usages, time.time(), width, color))
+            print(bars(accounts.values(), usages, now, width, color))
         else:
-            print(table(accounts.values(), usages, time.time(), width))
+            print(table(accounts.values(), usages, now, width))
     return 0
 
 
@@ -199,21 +206,22 @@ def _show_pin(store: Store, cwd: Path) -> int:
     return 0
 
 
-def _agree(question: Callable[[], str | None]) -> None:
-    """Ask, if there is a question. Raises CommandError without a yes, or if it
-    would be another one by then."""
+def _agree(question: Callable[[], str | None]) -> Callable[[], None]:
+    """Ask, if there is a question. Returns a lock-time check that it still holds."""
     asked = question()
-    if asked is None:
-        return
-    if not confirm([asked]):
+    if asked is not None and not confirm([asked]):
         raise CommandError("Nothing was changed.")
-    if question() != asked:
-        raise CommandError("The pins or labels changed meanwhile: try again.")
+
+    def check() -> None:
+        if question() != asked:
+            raise CommandError("The pins or labels changed meanwhile: try again.")
+
+    return check
 
 
 def _clear_pin(store: Store, cwd: Path) -> int:
-    _agree(lambda: unpin_question(store, cwd))
-    removed = store.unpin(cwd)
+    check = _agree(lambda: unpin_question(store, cwd))
+    removed = store.unpin(cwd, check=check)
     say(f"Unpinned {cwd}." if removed else "This folder has no pin of its own.")
     if pin := store.pin_for(cwd):
         say(f"The pin at {pin[0]} to {pin[1]} still applies.")
@@ -227,8 +235,13 @@ def _pin(args: argparse.Namespace, store: Store) -> int:
     if args.account is None:
         return _show_pin(store, cwd)
     account = find_account(store, args.account)
-    _agree(lambda: pin_question(store, cwd, account.name))
-    store.pin(cwd, account.name)
+    agreed = _agree(lambda: pin_question(store, cwd, account.name))
+
+    def check() -> None:
+        find_account(store, account.name)
+        agreed()
+
+    store.pin(cwd, account.name, check=check)
     say(f"Pinned {cwd} to {account.name} ({label_now(account, store)}).")
     return 0
 
@@ -394,7 +407,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _WRONG_USAGE
         return args.handler(args, Store(Path.home()))
     except SystemExit as error:  # from argparse, for --help or wrong usage
-        return error.code
+        return error.code if isinstance(error.code, int) else (1 if error.code else 0)
     except KeyboardInterrupt:
         return _INTERRUPTED
     except CommandError as error:

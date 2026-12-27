@@ -3,7 +3,7 @@
 import math
 from collections.abc import Iterable
 
-from cerberus.models import Account, Usage, Window
+from cerberus.models import Account, Label, Usage, Window
 from cerberus.output import clean
 from cerberus.usage_table import (
     cut,
@@ -37,8 +37,10 @@ def _style(left: float) -> str:
 def bar(window: Window, color: bool) -> str:
     """It fills up. Full only if nothing is left, and empty only if all is."""
     used = percent_used(window)
-    full = max(math.floor(used / 100 * CELLS), 1 if used > 0 else 0)
-    style = _style(window.percent_left)
+    full = min(CELLS, max(math.floor(used / 100 * CELLS), 1 if used > 0 else 0))
+    if used < 100 and full == CELLS:
+        full = CELLS - 1
+    style = _style(100 - used)
     rest = EMPTY * (CELLS - full)
     return _paint(FULL * full, style, color) + _paint(rest, _DIM, color)
 
@@ -46,7 +48,7 @@ def bar(window: Window, color: bool) -> str:
 def _limit(window: Window, names: int, width: int, color: bool) -> str:
     name = pad(cut(clean(window.name), names), names)
     text = used_text(window).rjust(len("100% used"))
-    used = _paint(text, _style(window.percent_left), color)
+    used = _paint(text, _style(100 - percent_used(window)), color)
     reset = clean(reset_words(window))
     if not reset or names + _BESIDE_NAME + 2 + text_width(reset) > width:
         reset = ""
@@ -54,22 +56,30 @@ def _limit(window: Window, names: int, width: int, color: bool) -> str:
     return f"  {name}  {bar(window, color)}  {used}{end}"
 
 
+def _label_text(account: Account) -> str:
+    return "unlabelled" if account.label is Label.UNKNOWN else account.label.value
+
+
 def _heading(
     account: Account, notes: list[str], names: int, width: int, color: bool
 ) -> str:
     """Shortens the reason in the notes before the age of the numbers."""
     name = pad(cut(clean(account.name), names), names)
-    start = f"  {clean(account.label.value)}  "
+    start = f"  {clean(_label_text(account))}  "
     reason, *age = notes or [""]
     end = "".join(f" · {note}" for note in age)
     reason = cut(reason, width - names - text_width(start + end))
-    rest = cut(f"{start}{reason}{end}".rstrip(), width - names)
+    body = f"{reason}{end}" if reason else " · ".join(age)
+    rest = cut(f"{start}{body}".rstrip(), width - names)
     return _paint(name, _BOLD, color) + _paint(rest, _DIM, color)
 
 
 def tightest_first(usage: Usage) -> list[Window]:
     """The tightest first."""
-    return sorted(usage.windows, key=lambda window: window.percent_left)
+    return sorted(
+        usage.windows,
+        key=lambda window: 100 - percent_used(window),
+    )
 
 
 def bars(
@@ -84,7 +94,7 @@ def bars(
     found = [usages.get(a.name, Usage(error="not checked")) for a in accounts]
     names = [clean(window.name) for usage in found for window in usage.windows]
     longest = max(text_width(name) for name in [*names, "credits"])
-    limits = min(longest, width - _BESIDE_NAME)
+    limits = max(1, min(longest, width - _BESIDE_NAME))
     longest = max((text_width(clean(a.name)) for a in accounts), default=0)
     headings = min(longest, width // 3)
     lines = []
@@ -97,5 +107,6 @@ def bars(
         if usage.credits is not None:
             unlimited = usage.credits == math.inf
             amount = "unlimited" if unlimited else f"{usage.credits:.2f}"
-            lines.append(f"  {pad('credits', limits)}  {amount}")
+            label = pad(cut("credits", limits), limits)
+            lines.append(cut(f"  {label}  {amount}", width))
     return "\n".join(lines)

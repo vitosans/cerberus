@@ -46,7 +46,7 @@ class Plan:
 
     def sources(self, session: Session) -> list[Path]:
         """The transcript, its companion folder and all else with its ID."""
-        return self.parts[session.path]
+        return self.parts.get(session.path, [session.path])
 
     def size(self, session: Session) -> int:
         return sum(tree_size(self.trees[path]) for path in self.sources(session))
@@ -197,8 +197,8 @@ def _sort(
     untyped = _untyped(index, paths, listed, found)
     result, left = _Sorted(), 0
     for session in (*listed, *untyped):
-        evidence = set(index.evidence(session, personal))
-        own = set(index.own_evidence(session, personal))
+        own_ev, all_ev = index.evidence_parts(session, personal)
+        evidence, own = set(all_ev), set(own_ev)
         if own == evidence == {Label.WORK}:
             result.copy.append(session)
         elif Label.WORK in evidence and own == {Label.PERSONAL}:
@@ -301,12 +301,20 @@ def _plan_projects(
     check_links(personal, work, ("projects",))
     walked = walk(personal.home / "projects")
     sessions = _sort(index, personal, walked.transcripts, found)
-    _check_histories((personal, work), found)
+    all_claude = list(dict.fromkeys((personal, work, *index._claude_accounts())))
+    _check_histories(all_claude, found)
     _check_loose(index, personal, walked, found)
     index.save()
     _add_leftovers(walked, found)
     for session in sessions.all:
-        _add_session(session, walked.parts.get(session.path, ()), found)
+        parts = walked.parts.get(session.path, [session.path])
+        _add_session(session, parts, found)
+        walked.parts[session.path] = [
+            p
+            for p in parts
+            if p not in found.trees
+            or found.trees[p].get("", Entry(Kind.FILE)).kind is not Kind.SPECIAL
+        ]
     return sessions, walked, _memories(sessions.all, walked, found)
 
 
@@ -417,8 +425,14 @@ def refuse_if_changed(
         before = plan.trees[root]
         names = tree.keys() | before.keys()
         changed |= {root / n for n in names if tree.get(n) != before.get(n)}
-    if lists and plan.lists != personal_changes(personal.home, work.home):
-        changed.add(personal.home / "plugins" / "installed_plugins.json")
+    if lists:
+        now_lists = personal_changes(personal.home, work.home)
+        if plan.lists != now_lists:
+            before_by = {r.path: r for r in plan.lists}
+            after_by = {r.path: r for r in now_lists}
+            for reg_path in before_by.keys() | after_by.keys():
+                if before_by.get(reg_path) != after_by.get(reg_path):
+                    changed.add(Path(reg_path))
     if problems:
         raise MigrationError("; ".join(problems))
     if changed:

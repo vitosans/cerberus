@@ -272,7 +272,7 @@ def _replace_process(
     try:
         with _usual_signals():
             exec_(program, list(command.argv), env)
-    except OSError as error:
+    except (OSError, ValueError) as error:
         _report(f"cannot start {command.argv[0]}: {error}")
         return _CANNOT_EXEC
     return 0

@@ -154,6 +154,14 @@ def _remove_source(part: _Part) -> None:
 
 def _move_across(part: _Part, report: Report) -> None:
     """Copy to the archive's file system and check that. The source stays."""
+    tree = scan_all(part.source)
+    if not tree:
+        raise MigrationError(f"{part.source} disappeared before it could be moved")
+    if any(entry.kind is Kind.SPECIAL for entry in tree.values()):
+        raise MigrationError(
+            f"{short(part.source)} contains a special file that cannot be moved "
+            "across file systems"
+        )
     partial = partial_path(part.target)
     if kept := remove_or_keep(
         partial,
@@ -163,7 +171,7 @@ def _move_across(part: _Part, report: Report) -> None:
             f"Moved an unfinished copy, which is not like its original, to "
             f"{short(kept.folder)}"
         )
-    copy_path(part.source, partial, scan_all(part.source))
+    copy_path(part.source, partial, tree)
     if differences(partial, part.hashes):
         raise MigrationError(f"the copy of {part.source} is not like the original")
     move(partial, part.target)
@@ -172,6 +180,11 @@ def _move_across(part: _Part, report: Report) -> None:
 def _move(part: _Part, report: Report) -> None:
     found = os.path.lexists(part.source)
     if not os.path.lexists(part.target):
+        if found and differences(part.source, part.hashes):
+            raise MigrationError(
+                f"{short(part.source)} changed since it was checked, so it stays "
+                "where it is"
+            )
         make_folder(part.target.parent)
         try:
             move(part.source, part.target)
@@ -259,9 +272,11 @@ def archive(
         else:
             skipped.append(session.key)
     if ready:
+        refuse_while_claude_runs(*account_homes(manifest))
         _begin(manifest, ready, state_dir)
     for parts in ready.values():
         tick("Moving")
+        refuse_while_claude_runs(*account_homes(manifest))
         for part in parts:
             _move(part, report)
     return skipped

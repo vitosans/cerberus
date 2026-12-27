@@ -6,7 +6,7 @@ module, and error reasons are written here.
 
 import json
 import os
-import select
+import selectors
 import subprocess
 import time
 from collections import deque
@@ -38,6 +38,13 @@ class Answer:
     rate_limits: dict | None
 
 
+def _wait_readable(fd: int, timeout: float) -> bool:
+    """Wait until fd is readable or timeout expires, without select's FD cap."""
+    with selectors.DefaultSelector() as selector:
+        selector.register(fd, selectors.EVENT_READ)
+        return bool(selector.select(timeout))
+
+
 class _Conversation:
     """One request at a time, with a deadline and a size limit for all of them."""
 
@@ -49,8 +56,13 @@ class _Conversation:
         self._size = 0
 
     def send(self, message: dict) -> None:
+        data = memoryview(json.dumps(message).encode() + b"\n")
         try:
-            self._process.stdin.write(json.dumps(message).encode() + b"\n")
+            while data:
+                written = self._process.stdin.write(data)
+                if not written:
+                    raise ServerError("codex ended without an answer")
+                data = data[written:]
         except OSError:
             raise ServerError("codex ended without an answer") from None
 
@@ -65,7 +77,7 @@ class _Conversation:
             # A message with a method is Codex's own, whatever its id.
             if type(found) is int and found == number and "method" not in message:
                 break
-        if "error" in message:
+        if message.get("error") is not None:
             raise ServerError("codex reported an error")
         result = message.get("result")
         if not isinstance(result, dict):
@@ -79,11 +91,14 @@ class _Conversation:
         return self._lines.popleft()
 
     def _read(self) -> bytes:
-        output = self._process.stdout.fileno()
-        left = self._deadline - time.monotonic()
-        if left <= 0 or not select.select([output], [], [], left)[0]:
-            raise ServerError("timed out")
-        chunk = os.read(output, _CHUNK)
+        try:
+            output = self._process.stdout.fileno()
+            left = self._deadline - time.monotonic()
+            if left <= 0 or not _wait_readable(output, left):
+                raise ServerError("timed out")
+            chunk = os.read(output, _CHUNK)
+        except (OSError, ValueError):
+            raise ServerError("codex ended without an answer") from None
         if not chunk:
             raise ServerError("codex ended without an answer")
         self._size += len(chunk)
@@ -99,12 +114,15 @@ def _end(process: subprocess.Popen) -> None:
     free its number, and then its group could no longer be killed safely.
     """
     try:
-        process.stdin.close()
-        output = process.stdout.fileno()
-        deadline = time.monotonic() + _CLOSE_WAIT
-        while (left := deadline - time.monotonic()) > 0:
-            if select.select([output], [], [], left)[0] and not os.read(output, _CHUNK):
-                break
+        try:
+            process.stdin.close()
+            output = process.stdout.fileno()
+            deadline = time.monotonic() + _CLOSE_WAIT
+            while (left := deadline - time.monotonic()) > 0:
+                if _wait_readable(output, left) and not os.read(output, _CHUNK):
+                    break
+        except (OSError, ValueError):
+            pass
     finally:
         signal_group(process)
 

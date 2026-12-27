@@ -56,9 +56,13 @@ def _usage_from_json(raw: dict) -> Usage:
         if window.resets_at is not None and number(window.resets_at) is None:
             raise ValueError("not a reset time")
     credits, measured_at = raw["credits"], number(raw["measured_at"])
-    unlimited = credits == math.inf
+    unlimited = credits == math.inf or credits == "unlimited"
+    if unlimited:
+        credits = math.inf
     if measured_at is None or not (
-        credits is None or unlimited or number(credits) is not None
+        credits is None
+        or unlimited
+        or ((val := number(credits)) is not None and val >= 0)
     ):
         raise ValueError("not a cached result")
     return Usage(windows, credits, measured_at)
@@ -94,11 +98,12 @@ def _match(entry: object, account: Account, identity: str | None) -> Usage | Non
 
 def _entry(account: Account, identity: str | None, usage: Usage) -> dict:
     windows = [list(asdict(window).values()) for window in usage.windows]
+    credits = "unlimited" if usage.credits == math.inf else usage.credits
     return {
         "tool": account.tool.value,
         "home": str(account.home),
         "identity": identity,
-        "usage": {**asdict(usage), "windows": windows},
+        "usage": {**asdict(usage), "windows": windows, "credits": credits},
     }
 
 
@@ -210,19 +215,32 @@ def _ask_all(
     deadline: float,
     children: Children,
     answered: Callable[[Account, _Reading], None],
-) -> None:
-    """Ask at the same time, and kill whatever misses the deadline."""
+) -> bool:
+    """Ask at the same time, and kill whatever misses the deadline.
+
+    Returns True if cancelled externally before finishing.
+    """
+    if not pending:
+        return children.killed
+    left = deadline - time.monotonic()
+    if left <= 0 or children.killed:
+        cancelled = children.killed
+        for account in pending:
+            answered(account, _failed(account, "timed out"))
+        return cancelled
+    cancelled = False
     with killed_on_signals(children):
         try:
-            left = max(0, deadline - time.monotonic())
             waiting = {_start(each, left, children): each for each in pending}
             for future in _finished(list(waiting), deadline, children):
                 answered(waiting.pop(future), future.result())
+            cancelled = children.killed
         finally:
             # Also on an interrupt. Those that finished have no child left.
             children.kill_all()
     for account in waiting.values():
         answered(account, _failed(account, "timed out"))
+    return cancelled
 
 
 def unexpired(usage: Usage, now: float) -> Usage:
@@ -235,7 +253,7 @@ def unexpired(usage: Usage, now: float) -> Usage:
     if len(windows) == len(usage.windows):
         return usage
     if not windows and usage.credits is None:
-        return Usage(error="limits have reset since the last reading")
+        return Usage(error=usage.error or "limits have reset since the last reading")
     return replace(usage, windows=windows)
 
 
@@ -254,9 +272,7 @@ def _fallback(
         dated = tuple(w for w in known.windows if w.resets_at is not None)
         known = replace(known, windows=() if agy else dated)
     kept = unexpired(known, now)
-    if kept.error is not None:
-        return kept
-    if not kept.windows and kept.credits is None:
+    if kept.error is not None or (not kept.windows and kept.credits is None):
         return failed
     return replace(kept, error=failed.error)
 
@@ -310,6 +326,7 @@ def gather(
             settle(account, known)
         else:
             pending.append(account)
-    _ask_all(pending, deadline, children or Children(), answered)
-    _save(store, fresh)
+    cancelled = _ask_all(pending, deadline, children or Children(), answered)
+    if not cancelled:
+        _save(store, fresh)
     return results

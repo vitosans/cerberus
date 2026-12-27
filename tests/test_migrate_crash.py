@@ -347,6 +347,26 @@ def test_a_stopped_undo_that_is_declined_is_as_if_never_begun(world, monkeypatch
     assert load(world.state).undo is None
 
 
+def test_a_stopped_undo_of_a_half_done_separation_blocks_nothing(world, monkeypatch):
+    interrupted_between_renames(world, monkeypatch, moves=2)  # the history only
+
+    def fail(*args):
+        raise OSError(errno.EIO, "stopped")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(migrate_undo, "move", fail)
+        with pytest.raises(OSError, match="stopped"):
+            undo(world.state)
+    world.put(world.work_projects / "-new/n1.jsonl", "new work")
+
+    with pytest.raises(MigrationError, match="n1.jsonl"):
+        undo(world.state)
+    migrate.finish(world.state)
+
+    assert_separate(world)
+    assert (world.work_projects / "-new/n1.jsonl").read_text() == "new work"
+
+
 def split_file_systems(monkeypatch, world):
     real = os.rename
 

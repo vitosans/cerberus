@@ -2,6 +2,7 @@
 
 import fcntl
 import json
+import math
 import os
 import re
 from collections.abc import Iterator, Sequence
@@ -154,7 +155,11 @@ def _copied(raw: dict, hashes: dict[str, str]) -> Copied:
     _require(_is_plain(session.id) and _is_plain(session.project))
     _require(isinstance(session.asked, bool) and isinstance(session.title, str))
     _require(isinstance(session.from_work, bool))
-    _require(isinstance(session.updated, int | float))
+    _require(
+        not isinstance(session.updated, bool)
+        and isinstance(session.updated, int | float)
+        and math.isfinite(session.updated)
+    )
     _require(session.content in [label.value for label in Label])
     _require(all(map(_is_plain, session.names)))
     _require(session.names[:1] == (f"{session.id}.jsonl",))
@@ -182,10 +187,16 @@ def _check_progress(data: dict) -> None:
     done, pending, lists = data["done"], data["pending"], data["lists"]
     _require(isinstance(done, list) and isinstance(pending, list))
     items = [*done, *pending]
+    _require(bool(items))
     _require(all(item in ITEMS for item in items) and len(set(items)) == len(items))
     _require(data["state"] in _STATES and lists in _LISTS)
     _require((data["state"] == "staged") == bool(pending or lists == "pending"))
     _require(lists == "no" or "plugins" in items)
+    _require(
+        isinstance(data["to_log"], list)
+        and isinstance(data["to_consent"], list)
+        and isinstance(data["archiving"], list)
+    )
     begun = bool(data["archiving"])
     _require(begun or data["state"] != "archived")
     _require(not begun or ("projects" in done and data["state"] != "done"))
@@ -198,7 +209,11 @@ def _check_progress(data: dict) -> None:
 
 def _from_json(data: dict) -> Manifest:
     """Raises KeyError, TypeError or ValueError for anything unexpected."""
-    _require(isinstance(data, dict) and data["version"] == _VERSION)
+    _require(
+        isinstance(data, dict)
+        and type(data.get("version")) is int
+        and data["version"] == _VERSION
+    )
     _check_progress(data)
     items = (*data["done"], *data["pending"])
     hashes, personal = data["hashes"], _folder(data["personal"])

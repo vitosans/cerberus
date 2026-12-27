@@ -127,7 +127,9 @@ def refuse_foreign(state_dir: Path, work: Path) -> None:
         )
 
 
-def _is_staged_list(path: Path, name: str, source: Path, own: Path, known: str) -> bool:
+def _is_staged_list(
+    path: Path, name: str, source: Path, own: Path, roots: tuple[str, ...], known: str
+) -> bool:
     """Whether it is a plugin list that Cerberus made from the one in source.
 
     known is the hash that the manifest has for the list, if any.
@@ -144,7 +146,7 @@ def _is_staged_list(path: Path, name: str, source: Path, own: Path, known: str) 
         value = hash_file(path)
         if name == registry and value == known:
             return True
-        found = rewritten(original, personal_roots(source.parent), own, copy=source)
+        found = rewritten(original, roots, own, copy=source)
         return found is not None and value == hash_bytes(found.new)
     return False
 
@@ -171,7 +173,9 @@ def _spare(item: str, personal: Path, work: Path, recorded: dict[str, str]) -> S
                 return other.kind is Kind.LINK and entry.target == retargeted
             if entry.kind is not Kind.FILE:
                 return False
-            return _is_staged_list(path, name, source, own, recorded.get(name, ""))
+            return _is_staged_list(
+                path, name, source, own, roots, recorded.get(name, "")
+            )
         except (MigrationError, OSError):
             return False  # not sure, so it is not one
 
@@ -261,4 +265,6 @@ def forget_unfinished(
     if base is not None and base != manifest:
         save(base, state_dir)
     elif base is None and manifest is not None:
-        os.unlink(manifest_path(state_dir))
+        path = manifest_path(state_dir)
+        os.unlink(path)
+        sync_folder(path.parent)

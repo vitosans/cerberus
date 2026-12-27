@@ -56,6 +56,12 @@ def _unrecognised(path: Path, entry: Entry, found: Walk) -> None:
         found.others.append(path)
 
 
+def _matches_id(name: str, session_id: str) -> bool:
+    return name == session_id or name.startswith(
+        (f"{session_id}.", f"{session_id}-", f"{session_id}_")
+    )
+
+
 def _add_other(
     path: Path, entry: Entry, transcripts: dict[str, Path], found: Walk
 ) -> None:
@@ -66,7 +72,7 @@ def _add_other(
             _search(path, found)
         return
     # The longest, as one session's ID can start like another's.
-    owners = [found_id for found_id in transcripts if path.name.startswith(found_id)]
+    owners = [found_id for found_id in transcripts if _matches_id(path.name, found_id)]
     owner = max(owners, key=len, default="")
     if owner and not _is_broken(path, entry):
         found.parts[transcripts[owner]].append(path)
@@ -79,7 +85,10 @@ def _walk_project(project: Path, found: Walk) -> None:
     for name in sorted(os.listdir(project)):
         path = project / name
         entry = found.seen[path] = look(path)
-        if name.endswith(_TRANSCRIPT) and not _is_broken(path, entry):
+        is_transcript = entry.kind in (Kind.FILE, Kind.LINK) and not _is_broken(
+            path, entry
+        )
+        if name.endswith(_TRANSCRIPT) and is_transcript:
             transcripts[path.stem] = path
             found.transcripts.append(path)
             found.parts[path] = [path]

@@ -75,6 +75,7 @@ class FakeAdapter:
     binary = "claude"
     scrub = ("ANTHROPIC_API_KEY", "CLAUDE_CONFIG_DIR")
     slow_identity = False
+    has_identity = True
 
     def __init__(self, identities=None):
         self.identities = {} if identities is None else identities

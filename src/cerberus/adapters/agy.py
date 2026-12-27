@@ -23,6 +23,7 @@ from cerberus.adapters.base import (
     Part,
     Transcript,
     build_env,
+    check_session_id,
     folder_entries,
     only_untyped,
     parse_record,
@@ -98,8 +99,12 @@ def _copy_unchanged(files: list[Path], folder: Path) -> bool:
 def remove_stale_copies() -> None:
     """Those of a Cerberus that was killed while it read one."""
     limit = time.time() - _COPY_STALE
-    with suppress(OSError):  # such as one that another Cerberus removes now
-        for entry in folder_entries(state_folder()):
+    try:
+        entries = folder_entries(state_folder())
+    except OSError:
+        return
+    for entry in entries:
+        with suppress(OSError):  # such as one that another Cerberus removes now
             if (
                 entry.name.startswith(_COPY_PREFIX)
                 and entry.is_dir(follow_symlinks=False)
@@ -219,12 +224,12 @@ def _typed(content: object) -> str | None:
     return wrapped[1] if wrapped else content
 
 
-def _items(holder: object, key: str) -> list[dict]:
-    """The objects in holder[key], if there are any."""
+def _list_of_dicts(holder: object, key: str) -> list[dict] | None:
+    """The objects in holder[key], or None if malformed."""
     found = holder.get(key) if isinstance(holder, dict) else None
-    if not isinstance(found, list):
-        return []
-    return [item for item in found if isinstance(item, dict)]
+    if not isinstance(found, list) or not all(isinstance(i, dict) for i in found):
+        return None
+    return found
 
 
 def _window(group: object, bucket: dict) -> Window | None:
@@ -238,15 +243,26 @@ def _window(group: object, bucket: dict) -> Window | None:
 
 
 def parse_agy(payload: dict) -> tuple[Window, ...]:
-    """The limits in what `agy usage --json` printed."""
+    """The limits in what `agy usage --json` printed.
+
+    One unreadable group or bucket spoils the answer, as it could be the tightest.
+    """
     command = payload.get("command")
     data = command.get("data") if isinstance(command, dict) else None
-    windows = (
-        _window(group.get("name"), bucket)
-        for group in _items(data, "groups")
-        for bucket in _items(group, "buckets")
-    )
-    return tuple(window for window in windows if window)
+    groups = _list_of_dicts(data, "groups")
+    if groups is None:
+        return ()
+    windows = []
+    for group in groups:
+        buckets = _list_of_dicts(group, "buckets")
+        if buckets is None:
+            return ()
+        for bucket in buckets:
+            window = _window(group.get("name"), bucket)
+            if window is None:
+                return ()
+            windows.append(window)
+    return tuple(windows)
 
 
 def _part(record: dict) -> Part | None:
@@ -269,6 +285,7 @@ class AgyAdapter:
     tool = Tool.AGY
     binary = "agy"
     slow_identity = False
+    has_identity = False
     scrub = ("GEMINI_API_KEY", "GOOGLE_API_KEY")
 
     def env(self, account: Account) -> dict[str, str]:
@@ -284,7 +301,7 @@ class AgyAdapter:
         return ("login",)
 
     def resume_args(self, session_id: str) -> tuple[str, ...]:
-        return ("--conversation", session_id)
+        return ("--conversation", check_session_id(session_id))
 
     def conversations(
         self, account: Account, cwd: Path | None
@@ -296,6 +313,8 @@ class AgyAdapter:
         """
         folder_entries(account.home / "brain")
         wanted = None if cwd is None else resolved(cwd)
+        if cwd is not None and wanted is None:
+            return {}
         return {
             _transcript(account.home, row.id): row
             for row in _conversations(account.home)

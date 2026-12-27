@@ -44,6 +44,7 @@ class Action(Enum):
     PIN = auto()
     PIN_AGREED = auto()  # after a question about it
     DEFAULT = auto()
+    DEFAULT_AGREED = auto()  # after a question about it
     QUIT = auto()
 
 
@@ -64,6 +65,7 @@ class State:
     message: str = ""
     folder: str = ""
     asking: bool = False  # whether the message is a question that y agrees to
+    asking_action: Action = Action.PIN_AGREED
 
 
 _MOVES = {"up": -1, "k": -1, "down": 1, "j": 1}
@@ -78,7 +80,7 @@ _ACTIONS = {
 def on_key(state: State, key: str) -> tuple[State, Action | None]:
     if state.asking:
         if key == "y":
-            return replace(state, asking=False), Action.PIN_AGREED
+            return replace(state, asking=False), state.asking_action
         return replace(state, asking=False, message="Nothing was changed."), None
     if key in ("q", "escape"):
         return state, Action.QUIT
@@ -159,8 +161,10 @@ def _with_bars(
     return lines
 
 
-def _row_lines(rows: Sequence[Row], now: float, width: int) -> list[str]:
-    """One line per account, with the markers under each other."""
+def _row_lines(
+    rows: Sequence[Row], now: float, width: int, *, allow_bars: bool = True
+) -> tuple[list[str], bool]:
+    """One line per account, with the markers under each other, and whether bars drew."""
     labels = [
         "unlabelled" if row.label is Label.UNKNOWN else row.label.value for row in rows
     ]
@@ -170,19 +174,21 @@ def _row_lines(rows: Sequence[Row], now: float, width: int) -> list[str]:
     markers = [_marker(row, width) for row in rows]
     rooms = [width - text_width(_GAP + m) if m else width for m in markers]
     bodies = None
-    if width >= _BARS_FROM and any(map(_tightest, usages)):
+    if allow_bars and width >= _BARS_FROM and any(map(_tightest, usages)):
         bodies = _with_bars(cells, usages, now, rooms)
+    has_bars = bodies is not None
     bodies = bodies or _bodies(cells, usages, now, rooms)
     widest = max(map(text_width, bodies), default=0)
-    return [
+    lines = [
         pad(body, min(widest, room)) + _GAP + marker if marker else body
         for body, marker, room in zip(bodies, markers, rooms, strict=True)
     ]
+    return lines, has_bars
 
 
-def _paint(line: str, usage: Usage | None, selected: bool) -> str:
-    """The bar, if there is one, in its own color."""
-    window = _tightest(usage)
+def _paint(line: str, usage: Usage | None, selected: bool, has_bars: bool) -> str:
+    """The bar, if one was drawn, in its own color."""
+    window = _tightest(usage) if has_bars else None
     parts = line.partition(bar(window, color=False)) if window else (line, "", "")
     before, found, after = parts
     if selected:
@@ -204,6 +210,9 @@ def _around(state: State, height: int) -> tuple[list[str], list[str]]:
     for above, below in choices:
         if height - len(above) - len(below) >= fewest:
             return above, below
+    # A confirmation question must never be hidden while waiting for y.
+    if state.asking and message and height >= 1:
+        return [], message
     return [], []
 
 
@@ -214,19 +223,22 @@ def render(
     height: int | None = None,
     now: float = 0,
     color: bool = False,
+    allow_bars: bool = True,
 ) -> list[str]:
     """The lines to show, scrolled to the selected row if height is too low."""
     if height is None:
         height = len(state.rows) + _MOST_AROUND
     above, below = _around(state, height)
-    room = height - len(above) - len(below)
+    room = max(0, height - len(above) - len(below))
     first = max(0, min(state.selected - room // 2, len(state.rows) - room))
     lines, usages = [], _limits(state.rows, now)
-    row_lines = _row_lines(state.rows, now, max(1, width - len(_POINTER)))
+    row_lines, has_bars = _row_lines(
+        state.rows, now, max(1, width - len(_POINTER)), allow_bars=allow_bars
+    )
     for index, line in list(enumerate(row_lines))[first : first + room]:
         selected = index == state.selected
         line = cut((_POINTER if selected else _NO_POINTER) + line, width).rstrip()
-        lines.append(_paint(line, usages[index], selected) if color else line)
+        lines.append(_paint(line, usages[index], selected, has_bars) if color else line)
     return [
         *(cut(line, width) for line in above),
         *lines,
@@ -300,12 +312,20 @@ def _choose(
     change: Callable[[State, Action], State],
     tty: Terminal,
     color: bool,
+    allow_bars: bool,
 ) -> tuple[Action, str] | None:
     while not tty.ended:
         width, height = tty.size()
         # The last column stays empty, as writing there can wrap.
         width = max(1, width - 1)
-        lines = render(state, width, height=height, now=time.time(), color=color)
+        lines = render(
+            state,
+            width,
+            height=height,
+            now=time.time(),
+            color=color,
+            allow_bars=allow_bars,
+        )
         tty.draw(lines)
         refresh.start_once()
         keys = tty.keys(_REDRAW_EVERY)
@@ -321,6 +341,7 @@ def _choose(
             if action is not None:
                 state = change(state, action)
             if state.asking:
+                tty.discard_input()
                 break  # what was typed before the question is no answer to it
     return None
 
@@ -332,6 +353,7 @@ def pick(
     tty: Terminal,
     *,
     color: bool = True,
+    allow_bars: bool = True,
 ) -> tuple[Action, str] | None:
     """START or CONTINUE and an account's name, or None to quit.
 
@@ -343,7 +365,7 @@ def pick(
     try:
         with tty.opened():
             try:
-                return _choose(state, asking, change, tty, color)
+                return _choose(state, asking, change, tty, color, allow_bars)
             finally:
                 asking.stop()
     except TerminalGone:

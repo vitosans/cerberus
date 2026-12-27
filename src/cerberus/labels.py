@@ -9,6 +9,7 @@ import shlex
 
 from cerberus.adapters import adapter_for
 from cerberus.models import Account, Label, Tool
+from cerberus.output import one_line
 from cerberus.past_use import count_other
 from cerberus.policy import account_label
 from cerberus.store import Store
@@ -55,19 +56,27 @@ def _what_is_known(known: Label, users: list[str]) -> str:
     return f"{text}. "
 
 
-def _before_adding(account: Account, known: Label, users: list[str]) -> str:
+def _before_adding(
+    account: Account, identity: str, known: Label, users: list[str]
+) -> str:
     """For an account that is not saved, so that no command can name it."""
     parts = ["cerberus", "account", "add", account.name, "--tool", account.tool]
-    parts += ["--label", known, "--home", str(account.home)]
+    chosen = "LABEL" if known is Label.UNKNOWN else known
+    parts += ["--label", chosen, "--home", str(account.home)]
     if account.extra_args:
         parts += ["--", *account.extra_args]
-    login = shlex.quote(f"{account.tool}:{account.identity[:ID_SHOWN]}")
+    shown = one_line(identity[:ID_SHOWN])
+    login = shlex.quote(f"{account.tool}:{shown}")
     reach = f" That changes {' and '.join(users)} too." if users else ""
+    as_label = (
+        f"add it (with work or personal for LABEL): {shlex.join(parts)}"
+        if known is Label.UNKNOWN
+        else f"add it as {known}: {shlex.join(parts)}"
+    )
     return (
         f"{_what_is_known(known, users)}If another login belongs in that folder, sign "
-        f"out there first. If this is the right one, add it as {known}: "
-        f"{shlex.join(parts)}. Only if its label is wrong: cerberus account label "
-        f"--identity {login} {LABEL_TO_CHOOSE}.{reach}"
+        f"out there first. If this is the right one, {as_label}. Only if its label is "
+        f"wrong: cerberus account label --identity {login} {LABEL_TO_CHOOSE}.{reach}"
     )
 
 
@@ -86,7 +95,7 @@ def label_advice(account: Account, identity: str | None, store: Store) -> str:
     users = [a.name for a in _users(store, account.tool, identity)]
     others = [name for name in users if name != account.name]
     if account.name not in store.accounts():
-        return _before_adding(account, known, others)
+        return _before_adding(account, identity, known, others)
     first = account.identity is None and known is Label.UNKNOWN
     recorded = identity == account.identity and known in (Label.UNKNOWN, account.label)
     if (first or recorded) and not others:
@@ -113,7 +122,7 @@ def label_changes(
     own = account is not None and account.label is not label
     lines = []
     if known not in (Label.UNKNOWN, label):
-        lines.append(f"login {identity[:ID_SHOWN]}: {known} becomes {label}")
+        lines.append(f"login {one_line(identity[:ID_SHOWN])}: {known} becomes {label}")
     lines += [
         f"account {user.name}: {user.label} becomes {label}"
         for user in _users(store, tool, identity)
@@ -125,7 +134,6 @@ def label_changes(
             f"{count} past session{'' if count == 1 else 's'}: {found} becomes {label}"
             for found, count in past.items()
         ]
-    same = own and account.identity == identity and account.label is not Label.UNKNOWN
-    if own and (lines or same):
+    if own and (lines or account.label is not Label.UNKNOWN):
         lines.append(f"account {name}: {account.label} becomes {label}")
     return tuple(lines)

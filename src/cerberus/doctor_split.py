@@ -3,6 +3,7 @@
 It goes by the migration's own record and rules, and by what is there now.
 """
 
+import json
 import os
 import re
 import shlex
@@ -52,7 +53,7 @@ def _new_folder(link: Path) -> Path:
 def _finishing(link: Path) -> str:
     """The last step of _replacing. Harmless once it is done."""
     old, new = shlex.quote(str(link)), shlex.quote(str(_new_folder(link)))
-    return f"if test ! -e {old}; then mv {new} {old}; fi"
+    return f"if test ! -e {old} && test ! -L {old}; then mv {new} {old}; fi"
 
 
 def _replacing(link: Path, kept: Path, prepare: list[str]) -> str:
@@ -85,23 +86,30 @@ def _as_undoable(manifest: Manifest, item: str) -> list[str]:
     return commands
 
 
+def _json_prefix(folder: Path | str) -> str:
+    """The JSON-encoded path prefix including its opening quote and trailing slash."""
+    return json.dumps(f"{folder}/", ensure_ascii=False)[:-1]
+
+
 def _renaming(personal: Path, link: Path) -> list[str]:
     """What makes the copied plugin lists name the work folder, if they need it,
     before the copy is put there.
 
     The lists as they were stay beside them. Everything they name was copied.
     """
+    if "\n" in str(link):
+        return []
     names = [n for n in REGISTRIES if (personal / "plugins" / n).is_file()]
     try:
         content = [(personal / "plugins" / n).read_bytes() for n in names]
     except OSError:
         return []  # which the check of the plugin lists reports
     text = b"".join(content).decode("utf-8", "replace")
-    old = [f'"{root}/' for root in personal_roots(personal)]
+    old = [_json_prefix(root) for root in personal_roots(personal) if "\n" not in root]
     old = [start for start in old if start in text]
     if not old:
         return []
-    new = re.sub(r"([\\&#])", r"\\\1", f'"{link}/')
+    new = re.sub(r"([\\&#])", r"\\\1", _json_prefix(link))
     scripts = [re.sub(r"([\\.*^$#\[\]])", r"\\\1", start) for start in old]
     edits = " ".join(f"-e {shlex.quote(f's#{each}#{new}#g')}" for each in scripts)
     files = " ".join(shlex.quote(str(_new_folder(link) / name)) for name in names)

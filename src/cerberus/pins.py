@@ -3,42 +3,50 @@
 from pathlib import Path
 
 from cerberus.labels import label_now
-from cerberus.models import Label
+from cerberus.models import Account, Label
+from cerberus.output import one_line
 from cerberus.store import Store
 
 
-def _named(name: str, store: Store) -> tuple[str, Label]:
+def _named(name: str, accounts: dict[str, Account], store: Store) -> tuple[str, Label]:
     """The account in words, with the label of who is signed in."""
-    account = store.accounts().get(name)
+    safe = one_line(name)
+    account = accounts.get(name)
     if account is None:
-        return f"{name} (no such account)", Label.UNKNOWN
+        return f"{safe} (no such account)", Label.UNKNOWN
     label = label_now(account, store)
-    return f"{name} ({label})", label
+    return f"{safe} ({label})", label
 
 
-def _is_alike(one: str, other: str, store: Store) -> bool:
+def _is_alike(one: str, other: str, first: Label, second: Label) -> bool:
     """Whether work and personal stay as they are if one replaces the other."""
-    label = _named(one, store)[1]
-    known = label is not Label.UNKNOWN
-    return one == other or (known and label is _named(other, store)[1])
+    return one == other or (first is not Label.UNKNOWN and first is second)
 
 
 def pin_question(store: Store, folder: Path, name: str) -> str | None:
     """Of pinning the folder to this account. None if there is nothing to ask."""
     found = store.pin_for(folder)
-    if found is None or _is_alike(found[1], name, store):
+    if found is None:
         return None
-    now, new = _named(found[1], store)[0], _named(name, store)[0]
-    return f"Pinned to {now}. Pin to {new} instead?"
+    accounts = store.accounts()
+    now_text, now_label = _named(found[1], accounts, store)
+    new_text, new_label = _named(name, accounts, store)
+    if _is_alike(found[1], name, now_label, new_label):
+        return None
+    return f"Pinned to {now_text}. Pin to {new_text} instead?"
 
 
-def _next(store: Store, above: tuple[Path, str] | None) -> str:
+def _next(
+    accounts: dict[str, Account],
+    default: str | None,
+    store: Store,
+    above: tuple[Path, str] | None,
+) -> str:
     if above:
-        return f"{_named(above[1], store)[0]}, pinned at {above[0]}"
-    default = store.default()
+        return f"{_named(above[1], accounts, store)[0]}, pinned at {one_line(above[0])}"
     if default is None:
         return "no account, as there is no default"
-    return f"the default account {_named(default, store)[0]}"
+    return f"the default account {_named(default, accounts, store)[0]}"
 
 
 def unpin_question(store: Store, folder: Path) -> str | None:
@@ -48,7 +56,12 @@ def unpin_question(store: Store, folder: Path) -> str | None:
     if found is None or found[0] != here:
         return None
     above = store.pin_for(here.parent) if here.parent != here else None
-    if above and _is_alike(found[1], above[1], store):
-        return None
-    now = _named(found[1], store)[0]
-    return f"Unpin from {now}? Next here: {_next(store, above)}."
+    accounts, default = store.accounts_and_default()
+    now_text, now_label = _named(found[1], accounts, store)
+    if above:
+        _, above_label = _named(above[1], accounts, store)
+        if _is_alike(found[1], above[1], now_label, above_label):
+            return None
+    return (
+        f"Unpin from {now_text}? Next here: {_next(accounts, default, store, above)}."
+    )

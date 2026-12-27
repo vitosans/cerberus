@@ -117,6 +117,7 @@ def test_labelling_a_new_login_leaves_past_sessions_as_they_were(claude, label, 
     claude.session("owned", LOGINS[label])
     claude.session("ownerless")
     sign_in(claude.folder, "nnnnnnnn-new")
+    claude.answer = True
 
     assert claude.command("label", "claude", OTHER[label]) == 0
 
@@ -125,9 +126,10 @@ def test_labelling_a_new_login_leaves_past_sessions_as_they_were(claude, label, 
     # Nobody knows when exactly the login changed.
     unsure = Label.WORK if label is Label.WORK else Label.UNKNOWN
     assert claude.label("ownerless") is unsure
-    assert claude.questions == []
+    assert len(claude.questions) == 1
+    claude.answer = False
     assert main(["continue", "claude"]) == 1
-    assert len(claude.questions) == 1 and claude.starts == []
+    assert len(claude.questions) == 2 and claude.starts == []
 
 
 @BOTH
@@ -136,6 +138,7 @@ def test_a_prompt_after_the_switch_counts_for_the_new_login_too(claude, label):
     claude.session("both", LOGINS[label])
     claude.session("before", LOGINS[label])
     sign_in(claude.folder, "nnnnnnnn-new")
+    claude.answer = True
     claude.command("label", "claude", OTHER[label])
 
     claude.prompt("both")
@@ -151,6 +154,7 @@ def test_a_clock_that_was_ahead_does_not_hide_a_prompt_after_the_switch(claude):
     ahead = time.time() + 3600
     claude.session("past", LOGINS[Label.PERSONAL], when=ahead)
     sign_in(claude.folder, LOGINS[Label.WORK])
+    claude.answer = True
     claude.command("label", "claude", Label.WORK)
 
     claude.prompt("past")
@@ -162,6 +166,7 @@ def test_a_prompt_that_does_not_say_when_makes_a_past_session_unknown(claude):
     claude.add("claude", Label.PERSONAL)
     claude.session("past", LOGINS[Label.PERSONAL])
     sign_in(claude.folder, "nnnnnnnn-new")
+    claude.answer = True
     claude.command("label", "claude", Label.WORK)
 
     claude.prompt("past", when=False)
@@ -173,6 +178,7 @@ def test_a_prompt_that_does_not_say_when_makes_a_past_session_unknown(claude):
 def test_a_login_that_comes_back_does_not_claim_what_was_never_its_own(claude, label):
     claude.add("claude", label)
     claude.session("first", LOGINS[label])
+    claude.answer = True
     for number, now in enumerate((OTHER[label], label, OTHER[label])):
         sign_in(claude.folder, LOGINS[now])
         assert claude.command("label", "claude", now) == 0
@@ -229,8 +235,11 @@ def test_an_account_that_never_had_a_login_keeps_its_past_too(claude, store, sig
     claude.session("past")
     if signed_in:
         sign_in(claude.folder, "nnnnnnnn-new")
-    assert claude.command("label", "claude", Label.PERSONAL) == (not signed_in)
-    assert len(claude.questions) == (not signed_in)
+    assert claude.command("label", "claude", Label.PERSONAL) == 1
+    assert len(claude.questions) == 1
+    if signed_in:
+        claude.answer = True
+        assert claude.command("label", "claude", Label.PERSONAL) == 0
     assert claude.label("past") is Label.WORK
 
 
@@ -259,6 +268,7 @@ def test_a_switch_is_refused_if_the_history_cannot_be_read(
     sign_in(claude.folder, "nnnnnnnn-new")
     _damage(claude.folder, how, locked)
     capsys.readouterr()
+    claude.answer = True
 
     assert claude.command("label", "claude", Label.WORK) == 1
 

@@ -203,12 +203,31 @@ class Transcript:
         )
 
 
+def is_dangling(path: Path) -> bool:
+    """Whether a missing path is so because a link on the way leads nowhere."""
+    return any(p.is_symlink() and not p.exists() for p in (path, *path.parents))
+
+
+def check_session_id(session_id: str) -> str:
+    """Reject IDs that could be taken as options, break exec, or hold controls."""
+    if (
+        not isinstance(session_id, str)
+        or not session_id
+        or session_id.startswith("-")
+        or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in session_id)
+    ):
+        raise ValueError(f"invalid session ID: {session_id!r}")
+    return session_id
+
+
 def folder_entries(folder: Path) -> list[os.DirEntry]:
     """What is in the folder. Unlike glob, an unlistable folder raises OSError."""
     try:
         with os.scandir(folder) as entries:
             return list(entries)
     except FileNotFoundError:
+        if is_dangling(folder):
+            raise
         return []
 
 
@@ -225,6 +244,7 @@ class Adapter(Protocol):
     binary: str
     scrub: tuple[str, ...]  # inherited variables to remove
     slow_identity: bool  # whether identity() runs the tool, which takes seconds
+    has_identity: bool  # whether the tool can report a login identity
 
     def env(self, account: Account) -> dict[str, str]:
         """Variables to set for this account."""

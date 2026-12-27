@@ -31,7 +31,7 @@ from cerberus.confirm import can_ask, confirm
 from cerberus.doctor_checks import Check, Login, reason
 from cerberus.launch import find_program, login_key
 from cerberus.models import Account, Tool
-from cerberus.output import clean_advice, one_line, say, warn
+from cerberus.output import clean_advice, one_line, safe_print, say, warn
 from cerberus.sessions import SessionIndex
 from cerberus.store import Store, StoreError
 
@@ -59,7 +59,8 @@ def _version(account: Account) -> str | None:
     env, _ = build_env(adapter, account, os.environ)
     program = find_program(adapter.binary, env)
     try:
-        found = _VERSION.search(run_tool((program, "--version"), env, _TOOL_TIME))
+        # Slightly above _TOOL_TIME so _Answers's deadline reports TimeoutError.
+        found = _VERSION.search(run_tool((program, "--version"), env, _TOOL_TIME + 1.0))
     except UsageError:
         return None
     return found and found[0].decode("ascii", "replace")
@@ -128,7 +129,11 @@ def _asking(accounts: Sequence[Account], store: Store) -> Iterator[_Answers]:
 
 
 def _account_steps(
-    account: Account, answers: _Answers, store: Store, index: SessionIndex
+    account: Account,
+    accounts: Sequence[Account],
+    answers: _Answers,
+    store: Store,
+    index: SessionIndex,
 ) -> list[_Step]:
     login = partial(answers.get, login_key(account))
     found = [
@@ -142,7 +147,7 @@ def _account_steps(
     if account.tool is Tool.CODEX:
         found.append(("past logins", lambda: checks.past_logins(account, store)))
     if account.tool is Tool.CLAUDE:
-        found += claude.steps(account, store)
+        found += claude.steps(account, store, accounts)
     return [_Step(account.name, name, check) for name, check in found]
 
 
@@ -177,17 +182,22 @@ def _accounts(store: Store) -> list[Account]:
         return []  # which the check of the records reports
 
 
-def run(store: Store, index: SessionIndex) -> list[Check]:
-    """Every check, in the order to show them. Changes nothing."""
+def _run(store: Store, index: SessionIndex) -> tuple[list[Check], list[Account]]:
+    """Every check, in the order to show them, with the accounts snapshot used."""
     accounts = _accounts(store)
     with _asking(accounts, store) as answers:
         steps = [
             step
             for account in accounts
-            for step in _account_steps(account, answers, store, index)
+            for step in _account_steps(account, accounts, answers, store, index)
         ]
         steps += _own_steps(accounts, store)
-        return [check for step in steps for check in _result(step)]
+        return [check for step in steps for check in _result(step)], accounts
+
+
+def run(store: Store, index: SessionIndex) -> list[Check]:
+    """Every check, in the order to show them. Changes nothing."""
+    return _run(store, index)[0]
 
 
 # Showing and repairing
@@ -207,11 +217,11 @@ def _show(found: Sequence[Check], accounts: Sequence[Account]) -> None:
     for check in found:
         if check.group != group:
             group = check.group
-            print(_heading(group, by_name))
+            safe_print(one_line(_heading(group, by_name)))
         detail = one_line(clean_advice(check.detail))
-        print(f"  {check.status:<4}  {check.name:<{width}}  {detail}")
+        safe_print(f"  {check.status:<4}  {check.name:<{width}}  {detail}")
     counts = Counter(check.status for check in found)
-    print(", ".join(f"{counts[status]} {status}" for status in _STATUSES))
+    safe_print(", ".join(f"{counts[status]} {status}" for status in _STATUSES))
 
 
 def _repair(check: Check) -> bool:
@@ -231,12 +241,16 @@ def _fix(found: Sequence[Check]) -> bool:
     if not own and not theirs:
         say("There is nothing here that --fix can repair.")
         return True
-    own_lines = [f"  {line}" for check in own for line in check.change]
+    own_lines = [f"  {one_line(line)}" for check in own for line in check.change]
     if own:
-        print("\n".join(["", "Cerberus's own files, asked together:", *own_lines]))
+        safe_print("\n".join(["", "Cerberus's own files, asked together:", *own_lines]))
     if theirs:
-        print("\nFiles that belong to Claude, asked one by one:")
-        print("\n".join(f"  {line}" for check in theirs for line in check.change))
+        safe_print("\nFiles that belong to Claude, asked one by one:")
+        safe_print(
+            "\n".join(
+                f"  {one_line(line)}" for check in theirs for line in check.change
+            )
+        )
     if not can_ask():
         warn("--fix asks before it changes anything, so it needs a terminal.")
         warn("Nothing was changed.")
@@ -246,7 +260,8 @@ def _fix(found: Sequence[Check]) -> bool:
     if own and confirm(["", *own_lines, question], cancel=True):
         agreed += [_repair(check) for check in own]
     for check in theirs:
-        if confirm(["", *check.change, "Make this link?"], cancel=True):
+        lines = [one_line(line) for line in check.change]
+        if confirm(["", *lines, "Make this link?"], cancel=True):
             agreed.append(_repair(check))
     if not agreed:
         say("Nothing was changed.")
@@ -254,8 +269,8 @@ def _fix(found: Sequence[Check]) -> bool:
 
 
 def doctor(args: argparse.Namespace, store: Store) -> int:
-    found = run(store, SessionIndex(store))
-    _show(found, _accounts(store))
+    found, accounts = _run(store, SessionIndex(store))
+    _show(found, accounts)
     repaired = _fix(found) if args.fix else True
     failed = any(check.status == "fail" for check in found)
     return 1 if failed or not repaired else 0

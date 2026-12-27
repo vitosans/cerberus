@@ -7,13 +7,14 @@ with a fix, for doctor to ask about.
 import json
 import os
 import shlex
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 from cerberus.doctor_checks import Check
 from cerberus.doctor_split import split
 from cerberus.migrate_files import MigrationError, short
+from cerberus.migrate_places import link_path
 from cerberus.migrate_plan import shares
 from cerberus.migrate_registry import (
     REGISTRIES,
@@ -58,7 +59,7 @@ def clean_up(account: Account) -> Check:
         days = _settings(account).get("cleanupPeriodDays", _KEEP_DAYS)
     except _Unreadable:
         days = None
-    known = type(days) is int
+    known = type(days) is int and days > 0
     after = f"after {days} days" if known else "after an unknown time"
     detail = (
         f"Claude deletes this account's older sessions itself, {after} "
@@ -67,10 +68,13 @@ def clean_up(account: Account) -> Check:
     return Check("clean-up", "note", detail)
 
 
-def personal_account(store: Store) -> Account | None:
+def personal_account(
+    store: Store, accounts: Sequence[Account] | None = None
+) -> Account | None:
     """The one in Claude's default folder, which the others can share with."""
     default = Path.home() / ".claude"
-    claude = (a for a in store.accounts().values() if a.tool is Tool.CLAUDE)
+    source = store.accounts().values() if accounts is None else accounts
+    claude = (a for a in source if a.tool is Tool.CLAUDE)
     return next((a for a in claude if a.home == default), None)
 
 
@@ -84,7 +88,7 @@ def _is_linked(account: Account, personal: Account, store: Store) -> bool:
     try:
         manifest = load(store.state_folder)
     except MigrationError:
-        return True
+        return any(os.path.lexists(link_path(account.home, item)) for item in ITEMS)
     return manifest is not None and manifest.work == account.home
 
 
@@ -132,6 +136,8 @@ def links(account: Account, personal: Account, store: Store) -> list[Check]:
     if not _is_linked(account, personal, store):
         detail = f"none, as nothing is linked to {personal.name}"
         return [Check("shared files", "ok", detail)]
+    if not account.home.is_dir():
+        return [Check("shared files", "warn", f"{short(account.home)} is missing")]
     found = []
     for item in _SHARED:
         link, target = account.home / item, personal.home / item
@@ -242,10 +248,13 @@ def _nobody_to_share_with() -> Check:
     return Check("shared files", "note", detail)
 
 
-def steps(account: Account, store: Store) -> list[tuple[str, Callable]]:
+def steps(
+    account: Account, store: Store, accounts: Sequence[Account] | None = None
+) -> list[tuple[str, Callable]]:
     """The checks of one Claude account, by name."""
-    personal = personal_account(store)
-    claude = [a for a in store.accounts().values() if a.tool is Tool.CLAUDE]
+    source = store.accounts().values() if accounts is None else accounts
+    personal = personal_account(store, source)
+    claude = [a for a in source if a.tool is Tool.CLAUDE]
     others = [other for other in claude if other.name != account.name]
     found = [("clean-up", lambda: clean_up(account))]
     if personal is None:

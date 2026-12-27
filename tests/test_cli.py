@@ -688,6 +688,7 @@ def test_nothing_codex_says_of_the_person_is_kept_or_shown(home, codex, capsys):
 
 
 def test_add_lists_folders_already_pinned_to_the_name(store, home, folder, capsys):
+    sign_in(home / ".claude", NEW_ID)
     store.pin(folder, "new")
     store.pin(home / "elsewhere", "other")
     assert main(ADD) == 0
@@ -697,9 +698,11 @@ def test_add_lists_folders_already_pinned_to_the_name(store, home, folder, capsy
 
 
 def test_add_runs_login_only_when_signed_out(store, home):
+    sign_in(home / ".claude", WORK_ID)
     assert main(ADD) == 0
     assert calls(home) == [["auth", "status"]]
     (home / "claude.in").unlink()
+    sign_in(home / ".claude-b", NEW_ID)
     other = [*ADD, "--home", "~/.claude-b"]
     other[2] = "second"
     assert main(other) == 0
@@ -711,6 +714,11 @@ def test_add_runs_login_only_when_signed_out(store, home):
 def test_add_logs_in_with_the_accounts_environment(home, monkeypatch, store):
     monkeypatch.setenv("ANTHROPIC_API_KEY", "hunter2")
     (home / "claude.in").unlink()
+    (home / "claude.plan").write_text(
+        "open(base + '.in', 'w').close()\n"
+        "with open(os.path.join(folder, '.claude.json'), 'w') as f:\n"
+        f"    json.dump({{'oauthAccount': {{'accountUuid': {NEW_ID!r}}}}}, f)\n"
+    )
     assert main([*ADD, "--home", "~/deep/../deep/.c/", "--", "--x", "y z"]) == 0
     record = json.loads((home / "claude.login").read_text())
     assert record["env"]["CLAUDE_CONFIG_DIR"] == str(home / "deep" / ".c")
@@ -730,9 +738,10 @@ def test_add_records_identity_and_its_label(store, home):
     assert store.identity_label(Tool.CLAUDE, NEW_ID) is Label.WORK
 
 
-def test_add_without_an_identity_saves_none(store):
-    assert main(ADD) == 0
-    assert store.accounts()["new"].identity is None
+def test_add_refuses_claude_without_an_identity(store, capsys):
+    assert main(ADD) == 1
+    assert "names no login" in one_error_line(capsys)
+    assert store.accounts() == {}
 
 
 @pytest.mark.parametrize(
@@ -744,6 +753,10 @@ def test_add_without_an_identity_saves_none(store):
     ],
 )
 def test_default_homes_are_kept_and_never_made(store, home, tool, place, monkeypatch):
+    # The default Claude state lives beside ~/.claude, so ~/.claude is never made.
+    (home / ".claude.json").write_text(
+        json.dumps({"oauthAccount": {"accountUuid": NEW_ID}})
+    )
     # The fake Codex keeps its login in the folder that must not be made.
     monkeypatch.setattr(CodexAdapter, "identity", lambda self, account: NEW_ID)
     assert main(["account", "add", "a", "--tool", tool, "--label", "work"]) == 0
@@ -808,7 +821,8 @@ def test_add_with_a_missing_tool_returns_127(store, home, capsys):
     assert store.accounts() == {} and not (home / ".claude-b").exists()
 
 
-def test_home_is_not_made_when_already_signed_in(home):
+def test_home_is_not_made_when_already_signed_in(home, monkeypatch):
+    monkeypatch.setattr(ClaudeAdapter, "identity", lambda self, account: NEW_ID)
     assert main([*ADD, "--home", "~/.claude-b"]) == 0
     assert not (home / ".claude-b").exists()
 
@@ -816,6 +830,7 @@ def test_home_is_not_made_when_already_signed_in(home):
 def test_existing_home_keeps_its_permissions(home):
     (home / ".claude-b").mkdir(mode=0o755)
     (home / ".claude-b").chmod(0o755)
+    sign_in(home / ".claude-b", NEW_ID)
     (home / "claude.in").unlink()
     assert main([*ADD, "--home", "~/.claude-b"]) == 0
     assert stat.S_IMODE((home / ".claude-b").stat().st_mode) == 0o755
@@ -850,6 +865,9 @@ def test_add_refuses_a_home_already_registered(store, work, home, capsys):
 def test_symlinked_home_is_stored_as_given(store, home):
     (home / "real").mkdir()
     (home / ".claude").symlink_to(home / "real")
+    (home / ".claude.json").write_text(
+        json.dumps({"oauthAccount": {"accountUuid": NEW_ID}})
+    )
     assert main(ADD) == 0
     assert store.accounts()["new"].home == home / ".claude"
 
@@ -885,11 +903,12 @@ def test_second_agy_account_is_refused(store, home, capsys):
     assert set(store.accounts()) == {"agy"}
 
 
-def test_adding_agy_says_what_its_label_covers(capsys):
+def test_adding_agy_says_what_its_label_covers(home, capsys):
     agy = ["account", "add", "agy", "--tool", "agy", "--label", "personal"]
     assert main(agy) == 0
     note = "past agy conversations now count as"
     assert f"{note} personal too" in capsys.readouterr().out
+    sign_in(home / ".claude", NEW_ID)
     assert main(ADD) == 0
     assert note not in capsys.readouterr().out
 
@@ -967,9 +986,12 @@ def test_labelling_that_changes_nothing_else_is_not_asked_about(
     store, work, personal, agreed
 ):
     assert main(["account", "label", "claude-work", "work"]) == 0
+    assert agreed == []
+    # Changing an account's own label asks even when a new unlabelled login is in it.
     sign_in(personal.home, NEW_ID)
     assert main(["account", "label", "claude-home", "work"]) == 0
-    assert agreed == []
+    assert len(agreed) == 1
+    assert "account claude-home: personal becomes work" in agreed[0]
 
 
 @pytest.mark.parametrize("change", ["login", "label"])
@@ -1354,7 +1376,7 @@ def strict(text):
 
 
 def test_usage_json_is_valid(work, personal, monkeypatch, capsys):
-    windows = (Window("week", 40.5, "Jan 1", 1798000000.0),)
+    windows = (Window("week", 40.5, "Jan 1", 4_100_000_000.0),)
     known = Usage(windows, math.inf, measured_at=1797000000.0)
     gives(monkeypatch, {work.name: known, personal.name: Usage(error="timed out")})
     assert main(["usage", "--json"]) == 0

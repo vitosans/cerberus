@@ -146,14 +146,17 @@ def _read(path: Path, defaults: dict, is_valid: Callable[[dict], bool]) -> dict:
     return merged
 
 
-def write_private(path: Path, data: dict) -> None:
+def write_private(path: Path, data: dict, *, compact: bool = False) -> None:
     """Replace the file in one step, readable only by its owner."""
     temporary = None
     try:
         _private_folder(path.parent)
         handle, temporary = tempfile.mkstemp(dir=path.parent, suffix=".tmp")
         with os.fdopen(handle, "w", encoding="utf-8") as file:
-            json.dump(data, file, indent=2)
+            if compact:
+                json.dump(data, file, separators=(",", ":"))
+            else:
+                json.dump(data, file, indent=2)
             file.flush()
             os.fsync(file.fileno())
         os.replace(temporary, path)
@@ -237,6 +240,8 @@ class Store:
         self._pins_file = self._state / "pins.json"
         self._identities_file = self._state / "identities.json"
         self._past_uses_file = self._state / "past-uses.json"
+        self._cached_accounts: tuple[tuple, dict] | None = None
+        self._cached_identities: tuple[tuple, dict] | None = None
         self._parsed_uses: tuple[tuple, list[PastUse]] | None = None
         self._consents_file = self._state / "consents.json"
         self._crossings_file = self._state / "crossings.jsonl"
@@ -282,9 +287,26 @@ class Store:
         finally:
             os.close(handle)
 
+    @staticmethod
+    def _file_version(path: Path) -> tuple | None:
+        try:
+            info = path.stat()
+            return (info.st_ino, info.st_mtime_ns, info.st_size)
+        except OSError:
+            return None
+
     def _read_accounts(self) -> dict:
+        version = self._file_version(self._accounts_file)
+        if (
+            version is not None
+            and self._cached_accounts is not None
+            and self._cached_accounts[0] == version
+        ):
+            return self._cached_accounts[1]
         defaults = {"accounts": {}, "default": None}
-        return _read(self._accounts_file, defaults, _valid_accounts)
+        data = _read(self._accounts_file, defaults, _valid_accounts)
+        self._cached_accounts = None if version is None else (version, data)
+        return data
 
     def _read_pins(self) -> dict:
         return _read(self._pins_file, {"pins": {}}, _valid_pins)
@@ -292,6 +314,13 @@ class Store:
     def accounts(self) -> dict[str, Account]:
         raw = self._read_accounts()["accounts"]
         return {name: _account_from_json(name, raw[name]) for name in raw}
+
+    def accounts_and_default(self) -> tuple[dict[str, Account], str | None]:
+        """Both from one read of accounts.json."""
+        data = self._read_accounts()
+        raw = data["accounts"]
+        accounts = {name: _account_from_json(name, raw[name]) for name in raw}
+        return accounts, data["default"]
 
     def save_account(self, account: Account) -> None:
         entry = _checked_entry(account)
@@ -304,6 +333,7 @@ class Store:
         data = self._read_accounts()
         accounts = {**data["accounts"], **entries}
         write_private(self._accounts_file, {**data, "accounts": accounts, **others})
+        self._cached_accounts = None
 
     def add_account(self, account: Account, check: Callable[[], object]) -> bool:
         """Save a new account and label its login. True if it became the default,
@@ -409,20 +439,23 @@ class Store:
 
     def past_uses(self) -> Sequence[PastUse]:
         """What logins that have gone were prompted in. Parsed once per version."""
-        try:
-            info = self._past_uses_file.stat()
-            version = (info.st_ino, info.st_mtime_ns, info.st_size)
-        except OSError:
-            version = ()  # reading it says what is wrong, if anything
-        if self._parsed_uses is None or self._parsed_uses[0] != version:
-            raw = self._read_past_uses()["uses"]
-            self._parsed_uses = version, [past_use.from_json(each) for each in raw]
-        return self._parsed_uses[1]
+        version = self._file_version(self._past_uses_file)
+        if (
+            version is not None
+            and self._parsed_uses is not None
+            and self._parsed_uses[0] == version
+        ):
+            return self._parsed_uses[1]
+        raw = self._read_past_uses()["uses"]
+        parsed = [past_use.from_json(each) for each in raw]
+        self._parsed_uses = None if version is None else (version, parsed)
+        return parsed
 
     def _write_past_uses(self, uses: Iterable[PastUse]) -> None:
         """Under the lock."""
         raw = [past_use.to_json(use) for use in uses]
         write_private(self._past_uses_file, {**self._read_past_uses(), "uses": raw})
+        self._parsed_uses = None
 
     def _keep_past(
         self, changed: Iterable[Account], corrected: tuple[str, Label] | None = None
@@ -461,7 +494,13 @@ class Store:
         linked = {folder for folder in folders if _history_file(folder) == own}
         return past_use.arriving(account, history, uses, others, linked, now)
 
-    def remove_account(self, name: str, *, without_history: bool = False) -> None:
+    def remove_account(
+        self,
+        name: str,
+        *,
+        without_history: bool = False,
+        check: Callable[[Account], object] = lambda _account: None,
+    ) -> None:
         """Its pins stay, so that no other account is used in those folders.
 
         So does the label of what a Claude account was prompted in. Raises
@@ -473,6 +512,7 @@ class Store:
             if name not in data["accounts"]:
                 raise StoreError(f"no account named {name!r}")
             account = _account_from_json(name, data["accounts"][name])
+            check(account)
             if account.tool is Tool.CLAUDE and not without_history:
                 now, uses = past_use.now_ms(), self.past_uses()
                 found = past_use.leaving(account, _history(account), uses, now)
@@ -487,26 +527,35 @@ class Store:
                 self._accounts_file,
                 {**data, "accounts": accounts, "default": default},
             )
+            self._cached_accounts = None
 
     def default(self) -> str | None:
         return self._read_accounts()["default"]
 
-    def set_default(self, name: str) -> None:
+    def set_default(
+        self, name: str, check: Callable[[], object] = lambda: None
+    ) -> None:
         check_name(name)
         with self._locked():
+            check()
             data = self._read_accounts()
             write_private(self._accounts_file, {**data, "default": name})
+            self._cached_accounts = None
 
-    def pin(self, folder: Path, name: str) -> None:
+    def pin(
+        self, folder: Path, name: str, check: Callable[[], object] = lambda: None
+    ) -> None:
         check_name(name)
         with self._locked():
+            check()
             data = self._read_pins()
             pins = {**data["pins"], str(folder.resolve()): name}
             write_private(self._pins_file, {**data, "pins": pins})
 
-    def unpin(self, folder: Path) -> bool:
+    def unpin(self, folder: Path, check: Callable[[], object] = lambda: None) -> bool:
         key = str(folder.resolve())
         with self._locked():
+            check()
             data = self._read_pins()
             if key not in data["pins"]:
                 return False
@@ -527,7 +576,16 @@ class Store:
         return sorted(Path(folder) for folder, pinned in pins.items() if pinned == name)
 
     def _read_identities(self) -> dict:
-        return _read(self._identities_file, {"labels": {}}, _valid_identities)
+        version = self._file_version(self._identities_file)
+        if (
+            version is not None
+            and self._cached_identities is not None
+            and self._cached_identities[0] == version
+        ):
+            return self._cached_identities[1]
+        data = _read(self._identities_file, {"labels": {}}, _valid_identities)
+        self._cached_identities = None if version is None else (version, data)
+        return data
 
     def identity_label(self, tool: Tool, identity: str) -> Label:
         labels = self._read_identities()["labels"].get(tool.value, {})
@@ -548,6 +606,7 @@ class Store:
         known = data["labels"].get(tool.value, {})
         labels = {**data["labels"], tool.value: {**known, identity: label.value}}
         write_private(self._identities_file, {**data, "labels": labels})
+        self._cached_identities = None
 
     def _read_consents(self) -> dict:
         return _read(self._consents_file, {"consents": []}, _valid_consents)

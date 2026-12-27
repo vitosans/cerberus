@@ -6,7 +6,7 @@ import unicodedata
 from collections.abc import Iterable, Sequence
 
 from cerberus.adapters.query import reset_text
-from cerberus.models import Account, Usage, Window
+from cerberus.models import Account, Label, Usage, Window
 from cerberus.output import age_text, clean
 
 _SHOW_AGE_AFTER = 300
@@ -42,8 +42,23 @@ def pad(text: str, width: int) -> str:
     return text + " " * (width - text_width(text))
 
 
+def _clamped_left(window: Window) -> float:
+    left = window.percent_left
+    if (
+        not isinstance(left, int | float)
+        or isinstance(left, bool)
+        or not math.isfinite(left)
+    ):
+        return 0.0
+    return min(100.0, max(0.0, float(left)))
+
+
 def percent_used(window: Window) -> float:
-    return round(100 - window.percent_left, 6)
+    left = _clamped_left(window)
+    used = round(100.0 - left, 6)
+    if left > 0 and used >= 100:
+        return 99.999999
+    return used
 
 
 def used_text(window: Window) -> str:
@@ -73,7 +88,7 @@ def reset_words(window: Window) -> str:
 def _numbers(usage: Usage, reset: bool, short: bool) -> list[str]:
     """The limits, tightest first. Only that one says when it resets."""
     numbers = []
-    for window in sorted(usage.windows, key=lambda window: window.percent_left):
+    for window in sorted(usage.windows, key=_clamped_left):
         name = _short(window.name) if short else window.name
         text = f"{name} {used_text(window)}"
         if reset and not numbers and (words := reset_words(window)):
@@ -91,6 +106,8 @@ def notes_on(usage: Usage, now: float) -> list[str]:
     if not usage.windows and usage.credits is None:
         return [clean(note) for note in notes] or ["no limits reported"]
     age = now - usage.measured_at
+    if not math.isfinite(age):
+        age = 0.0
     if age > _SHOW_AGE_AFTER or usage.error is not None:
         notes.append(f"as of {age_text(max(0, age))} ago")
     return [clean(note) for note in notes]
@@ -181,7 +198,13 @@ def table(
 ) -> str:
     """One line per account, no wider than width."""
     accounts = list(accounts)
-    cells = [(clean(a.name), clean(a.label.value)) for a in accounts]
+    cells = [
+        (
+            clean(a.name),
+            "unlabelled" if a.label is Label.UNKNOWN else clean(a.label.value),
+        )
+        for a in accounts
+    ]
     lines = []
     for account, (name, label) in zip(accounts, columns(cells, width), strict=True):
         usage = usages.get(account.name, Usage(error="not checked"))

@@ -1,9 +1,12 @@
 """Every account's sessions, and whether their content is work or personal."""
 
+import fcntl
 import json
+import math
 import os
 import time
-from collections.abc import Sequence
+from collections.abc import Collection, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -17,11 +20,11 @@ from cerberus.adapters.claude import (
 )
 from cerberus.ancestry import Ancestry
 from cerberus.models import Account, Label, Session, Tool
-from cerberus.past_use import labels_in
+from cerberus.past_use import PastUse, labels_in
 from cerberus.policy import content_label
 from cerberus.store import Store, StoreError, write_private
 
-_CACHE_VERSION = 3
+_CACHE_VERSION = 4
 _MOST_LOOKED_AT = 25  # files, by try_newest
 
 
@@ -29,6 +32,7 @@ _MOST_LOOKED_AT = 25  # files, by try_newest
 class _Key:
     """What must be unchanged for a file not to be read again."""
 
+    ino: int
     size: int
     mtime_ns: int
     modified: float | None = None  # agy only: its titles are in a database
@@ -44,6 +48,7 @@ class _Entry:
 def _entry_to_json(entry: _Entry) -> dict:
     key, session = entry.key, entry.session
     return {
+        "ino": key.ino,
         "size": key.size,
         "mtime_ns": key.mtime_ns,
         "modified": key.modified,
@@ -67,13 +72,26 @@ def _are_texts(value: object) -> bool:
     return isinstance(value, list) and all(isinstance(each, str) for each in value)
 
 
+def _is_int(value: object) -> bool:
+    return type(value) is int
+
+
+def _is_finite(value: object) -> bool:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
 def _valid_session(raw: dict) -> bool:
     return (
         isinstance(raw["id"], str)
         and isinstance(raw["title"], str)
         and isinstance(raw["cwd"], str | None)
-        and isinstance(raw["updated"], int | float)
-        and isinstance(raw["size"], int)
+        and _is_finite(raw["updated"])
+        and _is_int(raw["size"])
         and _are_texts(raw["owners"])
         and _are_texts(raw["parents"])
     )
@@ -100,10 +118,18 @@ def _entry_from_json(path: str, raw: dict) -> _Entry | None:
     """None if the entry cannot be used, so that its file is read again."""
     try:
         session, typed = raw["session"], raw["typed"]
-        if not isinstance(typed, bool):
+        ino, size, mtime_ns = raw["ino"], raw["size"], raw["mtime_ns"]
+        modified = raw["modified"]
+        if not (
+            isinstance(typed, bool)
+            and _is_int(ino)
+            and _is_int(size)
+            and _is_int(mtime_ns)
+            and (modified is None or _is_finite(modified))
+        ):
             return None
         return _Entry(
-            _Key(raw["size"], raw["mtime_ns"], raw["modified"]),
+            _Key(ino, size, mtime_ns, modified),
             None if session is None else _session_from_json(path, session),
             typed,
         )
@@ -126,12 +152,14 @@ def _load(path: Path) -> dict[str, _Entry]:
     return {name: entry for name, entry in decoded.items() if entry}
 
 
-def _gone(entries: dict[str, _Entry], account: Account) -> set[str]:
+def _gone(entries: dict[str, _Entry], account: Account, present: set[str]) -> set[str]:
     """Cached files of this account that no longer exist."""
     return {
         name
         for name in entries
-        if Path(name).is_relative_to(account.home) and not os.path.exists(name)
+        if name not in present
+        and Path(name).is_relative_to(account.home)
+        and not os.path.exists(name)
     }
 
 
@@ -145,7 +173,7 @@ def _files(account: Account, cwd: Path | None) -> dict[Path, Conversation | None
 
 def _key(path: Path, row: Conversation | None) -> _Key:
     stat = path.stat()
-    return _Key(stat.st_size, stat.st_mtime_ns, row and row.updated)
+    return _Key(stat.st_ino, stat.st_size, stat.st_mtime_ns, row and row.updated)
 
 
 def _read(tool: Tool, path: Path, row: Conversation | None) -> Session | None:
@@ -184,15 +212,30 @@ class SessionIndex:
     def __init__(self, store: Store):
         self._store = store
         self._cache_file = store.state_folder / "sessions.json"
+        self._lock_file = store.state_folder / "sessions.lock"
         self._cache: dict[str, _Entry] | None = None
-        self._unsaved = False
+        self._changed: dict[str, _Entry] = {}
+        self._removed: set[str] = set()
         self._histories: dict[Path, History | None] = {}
+        self._uses_ref: Sequence[PastUse] | None = None
+        self._uses_by_session: dict[str, list[PastUse]] = {}
         self._ancestry = Ancestry(
             self._claude_accounts,
             self._read_any_path,
             lambda session: content_label(self._claude_evidence(session)),
             lambda name: Label.WORK in self._history_labels(name),
         )
+
+    @contextmanager
+    def _cache_lock(self) -> Iterator[None]:
+        self._store.state_folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self._store.state_folder.chmod(0o700)
+        handle = os.open(self._lock_file, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(handle)
 
     def _claude_accounts(self) -> list[Account]:
         accounts = self._store.accounts().values()
@@ -203,34 +246,55 @@ class SessionIndex:
             self._cache = _load(self._cache_file)
         return self._cache
 
-    def list(self, account: Account, cwd: Path | None = None) -> list[Session]:
-        """Newest first. Raises OSError if the account's folder is unreadable."""
+    def _record(self, name: str, entry: _Entry) -> None:
+        self._entries()[name] = entry
+        self._changed[name] = entry
+        self._removed.discard(name)
+
+    def _list(
+        self, account: Account, cwd: Path | None, *, persist: bool = True
+    ) -> tuple[list[Session], list[Path]]:
+        """Newest first, and every file listed. Raises OSError if unreadable."""
         if account.tool is Tool.AGY:
             remove_stale_copies()
         files = _files(account, cwd)
-        cached = self._entries()
-        entries = dict(cached)
+        entries = self._entries()
         sessions = []
+        present: set[str] = set()
         for path, row in files.items():
+            name = str(path)
+            present.add(name)
             try:
                 key = _key(path, row)
-                entry = entries.get(str(path))
+                entry = entries.get(name)
                 if entry is None or entry.key != key:
                     entry = _read_entry(account.tool, path, row, key)
+                    if row is None or row.updated is not None:
+                        self._record(name, entry)
             except OSError:
                 continue  # not cached, so it is tried again next time
-            if row is None or row.updated is not None:
-                entries[str(path)] = entry
             session = entry.session if entry.typed else None
             if session and not _is_elsewhere(session, cwd):
                 sessions.append(session)
         if cwd is None:
-            for name in _gone(entries, account):
+            for name in _gone(entries, account, present):
                 del entries[name]
-        self._unsaved = self._unsaved or entries != cached
-        self._cache = entries
-        self.save()
-        return sorted(sessions, key=lambda session: session.updated, reverse=True)
+                self._changed.pop(name, None)
+                self._removed.add(name)
+        if persist:
+            self.save()
+        ordered = sorted(sessions, key=lambda session: session.updated, reverse=True)
+        return ordered, list(files)
+
+    def list(self, account: Account, cwd: Path | None = None) -> list[Session]:
+        """Newest first. Raises OSError if the account's folder is unreadable."""
+        return self._list(account, cwd, persist=True)[0]
+
+    def list_with_files(
+        self, account: Account, cwd: Path | None = None
+    ) -> tuple[Sequence[Session], Sequence[Path]]:
+        """Like list(), also returning every listed path (including untyped)."""
+        return self._list(account, cwd, persist=True)
 
     def read_any(self, path: Path) -> Session:
         """The session in a Claude file, even if nobody typed in it.
@@ -247,8 +311,7 @@ class SessionIndex:
             if entry and entry.session and entry.key == key:
                 return entry.session
         entry = _read_entry(Tool.CLAUDE, paths[0], None, key)
-        entries[str(paths[0])] = entry
-        self._unsaved = True
+        self._record(str(paths[0]), entry)
         return entry.session
 
     def try_newest(self, account: Account, tries: int, settled: float) -> Tried:
@@ -288,15 +351,38 @@ class SessionIndex:
 
         evidence and label do not, as each save writes the whole cache.
         """
-        if not self._unsaved:
+        if not self._changed and not self._removed:
             return
-        self._unsaved = False
-        raw = {name: _entry_to_json(entry) for name, entry in self._entries().items()}
+        changed, removed = dict(self._changed), set(self._removed)
+        self._changed.clear()
+        self._removed.clear()
         try:
-            write_private(self._cache_file, {"version": _CACHE_VERSION, "entries": raw})
-        except StoreError:
+            with self._cache_lock():
+                merged = _load(self._cache_file)
+                for name in removed:
+                    merged.pop(name, None)
+                merged.update(changed)
+                raw = {name: _entry_to_json(entry) for name, entry in merged.items()}
+                write_private(
+                    self._cache_file,
+                    {"version": _CACHE_VERSION, "entries": raw},
+                    compact=True,
+                )
+                self._cache = merged
+        except (OSError, StoreError):
             # Only speed is lost: every file is read again next time.
             pass
+
+    def _uses_for(self, session_id: str) -> Sequence[PastUse]:
+        uses = self._store.past_uses()
+        if uses is not self._uses_ref:
+            by_session: dict[str, list[PastUse]] = {}
+            for use in uses:
+                for sid in use.prompts:
+                    by_session.setdefault(sid, []).append(use)
+            self._uses_ref = uses
+            self._uses_by_session = by_session
+        return self._uses_by_session.get(session_id, [])
 
     def _history(self, account: Account) -> History | None:
         """What the account was prompted in, or None if unreadable."""
@@ -311,8 +397,8 @@ class SessionIndex:
     def _history_labels(self, session_id: str) -> tuple[Label, ...]:
         """Of the accounts, and of the logins that they or others had before."""
         accounts = self._claude_accounts()  # before what was kept: it is saved first
-        uses = self._store.past_uses()
-        labels = [use.label for use in uses if session_id in use.prompts]
+        uses = self._uses_for(session_id)
+        labels = [use.label for use in uses]
         for account in accounts:
             history = self._history(account)
             if history is None:
@@ -326,8 +412,7 @@ class SessionIndex:
     def _may_be_later(self, session: Session) -> tuple[Label, ...]:
         """UNKNOWN for a session of a past login that names no owner, as nobody
         knows when exactly that login went."""
-        uses = self._store.past_uses()
-        past = any(session.id in use.prompts for use in uses)
+        past = bool(self._uses_for(session.id))
         return (Label.UNKNOWN,) if past and not session.owners else ()
 
     def _transcript_evidence(self, session: Session) -> tuple[Label, ...]:
@@ -354,18 +439,29 @@ class SessionIndex:
         folder = (account.label,) if session.tool is Tool.AGY else ()
         return (*self._transcript_evidence(session), *folder)
 
-    def evidence(self, session: Session, account: Account) -> tuple[Label, ...]:
-        """Everything that says whose content it is."""
+    def evidence_parts(
+        self, session: Session, account: Account
+    ) -> tuple[tuple[Label, ...], tuple[Label, ...]]:
+        """Both own_evidence and full evidence without computing own twice."""
         own = self.own_evidence(session, account)
         if session.tool is not Tool.CLAUDE:
-            return own
-        return (*own, *self._ancestry.evidence(session))
+            return own, own
+        return own, (*own, *self._ancestry.evidence(session))
+
+    def evidence(self, session: Session, account: Account) -> tuple[Label, ...]:
+        """Everything that says whose content it is."""
+        return self.evidence_parts(session, account)[1]
 
     def label(self, session: Session, account: Account) -> Label:
         return content_label(self.evidence(session, account))
 
     def latest_elsewhere(
-        self, cwd: Path, account: Account, than: float
+        self,
+        cwd: Path,
+        account: Account,
+        than: float,
+        *,
+        own_paths: Collection[Path] | None = None,
     ) -> tuple[Account, Session] | None:
         """The newest session in the folder on another account, if after than.
 
@@ -376,11 +472,12 @@ class SessionIndex:
         """
         accounts = self._store.accounts().values()
         others = [other for other in accounts if other.name != account.name]
-        own = {os.path.realpath(path) for path in _files(account, cwd)}
+        paths = _files(account, cwd) if own_paths is None else own_paths
+        own = {os.path.realpath(path) for path in paths}
         found = []
         for other in others:
             try:
-                sessions = self.list(other, cwd)
+                sessions, _ = self._list(other, cwd, persist=False)
             except OSError:
                 continue
             found += [
@@ -388,4 +485,5 @@ class SessionIndex:
                 for session in sessions
                 if session.updated > than and os.path.realpath(session.path) not in own
             ]
+        self.save()
         return max(found, key=lambda pair: pair[1].updated, default=None)
