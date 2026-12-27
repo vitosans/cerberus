@@ -25,7 +25,7 @@ from cerberus.handoff import (
     find_route,
     find_session,
     is_current,
-    make_draft,
+    make_drafts,
     with_text,
 )
 from cerberus.launch import Handoff
@@ -36,7 +36,9 @@ from cerberus.session_list import session_age, title_text
 from cerberus.store import Store, StoreError
 from cerberus.terminal import Terminal, TerminalGone
 
-_KEYS = "[v]iew  [e]dit  [g]o  [q]uit"
+_KEYS = "[v]iew  [e]dit  {}[g]o  [q]uit"
+# What b does, by the kind of brief that is shown, if there is another.
+_OTHER = {"written": "[b]asic  ", "basic": "[b]ack to written  "}
 _WAIT = 60.0  # seconds at a time for a key
 _NO_EDITOR = "No usable editor is set. To set one: export EDITOR=nano"
 _TOO_LONG = "The brief is too long to start a tool with. Edit it to make it shorter."
@@ -65,13 +67,15 @@ def _account(account: Account, look: Look) -> str:
     return f"{mark}{account.name} ({account.label})"
 
 
-def _screen(route: Route, found: Found, draft: Draft, look: Look) -> str:
+def _screen(
+    route: Route, found: Found, draft: Draft, look: Look, has_other: bool
+) -> str:
     source, destination = (
         _account(route.source, look),
         _account(route.destination, look),
     )
     age = session_age(found.session, time.time())
-    brief = [draft.stored.kind, _size(draft), _hidden(draft)]
+    brief = [draft.origin, _size(draft), _hidden(draft)]
     if draft.turns_left_out:
         brief.append("earlier turns left out")
     elif draft.shortened:
@@ -81,8 +85,8 @@ def _screen(route: Route, found: Found, draft: Draft, look: Look) -> str:
             "",
             f"Handoff  {source}  →  {destination}",
             f'Session  "{title_text(found.session)}", {age} ago',
-            f"Brief    {' · '.join(brief)}",
-            _KEYS,
+            f"Brief    {clean(one_line(' · '.join(brief)))}",
+            _KEYS.format(_OTHER[draft.stored.kind] if has_other else ""),
         )
     )
 
@@ -104,8 +108,8 @@ def _crossing(route: Route, draft: Draft, cwd: Path) -> list[str]:
 # Keys
 
 
-def _key(terminal: Terminal) -> str:
-    """The first of v, e, g and q that is pressed. Escape is q.
+def _key(terminal: Terminal, usable: str) -> str:
+    """The first of the usable keys that is pressed. Escape is q.
 
     Ctrl-C raises KeyboardInterrupt. What was typed before is dropped.
     """
@@ -117,7 +121,7 @@ def _key(terminal: Terminal) -> str:
                         raise KeyboardInterrupt
                     if key == "escape":
                         return "q"
-                    if key in ("v", "e", "g", "q"):
+                    if key in tuple(usable):
                         return key
     except TerminalGone:
         pass
@@ -224,19 +228,25 @@ def _edit(draft: Draft, store: Store) -> Draft:
 # The review
 
 
-def _reviewed(route: Route, found: Found, draft: Draft, store: Store) -> Draft | None:
-    """The draft to send, or None to quit."""
+def _reviewed(
+    route: Route, found: Found, drafts: Sequence[Draft], store: Store
+) -> Draft | None:
+    """The draft to send, or None to quit. The first is shown first."""
+    draft, *others = drafts
     look = look_for(sys.stdout)
     terminal = Terminal(sys.stdin.fileno(), sys.stdout.fileno(), sys.stdout.encoding)
     while True:
-        _show(_screen(route, found, draft, look))
-        key = _key(terminal)
+        _show(_screen(route, found, draft, look, bool(others)))
+        key = _key(terminal, "vebgq" if others else "vegq")
         if key == "q":
             return None
         if key == "v":
             _view(draft)
         elif key == "e":
             draft = _edit(draft, store)
+        elif key == "b":
+            others.append(draft)
+            draft = others.pop(0)
         elif draft.fits:
             return draft
         else:
@@ -257,11 +267,18 @@ def _wants_brief(route: Route, found: Found, store: Store, cwd: Path) -> bool:
 
 
 def review_handoff(
-    destination: str, source: str | None, session: str | None, store: Store, cwd: Path
+    destination: str,
+    source: str | None,
+    session: str | None,
+    store: Store,
+    cwd: Path,
+    *,
+    only_basic: bool = False,
 ) -> Handoff | None:
     """What to start the destination with, or None if the user does not want to.
 
-    Nothing was sent or logged by then. Raises CommandError if it is refused.
+    Nothing was sent to it or logged by then. Unless only_basic, the source can
+    have been asked to write the brief. Raises CommandError if it is refused.
     """
     if not can_ask():
         raise CommandError("A handoff needs a terminal, to review the brief at.")
@@ -270,8 +287,8 @@ def review_handoff(
     if not _wants_brief(route, found, store, cwd):
         return None
     must_ask = crosses(route, found.content, store)
-    draft = make_draft(route, found, store, cwd)
-    draft = _reviewed(route, found, draft, store)
+    drafts = make_drafts(route, found, store, cwd, only_basic=only_basic)
+    draft = _reviewed(route, found, drafts, store)
     if draft is None:
         return None
     check_label(route.source, found, store, cwd)

@@ -306,6 +306,9 @@ class AgyAdapter:
     def prompt_args(self, prompt: str, before: Sequence[str]) -> tuple[str, ...]:
         raise NotImplementedError("agy cannot be started with a prompt yet")
 
+    def write_args(self) -> None:
+        return None
+
     def conversations(
         self, account: Account, cwd: Path | None
     ) -> dict[Path, Conversation]:

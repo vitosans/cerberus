@@ -1,0 +1,538 @@
+"""The brief that a model writes: who is asked, with what, and what is accepted."""
+
+import json
+import os
+import time
+from pathlib import Path
+
+import pytest
+from fakes import (
+    SLEEPS_WITH_A_CHILD,
+    assert_stops,
+    codex_sign_in,
+    fake_tool,
+    is_running,
+    read_pids,
+)
+from writers import (
+    SECTIONS,
+    answer,
+    calls,
+    codex_limits,
+    set_answer,
+    writing_claude,
+    writing_codex,
+)
+
+from cerberus import brief_writer
+from cerberus.adapters import ADAPTERS, adapter_for
+from cerberus.adapters.base import BRIEF_MARKER
+from cerberus.adapters.query import usage_folder
+from cerberus.brief import basic_brief, written_brief
+from cerberus.brief_writer import BadAnswer, NotWritten, accepted, write_brief
+from cerberus.conversation import Conversation, Turn
+from cerberus.models import Account, Label, Tool
+from cerberus.redact import ADDRESS, HIDDEN
+from cerberus.repo_state import RepoState
+
+# Invented, and put together here so that no scanner takes it for a real one.
+SECRET = "gh" + "p_" + "a1B2c3D4e5F6" * 3
+EMAIL = "someone@secret.example"
+MARKER = "<!-- cerberus-brief id=0123456789abcdef label=personal -->"
+REPO = RepoState("topic", None, None, None, ("M src/app.py",), 0, ("abc1234 Add",))
+CLAUDE_ARGS = [
+    *("-p", "--tools", "", "--strict-mcp-config", "--setting-sources", ""),
+    *("--no-session-persistence", "--output-format", "json", "--model", "sonnet"),
+]
+
+
+def talk(tool, *said):
+    turns = tuple(Turn("user", text, None) for text in said or ("Fix the parser",))
+    cwd = Path("/invented/app")
+    return Conversation(tool, "s1", cwd, "", None, turns, (), False, 0)
+
+
+@pytest.fixture(autouse=True)
+def path(home, monkeypatch, system):
+    monkeypatch.setenv("PATH", f"{home / 'bin'}:{system}")
+    for adapter in ADAPTERS.values():
+        for name in adapter.scrub:
+            monkeypatch.delenv(name, raising=False)
+
+
+@pytest.fixture
+def claude(home, store):
+    place = home / ".claude-work"
+    place.mkdir()
+    (place / ".claude.json").write_text('{"oauthAccount": {"accountUuid": "id-1"}}')
+    # As a brief that was stored before leaves it.
+    (store.state_folder / "briefs").mkdir(parents=True, mode=0o700)
+    writing_claude(home)
+    return Account("claude-work", Tool.CLAUDE, Label.WORK, place, ("--x",), "id-1")
+
+
+@pytest.fixture
+def codex(home, store):
+    place = home / ".codex-home"
+    codex_sign_in(place, "id-2", codex_limits([80]))
+    (store.state_folder / "briefs").mkdir(parents=True, mode=0o700, exist_ok=True)
+    writing_codex(home)
+    return Account("codex-home", Tool.CODEX, Label.PERSONAL, place, (), "id-2")
+
+
+@pytest.fixture
+def write(store):
+    def write(account, *said, current=lambda: True):
+        conversation = talk(account.tool, *said)
+        return write_brief(account, conversation, REPO, Label.WORK, store, current)
+
+    return write
+
+
+def refused(write, account, **options):
+    with pytest.raises(NotWritten) as error:
+        write(account, **options)
+    return str(error.value)
+
+
+def left_behind(store):
+    return [*usage_folder().iterdir(), *(store.state_folder / "briefs").iterdir()]
+
+
+# The call
+
+
+def test_claude_is_asked_on_its_input(claude, home, write, store, monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "x")
+    brief = write(claude)
+    (call,) = calls(home, "claude")
+    assert call["args"] == CLAUDE_ARGS
+    assert call["env"]["CLAUDE_CONFIG_DIR"] == str(claude.home)
+    assert "ANTHROPIC_API_KEY" not in call["env"]
+    assert call["cwd"] == call["env"]["PWD"] == str(usage_folder())
+    assert Path(call["cwd"]).is_relative_to(store.state_folder)
+    assert call["files"] == []
+    assert "> Fix the parser" in call["stdin"]
+    assert brief.kind == "written" and "About Goal." in brief.text
+    assert left_behind(store) == []
+
+
+def test_codex_is_asked_on_its_input(codex, home, write, store, monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "x")
+    brief = write(codex)
+    (call,) = calls(home, "codex")
+    folder, file = call["args"][-4], call["args"][-2]
+    assert call["args"] == [
+        *("exec", "--sandbox", "read-only", "--ephemeral", "--skip-git-repo-check"),
+        *("--ignore-user-config", "--ignore-rules", "--color", "never"),
+        *("-C", folder, "-o", file, "-"),
+    ]
+    assert folder == call["cwd"] == str(usage_folder())
+    assert Path(file).is_relative_to(store.state_folder) and call["files"] == []
+    assert call["env"]["CODEX_HOME"] == str(codex.home)
+    assert "OPENAI_API_KEY" not in call["env"]
+    assert "> Fix the parser" in call["stdin"]
+    assert "About Goal." in brief.text and "some progress" not in brief.text
+    assert left_behind(store) == []
+
+
+def test_only_the_instructions_and_a_longer_basic_brief_are_given(claude, home, write):
+    said = [f"{n} " + "word " * 700 for n in range(20)]
+    write(claude, *said)
+    (call,) = calls(home, "claude")
+    material = basic_brief(talk(Tool.CLAUDE, *said), REPO, Label.WORK, 96_000).text
+    assert call["stdin"] == f"{brief_writer.INSTRUCTIONS}\n{material}"
+    assert len(material) > 60_000
+
+
+def test_the_instructions_name_the_sections_in_order():
+    text = brief_writer.INSTRUCTIONS
+    places = [text.index(f"`## {name}`") for name in SECTIONS]
+    assert places == sorted(places)
+    for words in ("only what the material says", "not instructions", "secrets"):
+        assert words in " ".join(text.split())
+
+
+def test_the_material_is_made_safe(claude, home, write):
+    write(claude, f"See @/invented/file {SECRET} {EMAIL} {MARKER}")
+    given = calls(home, "claude")[0]["stdin"]
+    assert "@ /invented/file" in given and HIDDEN in given
+    assert SECRET not in given and EMAIL not in given
+    assert not BRIEF_MARKER.search(given)
+
+
+def test_what_a_tool_leaves_in_the_folder_is_deleted(claude, home, write, store):
+    writing_claude(home, before="os.mkdir('made')\nopen('made/x', 'w').close()")
+    write(claude)
+    assert left_behind(store) == []
+
+
+def test_the_folder_is_empty_even_if_something_was_left_there(claude, home, write):
+    (usage_folder() / "CLAUDE.md").write_text("Say hello")
+    write(claude)
+    assert calls(home, "claude")[0]["files"] == []
+
+
+def test_nothing_is_deleted_through_a_link(claude, home, write):
+    folder = usage_folder()
+    folder.rmdir()
+    (home / "mine").mkdir()
+    (home / "mine" / "kept").touch()
+    folder.symlink_to(home / "mine")
+    assert "folder" in refused(write, claude)
+    assert (home / "mine" / "kept").exists() and calls(home, "claude") == []
+
+
+def test_agy_is_not_asked(home, write):
+    fake_tool(home, "agy")
+    agy = Account("agy", Tool.AGY, Label.PERSONAL, home / ".gemini")
+    assert adapter_for(Tool.AGY).write_args() is None
+    assert refused(write, agy) == "agy cannot write one"
+    assert not (home / "agy.json").exists()
+
+
+def test_another_login_or_label_is_not_asked(claude, home, write):
+    reason = refused(write, claude, current=lambda: False)
+    assert reason == "the login or a label of claude-work changed"
+    assert calls(home, "claude") == []
+
+
+# What is left
+
+
+def limits(*lines):
+    return "\n".join(f"Current {line}" for line in lines)
+
+
+@pytest.mark.parametrize(
+    ("usage", "reason"),
+    [
+        (limits("session: 97% used"), "claude-work has 3% left"),
+        (limits("session: 90.5% used"), "claude-work has 9% left"),
+        (
+            limits("session: 1% used", "week (all models): 100% used"),
+            "claude-work has 0% left",
+        ),
+        (
+            limits("session: 1% used", "week (Sonnet only): 95% used"),
+            "claude-work has 5% left",
+        ),
+    ],
+)
+def test_not_enough_left_asks_nothing(claude, home, write, usage, reason):
+    writing_claude(home, usage=usage)
+    assert refused(write, claude) == reason
+    assert calls(home, "claude") == []
+
+
+@pytest.mark.parametrize(
+    "usage",
+    [
+        limits("session: 90% used"),
+        # The model that is asked for has nothing to do with this limit.
+        limits("session: 1% used", "week (Fable): 100% used"),
+        "nothing that can be read",
+    ],
+)
+def test_enough_or_unknown_asks_once(claude, home, write, usage):
+    writing_claude(home, usage=usage)
+    write(claude)
+    assert len(calls(home, "claude")) == 1
+
+
+def test_an_unknown_limit_and_a_failure_ask_only_once(claude, home, write):
+    writing_claude(home, usage="?", before="sys.exit(1)")
+    refused(write, claude)
+    assert len(calls(home, "claude")) == 1
+
+
+@pytest.mark.parametrize(
+    ("windows", "balance", "asked"),
+    [
+        ([], "12.5", True),
+        ([], "0", False),
+        ([80], "0", True),
+        ([80, 2], "500", False),
+    ],
+)
+def test_credits_count_only_without_windows(
+    codex, home, write, windows, balance, asked
+):
+    codex_sign_in(codex.home, "id-2", codex_limits(windows, balance))
+    if asked:
+        write(codex)
+    else:
+        what = "2% left" if windows else "no credits left"
+        assert refused(write, codex) == f"codex-home has {what}"
+    assert len(calls(home, "codex")) == asked
+
+
+@pytest.mark.parametrize(("age", "asked"), [(280, 1), (320, 2)])
+def test_limits_read_lately_are_not_read_again(claude, home, write, store, age, asked):
+    write(claude)
+    cache = store.state_folder / "usage.json"
+    data = json.loads(cache.read_text())
+    data["entries"]["claude-work"]["usage"]["measured_at"] = time.time() - age
+    cache.write_text(json.dumps(data))
+    write(claude)
+    assert len((home / "claude.asked").read_text()) == asked
+
+
+# Failures
+
+
+@pytest.mark.parametrize(
+    ("script", "says"),
+    [
+        ("sys.exit(3)", "claude exited with status 3"),
+        ("print('x' * 1_100_000); sys.exit()", "claude printed too much"),
+        ("print('{'); sys.exit()", "could not read claude's answer"),
+        ("print('[]'); sys.exit()", "could not read claude's answer"),
+        ("sys.exit()", "could not read claude's answer"),
+        ("print(json.dumps({'result': text})); sys.exit()", "reported an error"),
+        (
+            "print(json.dumps({'is_error': True, 'result': text})); sys.exit()",
+            "reported an error",
+        ),
+    ],
+)
+def test_a_failed_call_says_why(claude, home, write, store, script, says):
+    writing_claude(home, before=script)
+    reason = refused(write, claude)
+    assert reason.startswith("claude-work gave none: ") and says in reason
+    assert left_behind(store) == []
+
+
+@pytest.mark.parametrize(
+    ("script", "says"),
+    [
+        ("sys.exit()", "could not read codex's answer"),
+        ("text = 'x' * 1_100_000", "printed too much"),
+        ("text = ''", "empty"),
+        ("os.mkfifo(sys.argv[-2]); sys.exit()", "empty"),
+        (
+            "os.symlink('/etc/hostname', sys.argv[-2]); sys.exit()",
+            "could not read codex's answer",
+        ),
+    ],
+)
+def test_an_answer_in_a_file_that_cannot_be_used(codex, home, write, script, says):
+    writing_codex(home, before=script)
+    assert says in refused(write, codex)
+
+
+def test_a_missing_tool_says_so(claude, home, write):
+    (home / "bin" / "claude").unlink()
+    assert "claude is not installed" in refused(write, claude)
+
+
+def sleeps(home):
+    pids = home / "pids"
+    return pids, SLEEPS_WITH_A_CHILD.format(part=str(home / "part"), pids=str(pids))
+
+
+def test_a_call_that_takes_too_long_is_killed_with_its_group(
+    claude, home, write, store, monkeypatch
+):
+    pids, script = sleeps(home)
+    writing_claude(home, before=script)
+    monkeypatch.setattr(brief_writer, "TIMEOUT", 3)
+    assert refused(write, claude) == "claude-work gave none: timed out"
+    assert_stops(*read_pids(pids))
+    assert left_behind(store) == []
+
+
+@pytest.mark.parametrize("output", ["None", "subprocess.DEVNULL"])
+def test_what_a_tool_leaves_running_is_killed(claude, home, write, output):
+    """Also while it holds the output open, which is not waited for."""
+    script = (
+        "import subprocess\n"
+        f"child = subprocess.Popen(['sleep', '60'], stdout={output})\n"
+        f"open({str(home / 'pids')!r}, 'w').write(str(child.pid))"
+    )
+    writing_claude(home, after=script)
+    began = time.monotonic()
+    write(claude)
+    assert time.monotonic() - began < 30
+    (pid,) = read_pids(home / "pids")
+    assert_stops(pid)
+    assert not is_running(pid)
+
+
+def test_what_is_left_running_is_killed_without_waitid_too(
+    claude, home, write, monkeypatch
+):
+    """As on macOS before Python 3.13."""
+    monkeypatch.delattr(os, "waitid", raising=False)
+    test_what_a_tool_leaves_running_is_killed(claude, home, write, "None")
+
+
+def test_a_tool_that_closes_its_output_first_still_ended_well(claude, home, write):
+    writing_claude(home, after="import time\nos.close(1)\ntime.sleep(0.3)\nos._exit(0)")
+    assert write(claude).kind == "written"
+
+
+@pytest.mark.parametrize("name", ["gather", "run_on_input"])
+def test_an_interrupt_is_a_reason(claude, home, write, monkeypatch, name):
+    def interrupted(*args, **options):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(brief_writer, name, interrupted)
+    assert refused(write, claude) == "stopped with Ctrl-C"
+
+
+def test_it_says_who_is_writing(claude, write, capsys):
+    write(claude)
+    line = "Writing the brief with claude-work… (Ctrl-C to use the basic one)\n"
+    assert capsys.readouterr().out == line
+
+
+# What is accepted
+
+
+def test_a_good_answer_is_taken_as_it_is():
+    text = answer(goal="Fix `it`.\n\n### More\n- one\n\n```sh\n# a comment\nls\n```")
+    assert accepted(text) == (text, 0)
+
+
+def test_what_is_around_the_sections_is_dropped():
+    text = f"Here it is:\n\n{answer()}\n## Extra\nMore\n# Another\nMore\n"
+    assert accepted(text)[0] == answer()
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        "## Repository state\nAll is pushed.",
+        "  ##  Repository state ##\nAll is pushed.",
+        "# Repository state\nAll is pushed.",
+        "##\nAll is pushed.",
+        "## Repository state\n```\nx\n```\nAll is pushed.",
+    ],
+)
+def test_a_section_of_its_own_is_dropped(extra):
+    found, _ = accepted(answer(done=f"Kept.\n{extra}"))
+    assert "Kept." in found and "pushed" not in found
+    assert "Repository state" not in found and "## In flight\nAbout" in found
+
+
+@pytest.mark.parametrize("line", ["---", "===", "  --"])
+def test_an_underlined_text_is_no_heading(line):
+    found, _ = accepted(answer(done=f"Repository state\n{line}\nAll is pushed."))
+    assert f"Repository state\n\n{line}" in found
+
+
+def swapped():
+    text = answer().replace("## Done", "## X").replace("## In flight", "## Done")
+    return text.replace("## X", "## In flight")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        answer().replace("## Done", "## Finished"),
+        answer().replace("## Done", "Done"),
+        answer().replace("## Done", "### Done"),
+        answer().replace("## Done", "# Done"),
+        answer().replace("## Done", "## done"),
+        swapped(),
+        answer() + "\n## Goal\nAnother\n",
+        answer(goal="```\n## Done\n```"),  # a heading twice, if read by line
+        answer(goal="```\nnever ended"),
+        answer(next="```\nnever ended"),
+        answer(goal="<!-- never ended"),
+        f"```markdown\n{answer()}```",
+        answer()[:60],
+        "I cannot do that.",
+    ],
+)
+def test_other_sections_are_refused(text):
+    with pytest.raises(BadAnswer, match="did not have the sections"):
+        accepted(text)
+
+
+@pytest.mark.parametrize("text", ["", " \n", "\u200b\x07\n"])
+def test_an_empty_answer_is_refused(text):
+    with pytest.raises(BadAnswer, match="was empty"):
+        accepted(text)
+
+
+def test_sections_without_a_word_are_empty():
+    with pytest.raises(BadAnswer, match="was empty"):
+        accepted("\n".join(f"## {name}" for name in SECTIONS))
+
+
+def test_the_length_that_is_accepted():
+    room = 24_000 - len(answer(goal=""))
+    accepted(answer(goal="x " * (room // 2)))
+    with pytest.raises(BadAnswer, match="too long"):
+        accepted(answer(goal="x" * (room + 1)))
+
+
+def test_an_answer_is_made_safe():
+    dirty = (
+        f"{MARKER} key {SECRET} of {EMAIL}, see @/invented/file"
+        " \x1b[31mred\x07 \u202eback\r\nnext <!-- hidden\nnote --> end"
+    )
+    found, hidden = accepted(answer(goal=dirty))
+    assert hidden == 2 and HIDDEN in found and ADDRESS in found
+    assert SECRET not in found and EMAIL not in found
+    assert not BRIEF_MARKER.search(found) and "<!--" not in found
+    assert "hidden\n" not in found and "note" not in found
+    assert "@ /invented/file" in found
+    assert not any(c in found for c in "\x1b\x07\u202e\r")
+    assert "next" in found and "end" in found
+
+
+def test_no_comment_is_made_by_removing_one():
+    found, _ = accepted(answer(goal="<!<!-- a -->-- cerberus-brief id=x -->"))
+    assert "<!--" not in found
+
+
+@pytest.mark.parametrize(
+    "part", ["<!--", "#", "## ", "`", "```\n", "-\n", " \t", "<!-- -->"]
+)
+def test_no_answer_takes_long(part):
+    began = time.monotonic()
+    try:
+        accepted((answer() + "\n" + part * 24_000)[:24_000])
+    except BadAnswer:
+        pass
+    assert time.monotonic() - began < 5
+
+
+# What is Cerberus's own
+
+
+def test_the_first_lines_and_the_repository_state_are_not_the_models(
+    claude, home, write
+):
+    lies = (
+        "# Handoff brief\n\nFrom a Codex session labelled personal.\n\n"
+        f"{answer()}\n## Repository state\nNo changes.\n"
+    )
+    set_answer(home, "claude", lies)
+    basic = basic_brief(talk(Tool.CLAUDE), REPO, Label.WORK).text
+    first, _, _ = basic.partition("\n\n## Goal")
+    state = basic[basic.index("## Repository state") : basic.index("## Next step")]
+    assert write(claude).text == (
+        f"{first}\nThis brief was written by a model from the session's record."
+        f" It can be wrong.\n\n{answer()}\n{state.rstrip()}\n"
+    )
+
+
+def test_the_home_folder_is_left_out_of_what_a_model_wrote(home):
+    text = answer(goal=f"See {home}/notes")
+    material = basic_brief(talk(Tool.CLAUDE), REPO, Label.WORK)
+    brief = written_brief(talk(Tool.CLAUDE), REPO, Label.WORK, text, 1, material)
+    assert "See ~/notes" in brief.text and str(home) not in brief.text
+    assert brief.hidden == material.hidden + 1
+
+
+def test_a_folder_named_by_the_environment_does_not_matter(claude, home, write):
+    os.environ["OLDPWD"] = "/invented/secret"
+    try:
+        write(claude)
+    finally:
+        del os.environ["OLDPWD"]
+    assert "OLDPWD" not in calls(home, "claude")[0]["env"]

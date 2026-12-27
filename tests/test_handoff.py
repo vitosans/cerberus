@@ -138,7 +138,9 @@ def hand_off(folder):
 
     def hand_off(*argv, setup="", columns=900, lines=60, **options):
         options = {"columns": columns, "lines": lines, **options}
-        running.append(Running(folder, setup, argv=("handoff", *argv), **options))
+        # What a model writes is tested in test_written_handoff.py.
+        argv = ("handoff", "--basic", *argv)
+        running.append(Running(folder, setup, argv=argv, **options))
         return running[-1]
 
     yield hand_off
@@ -1078,7 +1080,8 @@ def test_the_new_session_of_the_same_label_is_not_asked_about(
 def test_help_says_what_it_does(capsys):
     assert main(["handoff", "--help"]) == 0
     text = " ".join(capsys.readouterr().out.split())
-    assert "cerberus handoff ACCOUNT [--from SOURCE] [--session ID] [-- ARGS]" in text
+    usage = "cerberus handoff ACCOUNT [--from SOURCE] [--session ID] [--basic]"
+    assert f"{usage} [-- ARGS]" in text
     assert "are not checked" in text
     assert main(["--help"]) == 0
     assert "handoff" in capsys.readouterr().out

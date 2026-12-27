@@ -56,6 +56,10 @@ _USAGE_ARGS = (
     "json",
     "--no-session-persistence",
 )
+_WRITE_ARGS = (
+    *("-p", "--tools", "", "--strict-mcp-config", "--setting-sources", ""),
+    *("--no-session-persistence", "--output-format", "json", "--model", "sonnet"),
+)
 _LIMIT_LINE = re.compile(
     r"^Current (?P<name>session|week \([^)\n]*\)): (?P<used>\S+)% used"
     r"(?P<rest>[^\n]*)$",
@@ -533,6 +537,9 @@ class ClaudeAdapter:
 
     def prompt_args(self, prompt: str, before: Sequence[str]) -> tuple[str, ...]:
         return after_options(prompt, before)
+
+    def write_args(self) -> tuple[str, ...]:
+        return _WRITE_ARGS
 
     def sessions(self, account: Account, cwd: Path | None) -> Iterable[Path]:
         """Raises OSError if a folder is there but cannot be listed."""

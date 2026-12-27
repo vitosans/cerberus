@@ -20,6 +20,8 @@ from cerberus.output import HIDDEN
 BRIEF_MARKER = re.compile(
     r"<!-- cerberus-brief id=([^\s>]+) label=(work|personal|unknown) -->"
 )
+# In write_args, for the folder that the tool runs in and the file it answers in.
+EMPTY_FOLDER, ANSWER_FILE = "{folder}", "{answer}"
 _SIGNED_IN_TIMEOUT = 10
 _TITLE_LENGTH = 80
 _LINES_LOOKED_AT = 200
@@ -281,6 +283,15 @@ class Adapter(Protocol):
     def prompt_args(self, prompt: str, before: Sequence[str]) -> tuple[str, ...]:
         """To start a new session with this as the first thing said, after the
         arguments in before."""
+        ...
+
+    def write_args(self) -> tuple[str, ...] | None:
+        """To answer the text on its input once, without tools and with nothing
+        saved. None if the tool cannot.
+
+        EMPTY_FOLDER and ANSWER_FILE stand for paths. Without ANSWER_FILE it
+        prints a JSON object with the answer in "result".
+        """
         ...
 
     def sessions(self, account: Account, cwd: Path | None) -> Iterable[Path]: ...

@@ -18,6 +18,7 @@ from cerberus.account_commands import (
 from cerberus.adapters import adapter_for
 from cerberus.brief import BUDGET, Brief, basic_brief
 from cerberus.brief_store import Stored, fits, keep, prompt, replace_text
+from cerberus.brief_writer import NotWritten, write_brief
 from cerberus.conversation import NoConversation, read_conversation
 from cerberus.labels import label_advice, sign_in_command
 from cerberus.launch import as_signed_in, find_program, login_key, read_login
@@ -26,7 +27,7 @@ from cerberus.policy import Decision, decide_handoff
 from cerberus.repo_state import repo_state
 from cerberus.sessions import SessionIndex
 from cerberus.sessions_command import cannot_list
-from cerberus.store import Store
+from cerberus.store import Store, StoreError
 
 _SUPPORTED = (Tool.CLAUDE, Tool.CODEX)
 _LEAST_BUDGET = 2_000  # characters
@@ -56,6 +57,7 @@ class Draft:
     hidden: int  # how many secrets and addresses were replaced
     shortened: bool
     turns_left_out: bool
+    origin: str = "basic"  # who wrote it, or why nobody did
 
     @property
     def prompt(self) -> str:
@@ -198,21 +200,35 @@ def crosses(route: Route, content: Label, store: Store) -> bool:
     )
 
 
+def _fits_as_prompt(brief: Brief, label: Label) -> bool:
+    # As it will be, but for its ID: only a brief that is used gets one.
+    trial = Stored("0" * 16, Path(), label, brief.kind, brief.text)
+    return fits(prompt(trial, trial.text))
+
+
 def _that_fits(make: Callable[[int], Brief], label: Label) -> Brief:
     """The longest brief of which the prompt can be given to a tool."""
     budget = BUDGET
     while budget >= _LEAST_BUDGET:
         brief = make(budget)
-        # As it will be, but for its ID: only the brief that is used gets one.
-        trial = Stored("0" * 16, Path(), label, brief.kind, brief.text)
-        if fits(prompt(trial, trial.text)):
+        if _fits_as_prompt(brief, label):
             return brief
         budget //= 2
     raise CommandError("The brief is too long to start a tool with.")
 
 
-def make_draft(route: Route, found: Found, store: Store, cwd: Path) -> Draft:
-    """Read the session and the repository, and store a brief of them."""
+def _stored(brief: Brief, found: Found, store: Store, origin: str) -> Draft:
+    """Raises StoreError."""
+    stored, hidden = keep(store, brief, found.content, found.session)
+    hidden += brief.hidden
+    return Draft(stored, hidden, brief.shortened, brief.turns_left_out, origin)
+
+
+def make_drafts(
+    route: Route, found: Found, store: Store, cwd: Path, *, only_basic: bool = False
+) -> tuple[Draft, ...]:
+    """Read the session and the repository, and store the briefs of them: the one
+    that the source writes, if it can, and always the basic one."""
     session, content = found.session, found.content
     try:
         conversation = read_conversation(session)
@@ -226,8 +242,27 @@ def make_draft(route: Route, found: Found, store: Store, cwd: Path) -> Draft:
     brief = _that_fits(
         lambda budget: basic_brief(conversation, repo, content, budget), content
     )
-    stored, hidden = keep(store, brief, content, session)
-    return Draft(stored, brief.hidden + hidden, brief.shortened, brief.turns_left_out)
+    basic = _stored(brief, found, store, "basic")
+    if only_basic:
+        return (basic,)
+    source = route.source
+    try:
+        written = write_brief(
+            source,
+            conversation,
+            repo,
+            content,
+            store,
+            lambda: is_current(route, found, store, cwd),
+        )
+        if not _fits_as_prompt(written, content):
+            raise NotWritten("the written one is too long to start a tool with")
+        return _stored(written, found, store, f"written by {source.name}"), basic
+    except NotWritten as error:
+        reason = str(error)
+    except StoreError:
+        reason = "the written one cannot be stored"
+    return (replace(basic, origin=f"basic · {reason}"),)
 
 
 def with_text(draft: Draft, text: str, store: Store) -> Draft:

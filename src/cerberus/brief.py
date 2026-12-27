@@ -46,6 +46,9 @@ _TRUST = (
     "For what has changed, trust this over the conversation above: it was read when"
     " the brief was made."
 )
+_WRITTEN = (
+    "This brief was written by a model from the session's record. It can be wrong."
+)
 _NEXT_STEP = (
     "Not stated. Read the end of the conversation and check the repository, then say"
     " what you take the goal and the next step to be before changing anything."
@@ -61,7 +64,7 @@ _RECENT = 1  # where the conversation is among the sections that can be shortene
 @dataclass(frozen=True)
 class Brief:
     text: str  # Markdown, without the marker line
-    kind: str  # "basic"
+    kind: str  # "basic" or "written"
     hidden: int  # replacements made by redaction, in all that went in
     shortened: bool  # whether anything was left out, by the reader too
     turns_left_out: bool = False  # whether earlier turns were, to fit the budget
@@ -82,12 +85,9 @@ def basic_brief(
     conversation = _conversation_without(person, conversation)
     failures = _failures(conversation.calls)
     goal = next((turn for turn in conversation.turns if turn.role == "user"), None)
-    start = (
-        "# Handoff brief\n\n"
-        f"From {_TOOLS[conversation.tool]} session labelled {label.value}{folder}.\n"
-        f"{_NOTICE}\n\n" + _section("Goal", _quoted(goal.text) if goal else _NO_GOAL)
-    )
-    end = _section("Repository state", _repository(_repo_without(person, repo)))
+    start = _first_lines(conversation, label, folder)
+    start += "\n" + _section("Goal", _quoted(goal.text) if goal else _NO_GOAL)
+    end = _repository_section(repo, person)
     end += "\n" + _section("Next step", _NEXT_STEP)
     middle, was_cut = _fitted(
         (
@@ -113,6 +113,40 @@ def basic_brief(
         shortened=any(was_cut) or over_limit or conversation.shortened,
         turns_left_out=was_cut[_RECENT],
     )
+
+
+def written_brief(
+    conversation: Conversation,
+    repo: RepoState | Unreadable | None,
+    label: Label,
+    sections: str,
+    hidden: int,
+    material: Brief,
+) -> Brief:
+    """What a model wrote from the material, between Cerberus's own first lines and
+    repository state. hidden is how much was replaced in it since."""
+    person = _Person.current()
+    folder, _ = _folder(conversation.cwd, person)
+    start = f"{_first_lines(conversation, label, folder)}{_WRITTEN}\n"
+    end = _repository_section(repo, person)
+    return replace(
+        material,
+        text="\n".join((start, person.left_out(sections), end)),
+        kind="written",
+        hidden=material.hidden + hidden,
+    )
+
+
+def _first_lines(conversation: Conversation, label: Label, folder: str) -> str:
+    return (
+        "# Handoff brief\n\n"
+        f"From {_TOOLS[conversation.tool]} session labelled {label.value}{folder}.\n"
+        f"{_NOTICE}\n"
+    )
+
+
+def _repository_section(repo: RepoState | Unreadable | None, person: "_Person") -> str:
+    return _section("Repository state", _repository(_repo_without(person, repo)))
 
 
 def _fitted(sections: tuple[_Fit, ...], room: int) -> tuple[list[str], list[bool]]:

@@ -11,6 +11,8 @@ import shutil
 import stat
 import tempfile
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -25,7 +27,7 @@ KEPT_DAYS = 30
 _SECONDS_PER_DAY = 86_400
 _MOST_TRIES = 5  # to find an ID that is not taken
 
-_EDIT_FOLDER = re.compile(r"edit-[a-z0-9_]{8}")  # as tempfile names it
+_OWN_FOLDER = re.compile(r"(?:edit|answer)-[a-z0-9_]{8}")  # as tempfile names it
 _MENTION = re.compile(r"(?<![^\s\"'`(\[{<>|*,;:=])@+(?=[^\s@])")
 
 _INSTRUCTIONS = """\
@@ -54,7 +56,36 @@ def _folder(store: Store) -> Path:
     return store.state_folder / "briefs"
 
 
-def _safe(text: str) -> tuple[str, int]:
+def _checked_folder(store: Store) -> Path:
+    """Raises StoreError if it is not in the state folder."""
+    folder = _folder(store)
+    if folder.is_symlink():
+        raise StoreError(f"cannot write a brief: {folder} is a link")
+    return folder
+
+
+def _own_folder(store: Store, kind: str) -> Path:
+    """A new private folder beside the briefs, which the caller deletes. Raises
+    StoreError."""
+    briefs = _checked_folder(store)
+    try:
+        return Path(tempfile.mkdtemp(prefix=f"{kind}-", dir=briefs))
+    except OSError as error:
+        raise StoreError(f"cannot write in {briefs}: {error}") from error
+
+
+@contextmanager
+def answer_folder(store: Store) -> Iterator[Path]:
+    """A private folder for as long as a model is asked for a brief. Raises
+    StoreError."""
+    folder = _own_folder(store, "answer")
+    try:
+        yield folder
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def made_safe(text: str) -> tuple[str, int]:
     """Without secrets, control characters, brief markers or mentions of files,
     and how many secrets and addresses were hidden."""
     text, hidden = redact(text.replace("\r\n", "\n"))
@@ -81,10 +112,7 @@ def _path(store: Store, brief_id: str) -> Path:
     """Where the brief is written. Raises StoreError if that is not in the
     state folder."""
     _check_id(brief_id)
-    folder = _folder(store)
-    if folder.is_symlink():
-        raise StoreError(f"cannot write a brief: {folder} is a link")
-    return folder / f"{brief_id}.md"
+    return _checked_folder(store) / f"{brief_id}.md"
 
 
 def keep(
@@ -92,7 +120,7 @@ def keep(
 ) -> tuple[Stored, int]:
     """Write the brief and record it, and tell how many secrets and addresses
     were still hidden in it. Raises StoreError if it cannot."""
-    safe, hidden = _safe(brief.text)
+    safe, hidden = made_safe(brief.text)
     for tries_left in reversed(range(_MOST_TRIES)):
         brief_id = secrets.token_hex(8)
         path = _path(store, brief_id)
@@ -112,7 +140,7 @@ def replace_text(store: Store, stored: Stored, text: str) -> tuple[Stored, int]:
     """For a brief that the user edited: the same ID and label with new text, and
     how many secrets and addresses were hidden. Raises StoreError."""
     path = _path(store, stored.id)
-    safe, hidden = _safe(text)
+    safe, hidden = made_safe(text)
     write_private_text(path, safe)
     return replace(stored, path=path, text=safe), hidden
 
@@ -124,18 +152,13 @@ def marker(brief_id: str, label: Label) -> str:
 
 def is_blank(text: str) -> bool:
     """Whether nothing would be left to read of it."""
-    return not _safe(text)[0].strip()
+    return not made_safe(text)[0].strip()
 
 
 def edit_copy(store: Store, stored: Stored) -> Path:
     """A private copy of the brief for an editor. It has a folder of its own, for
     what an editor puts beside it, which the caller deletes. Raises StoreError."""
-    briefs = _path(store, stored.id).parent
-    try:
-        folder = tempfile.mkdtemp(prefix="edit-", dir=briefs)
-    except OSError as error:
-        raise StoreError(f"cannot write in {briefs}: {error}") from error
-    copy = Path(folder) / "brief.md"
+    copy = _own_folder(store, "edit") / "brief.md"
     write_private_text(copy, stored.text)
     return copy
 
@@ -145,7 +168,7 @@ def prompt(stored: Stored, text: str) -> str:
     instructions, then the brief. Raises StoreError if the ID is not one."""
     _check_id(stored.id)
     # Made safe here too: a marker in the text would count for the new session.
-    return f"{marker(stored.id, stored.label)}\n{_INSTRUCTIONS}\n{_safe(text)[0]}"
+    return f"{marker(stored.id, stored.label)}\n{_INSTRUCTIONS}\n{made_safe(text)[0]}"
 
 
 def fits(prompt: str) -> bool:
@@ -162,7 +185,8 @@ def issued(store: Store, brief_id: str) -> Label | None:
 
 
 def _delete_if_old(entry: os.DirEntry, limit: float) -> bool:
-    """Whether it was a brief, or the folder of an edit, and is now deleted."""
+    """Whether it was a brief, or the folder of an edit or answer, and is now
+    deleted."""
     info = entry.stat(follow_symlinks=False)
     if info.st_mtime >= limit:
         return False
@@ -170,14 +194,14 @@ def _delete_if_old(entry: os.DirEntry, limit: float) -> bool:
     if stat.S_ISREG(info.st_mode) and extension == ".md" and BRIEF_ID.fullmatch(name):
         os.unlink(entry.path)
         return True
-    if stat.S_ISDIR(info.st_mode) and _EDIT_FOLDER.fullmatch(entry.name):
+    if stat.S_ISDIR(info.st_mode) and _OWN_FOLDER.fullmatch(entry.name):
         shutil.rmtree(entry.path)
         return True
     return False
 
 
 def clear_old(store: Store, now: float) -> int:
-    """Delete briefs, and what is left of edits, that are older than KEPT_DAYS, and
+    """Delete briefs, and what is left of edits and answers, that are older than KEPT_DAYS, and
     return how many.
 
     The records of briefs stay. What cannot be deleted is left for next time.

@@ -7,18 +7,21 @@ never passed on, as it could hold anything.
 import math
 import os
 import selectors
+import shutil
 import signal
 import subprocess
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, suppress
 from datetime import datetime
 from pathlib import Path
+from typing import IO
 
 USAGE_TIMEOUT = 30.0
 _DRAIN_WAIT = 1.0
 _CHUNK = 65536
+_END_CHECK = 0.05  # seconds between looks at whether a program has ended
 
 
 class UsageError(Exception):
@@ -46,6 +49,34 @@ def usage_folder() -> Path:
     except OSError:
         raise UsageError("cannot make the folder to run in") from None
     return folder
+
+
+def _empty(folder: Path) -> None:
+    """Raises OSError, also if the folder is a link: that is not Cerberus's own."""
+    if folder.is_symlink():
+        raise OSError("the folder is a link")
+    with os.scandir(folder) as entries:
+        for entry in list(entries):
+            if entry.is_dir(follow_symlinks=False):
+                shutil.rmtree(entry.path)
+            else:
+                os.unlink(entry.path)
+
+
+@contextmanager
+def emptied_usage_folder() -> Iterator[Path]:
+    """The folder that the tools run in, without what one left there, before and
+    after. Raises UsageError if it cannot be emptied before."""
+    folder = usage_folder()
+    try:
+        _empty(folder)
+    except OSError:
+        raise UsageError("cannot empty the folder to run in") from None
+    try:
+        yield folder
+    finally:
+        with suppress(OSError):  # the next one tries again
+            _empty(folder)
 
 
 def signal_group(process: subprocess.Popen) -> None:
@@ -175,7 +206,7 @@ def _spawn(
 
 @contextmanager
 def started(
-    argv: Sequence[str], env: Mapping[str, str], **pipes: int
+    argv: Sequence[str], env: Mapping[str, str], **pipes: int | IO[bytes]
 ) -> Iterator[subprocess.Popen]:
     """The program in its own group, among the children this thread records in.
 
@@ -240,6 +271,74 @@ def run_tool(
         except BaseException:
             kill(process)
             raise
+    if process.returncode != 0:
+        raise UsageError(f"{argv[0]} exited with status {process.returncode}")
+    return output
+
+
+def _has_ended(process: subprocess.Popen) -> bool:
+    """Without reaping it where that is possible, as its number stays its own."""
+    if not hasattr(os, "waitid"):  # macOS before Python 3.13
+        return process.poll() is not None
+    options = os.WEXITED | os.WNOWAIT | os.WNOHANG
+    return os.waitid(os.P_PID, process.pid, options) is not None
+
+
+def _kill_rest(process: subprocess.Popen) -> None:
+    """Kill what is left of its group, right after it was seen to have ended."""
+    with suppress(ProcessLookupError, PermissionError):
+        os.killpg(process.pid, signal.SIGKILL)
+
+
+def _read_to_the_end(process: subprocess.Popen, most: int, timeout: float) -> bytes:
+    """What the program printed until it ended itself, whatever else still holds
+    its output open. The rest of its group is killed then.
+
+    Raises TimeoutExpired if that takes too long, UsageError if it is too much.
+    """
+    deadline = time.monotonic() + timeout
+    output, is_open, has_ended = bytearray(), True, False
+    with selectors.DefaultSelector() as selector:
+        selector.register(process.stdout, selectors.EVENT_READ)
+        while True:
+            if not has_ended and _has_ended(process):
+                has_ended = True
+                _kill_rest(process)
+            if not has_ended and time.monotonic() > deadline:
+                raise subprocess.TimeoutExpired(process.args, timeout)
+            # All that it printed is there by the time it has ended.
+            pause = 0 if has_ended else _END_CHECK
+            if not is_open:
+                time.sleep(pause)
+            elif selector.select(pause):
+                chunk = os.read(process.stdout.fileno(), _CHUNK)
+                output += chunk
+                is_open = bool(chunk)
+                if len(output) > most:
+                    raise UsageError(f"{process.args[0]} printed too much")
+                continue
+            if has_ended:
+                return bytes(output)
+
+
+def run_on_input(
+    argv: Sequence[str],
+    env: Mapping[str, str],
+    given: IO[bytes],
+    timeout: float,
+    most_output: int,
+) -> bytes:
+    """Like run_tool, for a program that reads an open file as its input.
+
+    Nothing that it started in its group outlives it.
+    """
+    with started(argv, env, stdin=given, stderr=subprocess.DEVNULL) as process:
+        try:
+            output = _read_to_the_end(process, most_output, timeout)
+        except subprocess.TimeoutExpired:
+            raise UsageError("timed out") from None
+        finally:
+            _stop_reading(process)
     if process.returncode != 0:
         raise UsageError(f"{argv[0]} exited with status {process.returncode}")
     return output

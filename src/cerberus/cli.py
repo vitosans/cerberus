@@ -184,7 +184,9 @@ def _sessions(args: argparse.Namespace, store: Store) -> int:
 
 def _handoff(args: argparse.Namespace, store: Store) -> int:
     cwd = _here()
-    agreed = review_handoff(args.account, args.source, args.session, store, cwd)
+    agreed = review_handoff(
+        args.account, args.source, args.session, store, cwd, only_basic=args.basic
+    )
     if agreed is None:
         say("Not started.")
         return _FAILED
@@ -420,8 +422,10 @@ def _add_handoff_command(commands: argparse._SubParsersAction) -> None:
         "handoff",
         help=about,
         description=f"{about}. The brief is shown first, to view, edit or send. "
-        f"Nothing is sent before that. {_NOT_CHECKED}",
-        usage="cerberus handoff ACCOUNT [--from SOURCE] [--session ID] [-- ARGS]",
+        "The account being left writes it if it has enough left. The other one is "
+        f"sent nothing before you say so. {_NOT_CHECKED}",
+        usage="cerberus handoff ACCOUNT [--from SOURCE] [--session ID] [--basic] "
+        "[-- ARGS]",
         allow_abbrev=False,
     )
     handoff.add_argument("account", metavar="ACCOUNT", help="the account to start")
@@ -435,6 +439,9 @@ def _add_handoff_command(commands: argparse._SubParsersAction) -> None:
         "--session",
         metavar="ID",
         help="the session, or the start of its ID, if not the newest here",
+    )
+    handoff.add_argument(
+        "--basic", action="store_true", help="make the brief without a model"
     )
     handoff.set_defaults(handler=_handoff, takes_rest=True)
 
