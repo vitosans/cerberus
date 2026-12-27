@@ -19,6 +19,7 @@ from cerberus.usage_table import cut, text_width
 _HELP = " ←→ or a number to choose  ⏎ hand off  q back"
 _HELP_NONE = " q back"
 _MOVES = {**MOVES, "left": -1, "right": 1}
+_NAME_IN_REASON = 24  # columns, so that the command after it fits in 80
 _NO_OTHER = (
     "There is no other account to hand it off to. To add one: cerberus account add"
 )
@@ -78,10 +79,8 @@ def _message(choice: Choice) -> str:
     chosen = choice.destinations[choice.selected]
     if chosen.label is not Label.UNKNOWN:
         return ""
-    return (
-        f"Refused: Cerberus cannot tell whether {chosen.account.name} is work or "
-        "personal. To see why: cerberus doctor"
-    )
+    name = cut(chosen.account.name, _NAME_IN_REASON)
+    return f"Refused: {name} is unlabelled. To see why: cerberus doctor"
 
 
 def _cell(number: int, destination: Destination, selected: bool, marks: bool) -> str:

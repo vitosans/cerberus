@@ -2,6 +2,7 @@
 
 import json
 import re
+import time
 from dataclasses import replace
 
 import pytest
@@ -100,8 +101,15 @@ def test_an_unlabelled_account_is_not_chosen_and_says_why():
     assert on_key(before, "enter") == (before, None)
     text = "\n".join(render(before, 120, 24))
     assert "n2 (unlabelled)" in text
-    assert "Refused: Cerberus cannot tell whether n2 is work or personal" in text
+    assert "Refused: n2 is unlabelled. To see why: cerberus doctor" in text
     assert "Refused" not in "\n".join(render(choice(P, U), 120, 24))
+
+
+@pytest.mark.parametrize("name", ["claude-personal", "n" * 90])
+def test_the_command_in_the_reason_fits_80_columns(name):
+    unlabelled = Destination(Account(name, Tool.CODEX, U, "/invented"), U)
+    lines = render(Choice("Garden", (unlabelled,)), 79, 24)
+    assert any(line.endswith("cerberus doctor") for line in lines)
 
 
 def test_without_an_account_no_key_chooses():
@@ -224,12 +232,42 @@ def test_keys_typed_before_the_choice_do_not_answer_it(two, codex, store, sessio
     assert briefs(store) == []
 
 
+SLOW = """
+import os, time
+from cerberus import sessions_command
+real = sessions_command.choice_for
+def slow(*args):
+    open({asked!r}, "w").close()
+    while not os.path.exists({typed!r}):
+        time.sleep(0.01)
+    return real(*args)
+sessions_command.choice_for = slow
+"""
+
+
+def test_keys_typed_while_the_choice_is_made_do_not_answer_it(
+    two, codex, home, store, sessions
+):
+    asked, typed = home / "asked", home / "typed"
+    running = sessions(setup=SLOW.format(asked=str(asked), typed=str(typed)))
+    running.until("h hand off")
+    running.type("h")
+    running.until(lambda _: asked.exists())
+    running.type("1")
+    time.sleep(0.2)  # until the terminal has it
+    typed.touch()
+    running.until(WHERE)
+    running.type("q")
+    running.until("h hand off")
+    assert briefs(store) == []
+
+
 def test_an_unlabelled_account_is_shown_and_refused(two, codex, home, store, sessions):
     store.save_account(replace(codex, label=Label.UNKNOWN))
     running = sessions()
     assert "codex-home (unlabelled)" in choosing(running)
     running.type("1\r")
-    assert "cannot tell whether codex-home is work" in running.until("Refused")
+    assert "codex-home is unlabelled" in running.until("Refused")
     running.type("q")
     running.until("h hand off")
     assert briefs(store) == []
