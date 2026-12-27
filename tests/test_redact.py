@@ -576,6 +576,21 @@ def test_the_id_of_a_key_is_none(text):
     assert redact(text.format(RANDOM)) == (text.format(RANDOM), 0)
 
 
+def test_a_secret_id_in_a_table_of_vault():
+    """Its accessor names it, and nobody can sign in with that."""
+    secret, accessor = (
+        "-".join((digits * 8, "1b2c", "4d5e", "8f90", digits * 12)) for digits in "3a"
+    )
+    table = (
+        "Key                   Value\n---                   -----\n"
+        "secret_id             {}\n"
+        f"secret_id_accessor    {accessor}\n"
+        "secret_id_num_uses    0\nsecret_id_ttl         0s\n"
+    )
+
+    assert redact(table.format(secret)) == (table.format(HIDDEN), 1)
+
+
 def test_talk_of_a_secret_id_stays():
     text = "a secret_id parameter, and secret_id something-quite-long or secret_id 12"
     assert redact(text) == (text, 0)
@@ -845,6 +860,16 @@ def test_every_pattern_has_a_worst_text():
 
 @pytest.mark.parametrize("unit", WORST.values())
 def test_two_megabytes_take_seconds(unit):
+    assert _seconds(unit, 2_000_000) < 15
+
+
+@pytest.mark.parametrize("spaces", [40, 41, 1_999_991])
+def test_a_secret_id_before_very_many_spaces(spaces):
+    unit = "secret_id" + " " * spaces
+    text = unit * (2_000_000 // len(unit))
+    start = time.perf_counter()
+    assert not list(secret_patterns.SECRET_ID.finditer(text))
+    assert time.perf_counter() - start < 1
     assert _seconds(unit, 2_000_000) < 15
 
 
