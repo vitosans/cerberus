@@ -43,7 +43,7 @@ from cerberus.brief_writer import (
 )
 from cerberus.conversation import Conversation, Turn
 from cerberus.models import Account, Label, Tool
-from cerberus.redact import ADDRESS, HIDDEN, redact
+from cerberus.redact import ADDRESS, HIDDEN
 from cerberus.repo_state import RepoState
 
 # Invented, and put together here so that no scanner takes it for a real one.
@@ -170,7 +170,7 @@ def test_turns_stay_apart_in_the_material(claude, home, write):
     start, end = (f"-----{word} " + "PRIVATE KEY-----" for word in ("BEGIN", "END"))
     write(claude, "goal", f"it starts with {start}", "go on", f"and ends with {end}")
     given = calls(home, "claude")[0]["stdin"]
-    assert given.count("**You:**") == 3 and "> go on" in given
+    assert given.count("**You:**") == 3 and "> goal" in given
 
 
 @pytest.fixture
@@ -676,16 +676,16 @@ def test_a_value_that_reads_as_a_secret_once_it_is_rendered_is_refused():
     assert code in accepted(answer(goal=code))[0]
 
 
-def test_talk_of_a_key_does_not_go_on_in_the_repository_state():
-    """All from there on would be hidden, and that state with it."""
+def test_talk_of_a_key_that_would_hide_the_repository_state_is_refused():
+    """All from there on is hidden, but for the lines of Cerberus's own."""
     sections = accepted(answer(next="-----BEGIN " + "PRIVATE KEY-----")).text
     repo = replace(REPO, changed=("M " + "Abcd/Efg1" * 6,))
     conversation = talk(Tool.CLAUDE)
     material = basic_brief(conversation, repo, Label.WORK)
     brief = written_brief(conversation, repo, Label.WORK, sections, 0, material)
-    assert "## Repository state" not in redact(brief.text)[0]
-    check_whole(brief.text, sections)
-    assert made_safe(brief.text) == (brief.text, 0)
+    assert "Abcd/Efg1" not in made_safe(brief.text)[0]
+    with pytest.raises(BadAnswer, match="could not be made safe"):
+        check_whole(brief.text, sections)
 
 
 @pytest.mark.parametrize("change", ["\n## Repository state\nx", "\n```\nx", "\n# x"])

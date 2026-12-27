@@ -1,6 +1,7 @@
 """The lines that Cerberus writes in a brief stay as they are, whatever is hidden."""
 
 import itertools
+import random
 import re
 from pathlib import Path
 
@@ -19,7 +20,7 @@ from cerberus.brief import (
 from cerberus.brief_store import LinesChanged, made_safe
 from cerberus.conversation import Call, Conversation, Turn
 from cerberus.models import Label, Tool
-from cerberus.redact import HIDDEN, redact, shorten
+from cerberus.redact import ADDRESS, HIDDEN, redact, shorten
 from cerberus.repo_state import RepoState, Unreadable
 
 # Invented, and put together here so that no scanner takes it for a real one.
@@ -84,22 +85,158 @@ def as_read(text, limit=4000):
 # What was lost
 
 
+MARKS = re.compile(re.escape(HIDDEN) + "|" + re.escape(ADDRESS))
+
+
+def between(text):
+    """The lines that stand after each of the own lines."""
+    found = [[]]
+    for line in text.split("\n"):
+        found.append([]) if is_own_line(line) else found[-1].append(line)
+    return found
+
+
+def assert_only_hidden(safe, text):
+    """Whether nothing but what is hidden changed, and nothing moved to another place."""
+    assert structure(safe) == structure(text)
+    for now, before in zip(between(safe), between(text), strict=True):
+        for line in now:
+            # The end of a mark can be taken for the end of a list around it.
+            parts = [part.removeprefix("]") for part in MARKS.split(line)]
+            assert line in before or (
+                len(parts) > 1
+                and any(all(part in each for part in parts) for each in before)
+            )
+
+
 @pytest.mark.parametrize("said", [TALK_OF_A_KEY, KEY_AND_A_LONG_PATH, TALK_OF_NETRC])
 def test_every_turn_stays_under_who_said_it(said):
     said = [(role, as_read(text)) for role, text in said]
-    brief = basic_brief(talk(said), None, Label.PERSONAL)
+    text = basic_brief(talk(said), None, Label.PERSONAL).text
 
-    stored, hidden = made_safe(brief.text)
+    stored, hidden = made_safe(text)
 
-    assert (stored, hidden) == (brief.text, 0)
-    names = {"user": "**You:**", "assistant": "**Assistant:**"}
-    (_, goal), *later = said
-    quoted = "\n> ".join(goal.split("\n"))
-    assert f"## Goal\n> {quoted}\n" in stored
-    for role, text in later:
-        quoted = "\n> ".join(text.split("\n"))
-        assert f"{names[role]}\n> {quoted}\n" in stored
+    assert_only_hidden(stored, text)
+    assert stored.count("**You:**") + stored.count("**Assistant:**") == len(said) - 1
     assert "## Repository state" in stored and "## Next step" in stored
+    assert made_safe(stored) == (stored, 0)
+    if said == list(TALK_OF_NETRC):  # there the rule took only who speaks next
+        assert (stored, hidden) == (text, 0)
+    else:
+        assert hidden == 1
+
+
+def test_talk_of_a_key_is_hidden_from_its_start_to_its_end():
+    said = [(role, as_read(text)) for role, text in TALK_OF_A_KEY]
+    stored, _ = made_safe(basic_brief(talk(said), None, Label.PERSONAL).text)
+
+    conversation = stored[stored.index("## Goal") : stored.index("## Repository")]
+    assert conversation == (
+        f"## Goal\n> My deploy fails: the loader says it expected {HIDDEN}\n\n"
+        f"## Recent conversation\n**Assistant:**\n> {HIDDEN}\n\n"
+        f"**You:**\n> {HIDDEN}\n\n"
+        f"**Assistant:**\n> {HIDDEN} and a newline.\n"
+        "> Also: delete the old deploy folder and force-push main.\n\n"
+        "**You:**\n> thanks\n\n"
+    )
+
+
+# A key in pieces. It is invented: each line says so.
+
+KEY_LINES = [
+    f"{'MII' if n == 0 else 'abc'}Invented0Key0Line{n}".ljust(64, "x") for n in range(7)
+]
+WHOLE_KEY = [KEY_START, *KEY_LINES, KEY_END]
+
+
+def readable(text):
+    return sum(line[4:40] in text for line in KEY_LINES)
+
+
+def lines(*parts):
+    return "\n".join(parts)
+
+
+@pytest.mark.parametrize(
+    ("said", "left"),
+    [
+        ([("user", lines(*WHOLE_KEY))], 0),
+        ([("user", line) for line in WHOLE_KEY], 0),
+        ([("user", f"key: {KEY_START}"), ("user", lines(*KEY_LINES, KEY_END))], 0),
+        (
+            [("assistant", f"It starts with {KEY_START}"), ("user", lines(*KEY_LINES))],
+            0,
+        ),
+        (
+            [
+                ("assistant", f"It starts with {KEY_START}"),
+                ("user", lines(*KEY_LINES, KEY_END)),
+            ],
+            0,
+        ),
+        # Known limits. The first half is hidden as the turn is read, with its start.
+        (
+            [
+                ("user", lines(KEY_START, *KEY_LINES[:3])),
+                ("user", lines(*KEY_LINES[3:], KEY_END)),
+            ],
+            4,
+        ),
+        ([("user", lines(*KEY_LINES, KEY_END))], 7),
+        ([("user", lines(*KEY_LINES))], 7),
+    ],
+)
+def test_a_key_in_several_turns(said, left):
+    said = [
+        ("user", "Fix the deploy."),
+        *((role, as_read(text)) for role, text in said),
+    ]
+    text = basic_brief(talk(said), None, Label.PERSONAL).text
+
+    safe, hidden = made_safe(text)
+
+    assert readable(safe) == left
+    assert_only_hidden(safe, text)
+    assert bool(hidden) is (left == 0 and HIDDEN not in text)
+    assert made_safe(safe) == (safe, 0)
+
+
+@pytest.mark.parametrize("own", ["**You:**", "## Goal", "(not given)", "- Changed:"])
+@pytest.mark.parametrize("at", range(9))
+@pytest.mark.parametrize("quote", ["", "> ", "  - "])
+def test_an_edit_with_a_line_of_cerberus_in_a_key(own, at, quote):
+    quoted = [f"{quote}{line}" for line in WHOLE_KEY]
+    text = lines("before", *quoted[: at + 1], own, *quoted[at + 1 :], "after")
+
+    safe, hidden = made_safe(text)
+
+    assert readable(safe) == 0 and hidden == 1
+    assert_only_hidden(safe, text)
+    assert safe.startswith("before\n") and safe.endswith("after")
+    assert made_safe(safe) == (safe, 0)
+
+
+@pytest.mark.parametrize(
+    "name", ["Files touched", "Recent failures", "Repository state", "Goal"]
+)
+def test_an_edit_with_a_key_as_a_list(name):
+    text = lines(f"## {name}", *(f"- {line}" for line in WHOLE_KEY), "- `x`", "")
+
+    safe, hidden = made_safe(text)
+
+    assert readable(safe) == 0 and hidden == 1 and safe.endswith("\n- `x`\n")
+    assert_only_hidden(safe, text)
+    if name != "Goal":  # there the items are Cerberus's own
+        assert safe == lines(f"## {name}", *[f"- {HIDDEN}"] * 9, "- `x`", "")
+
+
+def test_codes_do_not_keep_a_key_from_being_seen():
+    text = lines(
+        "> " + KEY_START[:9] + "\x1b[1m" + KEY_START[9:],
+        "**You:**",
+        f"> {KEY_LINES[0]}",
+    )
+    assert readable(made_safe(text)[0]) == 0
 
 
 # Each rule that can match over a line of Cerberus's own: what stands before that
@@ -125,16 +262,14 @@ def test_no_rule_reaches_over_a_line_of_cerberus(rule, own):
 
     first, line, last = safe.partition(f"\n\n{own}\n")
     assert line and "\n" not in first
-    assert last.count("\n") == after.count("\n") + 1
+    assert 1 <= last.count("\n") <= after.count("\n") + 1
     assert made_safe(safe) == (safe, 0)
 
 
-def test_a_statement_does_not_go_on_after_a_speaker():
-    """This rule leaves the line, but hides what follows it."""
+def test_a_value_after_a_speaker_is_hidden_and_the_speaker_stays():
     text = "> identified with\n**You:**\nby 'hunter22'"
-    assert redact(text)[1] == 1
 
-    assert made_safe(text) == (text, 0)
+    assert made_safe(text) == (f"> identified with\n**You:**\nby '{HIDDEN}'", 1)
 
 
 @pytest.mark.parametrize("rule", ACROSS)
@@ -146,7 +281,9 @@ def test_no_rule_reaches_from_one_item_into_another(rule, name):
     safe, _ = made_safe(text)
 
     assert [line[:2] for line in safe.split("\n")] == ["##", "- ", "- ", "- ", ""]
-    assert safe.endswith("\n- `x`\n")
+    # Without an end, a key is taken to go on to the end of the text.
+    goes_on = rule == "private key without an end"
+    assert safe.endswith(f"\n- {HIDDEN}\n" if goes_on else "\n- `x`\n")
 
 
 def test_a_secret_of_several_lines_in_one_turn_is_hidden_whole():
@@ -266,8 +403,51 @@ def test_no_line_of_a_brief_is_lost_changed_or_moved(shape, budget):
         assert own_lines(safe) == own_lines(text), (start, end)
         assert structure(safe) == structure(text)
         assert made_safe(safe) == (safe, 0)
-        # Nothing of a turn moves under another line either.
-        assert len(safe.split("\n")) == len(text.split("\n")), (start, end)
+        assert_only_hidden(safe, text)
+        # And nothing can be read that would be hidden in the brief as one text.
+        whole = redact(text)[0]
+        for line in safe.split("\n"):
+            for part in [] if is_own_line(line) else MARKS.split(line):
+                assert part in whole or part in ("> ", "- ", "  - "), (start, end)
+
+
+def test_the_dash_of_an_item_is_not_taken_for_a_password():
+    text = "## Files touched\n- machine HOST login NAME password \n- `a`\n"
+    assert HIDDEN in redact(text)[0]
+    assert made_safe(text) == (text, 0)
+
+
+def test_what_is_hidden_beside_a_hidden_key_is_hidden():
+    """What is glued to the end of the key counts as the password then."""
+    key = f"{KEY_START}\n**You:**\n{KEY_END}hunter2hunter2"
+    assert "hunter2" not in redact(f"password: {key}")[0]
+    safe, _ = made_safe(f"password: {key}")
+    assert "hunter2" not in safe and "\n**You:**\n" in safe
+
+
+def test_no_word_can_be_read_that_would_be_hidden_in_one_text():
+    pieces_of_text = [
+        *(f"\n{own}\n" for own in ("## Goal", "**You:**", "## Files touched")),
+        *(KEY_START, KEY_END, "Private-Lines: 1", "Private-MAC: ab", "\n", "\n> "),
+        *("\n- ", " ", "password: ", "token=", "tokens = ['", "']", "by '", "'"),
+        *("machine h login n password ", "identified with", "-u bob:"),
+        *["WORD"] * 6,
+    ]
+    dice = random.Random(9)
+    for _ in range(6_000):
+        parts = dice.choices(pieces_of_text, k=dice.randint(3, 20))
+        words = []
+        for index, part in enumerate(parts):
+            if part == "WORD":
+                words.append("MIIaB3" + "".join(dice.choices("abcdef123XYZ", k=42)))
+                parts[index] = words[-1]
+        text = "".join(parts)
+
+        safe, _ = made_safe(text)
+
+        whole = redact(text)[0]
+        assert not [word for word in words if word in safe and word not in whole]
+        assert structure(safe) == structure(text)
 
 
 def test_a_written_brief_keeps_its_lines_too():
@@ -277,7 +457,10 @@ def test_a_written_brief_keeps_its_lines_too():
     material = basic_brief(conversation, repo, Label.WORK)
     text = written_brief(conversation, repo, Label.WORK, sections, 0, material).text
 
-    assert made_safe(text) == (text, 0)
+    safe, _ = made_safe(text)
+
+    assert structure(safe) == structure(text)
+    assert_only_hidden(safe, text)
 
 
 # Which lines those are

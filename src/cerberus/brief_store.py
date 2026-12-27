@@ -16,12 +16,13 @@ from contextlib import suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from cerberus.brief import Brief, pieces, structure
+from cerberus.brief import Brief, is_own_line, pieces, structure
 from cerberus.brief_marker import marker, unmarked
 from cerberus.models import Label, Session
 from cerberus.output import without_controls
-from cerberus.redact import redact
+from cerberus.redact import hidden_parts, redact
 from cerberus.store import BRIEF_ID, BriefIdTaken, Store, StoreError, write_private_text
+from cerberus.terminal_codes import without_codes
 
 PROMPT_BYTES = 100_000  # Linux allows 131,072 for one argument
 KEPT_DAYS = 30
@@ -31,6 +32,9 @@ _MOST_PASSES = 5  # of made_safe
 
 # As tempfile names it. An earlier version made one for each answer of a model too.
 _OWN_FOLDER = re.compile(r"(?:edit|answer)-[a-z0-9_]{8}")
+# What stands before the text of a piece: empty lines, and a quote or an item.
+_BEFORE_TEXT = re.compile(r"\n*(?:> |(?:  )?- )?")
+_NO_TEXT = "-> \n"  # what a quote and an item are made of
 _MENTION = re.compile(r"(?<![^\s\"'`(\[{<>|*,;:=])@+(?=[^\s@])")
 
 _INSTRUCTIONS = """\
@@ -104,10 +108,10 @@ def made_safe(text: str) -> tuple[str, int]:
     So what was made safe stays as it is if that is done again. Raises NotSafe if
     it still changes after _MOST_PASSES.
 
-    Of a brief, the lines that Cerberus writes itself stay, and what stands between
-    them is made safe piece by piece: a secret of several lines could otherwise seem
-    to start in one turn and end in another, and take all between them with it.
-    Raises LinesChanged if those lines are not the same ones after that.
+    Of a brief, the lines that Cerberus writes itself stay. A secret of several lines
+    can start in one turn and end in another, so it is looked for in the whole text
+    first, and hidden between those lines. Then each piece between them is made safe
+    by itself. Raises LinesChanged if those lines are not the same ones after that.
     """
     text = text.replace("\r\n", "\n")
     hidden, lines = 0, structure(text)
@@ -124,12 +128,56 @@ def made_safe(text: str) -> tuple[str, int]:
     return text, hidden
 
 
+def _covered(text: str, start: int, end: int, mark: str) -> str:
+    """This part of a brief with the mark for what is in it, once for each piece. The
+    lines that Cerberus writes itself stay, and where a piece starts, what quotes it
+    or makes it an item."""
+    if not text[start:end].strip(_NO_TEXT):
+        return text[start:end]
+    if "\n" not in text[start:end]:
+        line_start = text.rfind("\n", 0, start) + 1
+        line = text[line_start:].partition("\n")[0]
+        return text[start:end] if is_own_line(line) else mark
+    covered, place = [], 0
+    for piece in pieces(text):
+        first, last = max(place, start), min(place + len(piece.text), end)
+        place += len(piece.text) + 1
+        if first > last or place <= start:
+            continue
+        part = text[first:last]
+        if not piece.is_own and part.strip(_NO_TEXT):
+            begins = first > start or first == 0 or text[first - 1] == "\n"
+            before = _BEFORE_TEXT.match(part)[0] if begins else ""
+            part = before + mark + "\n" * (len(part) - len(part.rstrip("\n")))
+        covered.append(part)
+    return "\n".join(covered)
+
+
+def _hidden_around(text: str) -> tuple[str, int]:
+    """Without what would be hidden in the brief as one text, but with the lines that
+    Cerberus writes itself, and in how many places that is."""
+    parts, done, count = [], 0, 0
+    for start, end, mark in hidden_parts(text):
+        covered = _covered(text, start, end, mark)
+        count += covered != text[start:end]
+        parts += text[done:start], covered
+        done = end
+    return "".join(parts) + text[done:], count
+
+
 def _safer(text: str) -> tuple[str, int]:
+    shown = "\n".join(
+        piece.text if piece.is_own else without_codes(piece.text)
+        for piece in pieces(text)
+    )
+    text, across = _hidden_around(shown)
     made = [
         (piece.text, 0) if piece.is_own else _safer_piece(piece.text)
         for piece in pieces(text)
     ]
-    return "\n".join(part for part, _ in made), sum(hidden for _, hidden in made)
+    return "\n".join(part for part, _ in made), across + sum(
+        hidden for _, hidden in made
+    )
 
 
 def _safer_piece(text: str) -> tuple[str, int]:

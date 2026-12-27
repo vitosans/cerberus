@@ -4,6 +4,7 @@ secret_patterns says which those are. Others are missed.
 """
 
 import re
+from array import array
 from collections.abc import Callable
 from typing import NamedTuple
 
@@ -16,7 +17,16 @@ from cerberus.secret_patterns import (
 )
 from cerberus.terminal_codes import without_codes, without_codes_up_to
 
-__all__ = ["ADDRESS", "HIDDEN", "Shortened", "cut", "read_length", "redact", "shorten"]
+__all__ = [
+    "ADDRESS",
+    "HIDDEN",
+    "Shortened",
+    "cut",
+    "hidden_parts",
+    "read_length",
+    "redact",
+    "shorten",
+]
 
 _LEAST_READ = 4000
 # The end of what is read of a longer text. A secret there can lack its end, by
@@ -88,6 +98,62 @@ def redact(text: str) -> tuple[str, int]:
     """
     found = _redacted(text, len(text))
     return found.text, found.count
+
+
+class Hidden(NamedTuple):
+    """A part of a text that redact would replace, and with what."""
+
+    start: int
+    end: int
+    mark: str
+
+
+def hidden_parts(text: str) -> list[Hidden]:
+    """All that redact would hide in a text without terminal codes, in order, for a
+    text of which some lines have to stay whatever is around them."""
+    places = None  # where each character left was in the text, or -1 in a mark
+    left = text
+    for _ in range(_MOST_PASSES):
+        before = left
+        for hints, pattern, replacement in RULES:
+            lower = left.lower()
+            if not any(hint in lower for hint in hints):
+                continue
+            matches = list(pattern.finditer(left))
+            if not matches:
+                continue
+            if places is None:
+                places = array("q", range(len(text)))
+            texts, kept, done = [], array("q"), 0
+            for match in matches:
+                new = replacement(match)
+                mark = ADDRESS if new.endswith(ADDRESS) else HIDDEN
+                start = match.start() + len(new) - len(mark)  # after what is kept
+                texts += left[done:start], mark
+                kept += places[done:start] + array("q", [-1]) * len(mark)
+                done = match.end()
+            left = "".join(texts) + left[done:]
+            places = kept + places[done:]
+        if left == before:
+            break
+    return _gaps(left, places, len(text)) if places is not None else []
+
+
+def _gaps(left: str, places: array, length: int) -> list[Hidden]:
+    """The parts of a text of that length that the marks stand for."""
+    found, end, at = [], 0, 0  # up to where the text and what is left of it are read
+    while at < len(places):
+        if places[at] != -1:
+            end, at = places[at] + 1, at + 1
+            continue
+        begin = at
+        while at < len(places) and places[at] == -1:
+            at += 1
+        start, end = end, places[at] if at < len(places) else length
+        found.append(
+            Hidden(start, end, ADDRESS if left[begin:at] == ADDRESS else HIDDEN)
+        )
+    return found
 
 
 def _whole_words(text: str, end: int) -> str:
