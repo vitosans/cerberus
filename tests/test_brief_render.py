@@ -51,10 +51,25 @@ def test_any_other_heading_is_a_line_like_the_rest(line):
         ("\u2003\xa0a\u3000b", "a b"),
         ("a < b, <b>x</b>", "a &lt; b, &lt;b>x&lt;/b>"),
         ("<!-- x -->", "&lt;!-- x -->"),
-        *((f"{char}x", f"\\{char}x") for char in "#>`~=-+*_|\\"),
-        *((line, f"\\{line}") for line in ("---", "===", "-", "1.", "12)x", "1.5 s")),
+        *((f"{char}x", f"\\{char}x") for char in "#>~=|\\"),
+        *((line, f"\\{line}") for line in ("---", "===", "-", "+", "*", "**", "_ _ _")),
+        *((line, None) for line in ("-x", "+1 and more", "*a* b", "_a_ b", "__init__")),
+        ("**Bold** text", None),
+        ("`code` and ``more``", None),
+        ("```ls -la``` lists", "\\```ls -la``` lists"),
+        ("  2. step", "2\\. step"),
+        ("2)\tstep", "2\\) step"),
+        *(("1.", "1\\."), ("1. - # x", "1\\. - # x")),
+        *((line, None) for line in ("1.5 MB", "12)x", "2026 was")),
+        ("2026. That", "2026\\. That"),
         ("  ## Goal", "\\## Goal"),
         ("10 files", None),
+        # What would make a table of the line before.
+        *(
+            (line, f"\\{line}")
+            for line in (":-- | --:", "|---|", "-|-", ":-", "--- | -")
+        ),
+        (":-) a", None),
         ("a\nb", None),
         ("\n\na\n \n\xa0\n\u2028\nb\n\n", "a\n\nb"),
     ],
@@ -66,14 +81,16 @@ def test_text(text, written):
 @pytest.mark.parametrize(
     ("line", "written"),
     [
-        *((f"{mark} one", "- one") for mark in ("-", "*", "+", "1.", "23)")),
+        *((f"{mark} one", "- one") for mark in ("-", "*", "+")),
         ("    -   one", "- one"),
         ("\t-\tone", "- one"),
         ("-\u2003one", "- one"),
         ("- # one", "- \\# one"),
         ("- - one", "- \\- one"),
-        ("- 1. one", "- \\1. one"),
-        ("- ```", "- \\```"),
+        ("- 1. one", "- 1\\. one"),
+        ("- **one** two", "- **one** two"),
+        ("- :-- | --", "- \\:-- | --"),
+        ("- ```ls``` one", "- \\```ls``` one"),
         ("- > <h2>", "- \\> &lt;h2>"),
     ],
 )
@@ -101,9 +118,33 @@ def test_code_that_does_not_end_ends_with_its_section():
     assert body("a\n```\nx\n- y") == "a\n```\nx\n- y\n```"
 
 
-@pytest.mark.parametrize("info", ["a b", "a`b", "<b>", "é", "x" * 21, "{.sh}", "@a"])
+@pytest.mark.parametrize("info", ["a b", "<b>", "é", "x" * 21, "{.sh}", "@a"])
 def test_other_words_after_a_fence_are_left_out(info):
     assert body(f"```{info}\nx\n```") == "```\nx\n```"
+
+
+@pytest.mark.parametrize("marker", ["-", "*", "2.", "- 1)"])
+def test_code_that_starts_in_an_item_ends_at_its_fence(marker):
+    written = "a\n```sh\n  ls\n```\nafter"
+    assert body(f"a\n{marker} ```sh\n  ls\n  ```\nafter") == written
+
+
+@pytest.mark.parametrize(
+    ("words", "written"),
+    [
+        ("That was it.", "That was it."),
+        ("# x", "\\# x"),
+        ("- x", "\\- x"),
+        ("<b>", "&lt;b>"),
+    ],
+)
+def test_words_after_the_end_of_code_are_kept(words, written):
+    assert body(f"```\nx\n``` {words}\ny") == f"```\nx\n```\n{written}\ny"
+
+
+def test_a_line_with_code_between_backticks_ends_no_code():
+    text = "~~~\n```ls```\n~~~"
+    assert body(text) == "````\n```ls```\n````"
 
 
 def test_code_without_a_line_is_left_out():
@@ -128,11 +169,28 @@ def test_a_fence_that_is_not_as_cerberus_writes_it(text):
 
 PIECES = [
     *("#", "## ", "### ", "`", "```", "````", "~", "~~~", "<", ">", "-", "- ", "---"),
-    *("=", "===", " ", "    ", "\t", "\xa0", "\u2003", "\u3000", "\u3164", "\u2028"),
+    *(
+        "=",
+        "===",
+        ":",
+        "_",
+        "sh",
+        " ",
+        "    ",
+        "\t",
+        "\xa0",
+        "\u2003",
+        "\u3000",
+        "\u3164",
+        "\u2028",
+    ),
     *("\n", "\n", "\n", "\n\n", "\\", "*", "1. ", "|", "x", "[a]: ", "<!--", "<pre>"),
     *("\n## Goal\n", "\n## Done\n", "Repository state", "\n## Repository state\n"),
 ]
-SAFE_LINE = re.compile(r"(?:- )?(?:(?![#>`~=\-+*_|\s]|\d+[.)])[^<]+)?")
+SAFE_LINE = re.compile(
+    r"(?:- )?(?!\s|[#>~=|]|```|[-+*](?: |$)|\d+[.)](?: |$)|[-=*_ ]+$|[-:| ]+$)[^<]+|",
+    re.ASCII,
+)
 
 
 def assert_only_own_structure(text, names):
@@ -161,8 +219,10 @@ def test_no_text_makes_structure_of_its_own():
         assert headings(whole) == [f"## {name}" for name, _ in found], repr(text)
 
 
-@pytest.mark.parametrize("part", [*PIECES, "```\n", "1", "- # ", "x\n---\n", "` "])
-@pytest.mark.parametrize("start", ["", "- ", "```\n"])
+@pytest.mark.parametrize(
+    "part", [*PIECES, "```\n", "1", "- # ", "x\n---\n", "` ", "2) "]
+)
+@pytest.mark.parametrize("start", ["", "- ", "```\n", "```"])
 def test_two_megabytes_take_seconds(part, start):
     began = time.monotonic()
     text = f"## Goal\n{start}{part * (2_000_000 // len(part))}"

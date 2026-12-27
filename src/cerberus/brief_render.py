@@ -12,11 +12,17 @@ from itertools import groupby
 _HEADING = "## "
 _LEAST_FENCE = 3  # backticks
 _SPACE = re.compile(r"[^\S\n]")
-_CODE_EDGE = re.compile(r"(?:`{3,}|~{3,})(.*)", re.DOTALL)
+# A row of backticks with another one behind it is no fence, but code in a line.
+_FENCE = r"(?:`{3,}+(?=[^`]*\Z)|~{3,}+)(.*)"
+_CODE_END = re.compile(_FENCE)
+_CODE_START = re.compile(rf"(?:(?:[-*+]|[0-9]++[.)]) ++)*+{_FENCE}")  # also in a list
 _LANGUAGE = re.compile(r"[A-Za-z0-9_+-]{1,20}")
-_ITEM = re.compile(r"(?:[-*+]|[0-9]+[.)]) +")
-# What can start a block, or underline the line before as a heading.
-_STARTS_BLOCK = re.compile(r"[#>`~=\-+*_|\\]|[0-9]+[.)]")
+_ITEM = re.compile(r"[-*+] +")
+_NUMBER = re.compile(r"([0-9]++)([.)])(?= |\Z)")
+# What can start a block, or underline the line before as a heading or a table's.
+_STARTS_BLOCK = re.compile(
+    r"[#>~=|\\]|```|[-*+](?: |\Z)|[-=*_ ]++\Z|[-:| ]++\Z",
+)
 _BACKTICKS = re.compile("`+")
 _OWN_FENCE = re.compile(r"(`{3,})[A-Za-z0-9_+-]*")
 
@@ -66,26 +72,31 @@ def _blocks(lines: list[str]) -> Iterator[_Block]:
     rest = iter(lines)
     for line in rest:
         text = _stripped(line)
-        if edge := _CODE_EDGE.match(text):
-            yield _code(edge[1].strip(" "), tuple(_up_to_edge(rest)))
+        if start := _CODE_START.match(text):
+            code, words = _up_to_end(rest)
+            yield _code(start[1].strip(" "), code)
+            if words:
+                yield _Text(words)
         elif marker := _ITEM.match(text):
             yield _Item(text[marker.end() :])
         else:
             yield _Text(text)
 
 
-def _code(language: str, lines: tuple[str, ...]) -> _Block:
+def _code(language: str, lines: list[str]) -> _Block:
     if not any(map(_stripped, lines)):
         return _BLANK
-    return _Code(language if _LANGUAGE.fullmatch(language) else "", lines)
+    return _Code(language if _LANGUAGE.fullmatch(language) else "", tuple(lines))
 
 
-def _up_to_edge(rest: Iterator[str]) -> Iterator[str]:
-    """The lines of a block of code. The one that ends it is read too."""
+def _up_to_end(rest: Iterator[str]) -> tuple[list[str], str]:
+    """The lines of a block of code, and what stands behind the fence that ends it."""
+    lines = []
     for line in rest:
-        if _CODE_EDGE.match(_stripped(line)):
-            return
-        yield line
+        if end := _CODE_END.match(_stripped(line)):
+            return lines, end[1].strip(" ")
+        lines.append(line)
+    return lines, ""
 
 
 # Writing
@@ -93,6 +104,8 @@ def _up_to_edge(rest: Iterator[str]) -> Iterator[str]:
 
 def _escaped(text: str) -> str:
     text = text.replace("<", "&lt;")
+    if number := _NUMBER.match(text):  # kept, but it starts no list
+        return f"{number[1]}\\{text[number.start(2) :]}"
     return f"\\{text}" if _STARTS_BLOCK.match(text) else text
 
 
