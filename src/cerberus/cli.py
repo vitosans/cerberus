@@ -158,7 +158,7 @@ def shows_bars(out: TextIO, width: int) -> bool:
     if not out.isatty() or width < LEAST_WIDTH:
         return False
     try:
-        (FULL + EMPTY).encode(out.encoding or "ascii")
+        (FULL + EMPTY + "·…").encode(out.encoding or "ascii")
     except (LookupError, UnicodeEncodeError):
         return False
     return True
@@ -175,6 +175,8 @@ def _usage(args: argparse.Namespace, store: Store) -> int:
         data = {n: _usage_json(a, usages[n]) for n, a in accounts.items()}
         print(json.dumps(data, indent=2, allow_nan=False))
     else:
+        if hasattr(sys.stdout, "reconfigure"):
+            sys.stdout.reconfigure(errors="replace")
         width = shutil.get_terminal_size().columns
         if shows_bars(sys.stdout, width):
             color = not os.environ.get("NO_COLOR")

@@ -703,7 +703,7 @@ def test_table_credits_small_numbers_and_missing(home):
 
     assert "unlimited credits" in a
     assert "406.27 credits" in b
-    assert "<1% used" in c and "1% used" in c
+    assert "<1% used" in c and "99% used" in c
     assert "unknown: not checked" in d
     assert "work" in d
 

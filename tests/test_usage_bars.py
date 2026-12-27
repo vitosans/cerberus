@@ -90,8 +90,9 @@ def test_it_fits_and_never_cuts_a_number(home, width):
     windows = (Window("週" * 60, 12, "x" * 80), Window("week", 50, "Dec 26, 10pm"))
     usages = {"n" * 90: Usage(windows, measured_at=1, error="why " * 50)}
 
-    lines = _draw(home, usages, width)
+    lines = _draw(home, usages, width, now=7201)
 
+    assert lines[0].endswith(" · as of 2h ago")
     assert all(_width(line) <= width for line in lines)
     assert "88% used" in lines[1] and "50% used" in lines[2]
 
@@ -118,6 +119,8 @@ class _Out:
         (False, "utf-8", 80, False),
         (True, "latin-1", 80, False),
         (True, None, 80, False),
+        (True, "cp437", 80, False),
+        (True, "cp932", 80, False),
         (True, "utf-8", 59, False),
     ],
 )

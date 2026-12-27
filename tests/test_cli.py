@@ -1,3 +1,4 @@
+import io
 import json
 import math
 import os
@@ -1403,6 +1404,19 @@ def test_usage_without_accounts(capsys):
     assert strict(capsys.readouterr().out) == {}
     assert main(["usage"]) == 0
     assert "cerberus account add" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("encoding", ["ascii", "latin-1"])
+def test_usage_replaces_what_the_output_cannot_show(work, monkeypatch, encoding):
+    windows = tuple(Window(f"window {n}", n, None) for n in range(20))
+    monkeypatch.setattr(cli, "gather", lambda *_: {work.name: Usage(windows)})
+    out = io.TextIOWrapper(io.BytesIO(), encoding=encoding)
+    monkeypatch.setattr(sys, "stdout", out)
+
+    assert main(["usage"]) == 0
+
+    out.flush()
+    assert b"window 0 100% used" in out.buffer.getvalue()
 
 
 def test_usage_table_fits_the_terminal(work, monkeypatch, capsys):

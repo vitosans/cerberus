@@ -109,6 +109,45 @@ def test_render_at_80_columns():
     ]
 
 
+def test_a_wide_list_has_a_bar_for_the_tightest_limit():
+    rows = (
+        row(usage=left(64, 12), pinned=True),
+        row("claude-home", Label.PERSONAL, left(100), default=True),
+        row("codex", Label.WORK, Usage(credits=406.27)),
+        row("agy", Label.PERSONAL),
+    )
+    full = "━" * 17 + "─" * 3
+    assert render(state(*rows), 100)[2:6] == [
+        f" ▸ claude-work  work      {full}  w12 88% used · w64 36% used  ★ pinned here",
+        f"   claude-home  personal  {'─' * 20}  w100 0% used                 default",
+        f"   codex        work      {' ' * 20}  406.27 credits",
+        f"   agy          personal  {' ' * 20}  checking…",
+    ]
+
+
+def test_a_list_without_limits_leaves_no_room_for_bars():
+    line = render(state(row(usage=Usage(credits=1))), 120)[2]
+    assert line == " ▸ claude-work  work  1.00 credits"
+
+
+@pytest.mark.parametrize("width", [100, 101, 120, 200])
+def test_a_bar_costs_no_number(width):
+    usage = left(12, 64, error="reason " * 30)
+    line = render(state(row("n" * 60, usage=usage, pinned=True)), width)[2]
+    assert "88% used" in line and sum(map(char_width, line)) <= width
+
+
+def test_a_bar_keeps_its_own_color_in_the_selected_row():
+    two = state(row("a", usage=left(10)), row("b", usage=left(90)))
+    plain, colored = render(two, 120), render(two, 120, color=True)
+    for index, color in ((2, "\x1b[31m"), (3, "\x1b[32m")):
+        assert f"{color}━" in colored[index]
+        assert re.sub(r"\x1b\[[0-9;]+m", "", colored[index]) == plain[index]
+    before, after = colored[2].split("\x1b[31m")
+    assert before == "\x1b[1;36m ▸ a  work  \x1b[0m"
+    assert after.endswith("\x1b[1;36m  w10 90% used\x1b[0m")
+
+
 def test_pin_of_a_parent_folder_says_so():
     text = "\n".join(render(state(row(pinned=True, inherited=True)), 79))
     assert "pinned by a parent folder" in text and "★" not in text

@@ -14,10 +14,11 @@ from pathlib import Path
 from queue import Empty, SimpleQueue
 
 from cerberus.adapters.query import Children
-from cerberus.models import Account, Label, Usage
+from cerberus.models import Account, Label, Usage, Window
 from cerberus.output import clean, one_line
 from cerberus.terminal import Terminal, TerminalGone
 from cerberus.usage import unexpired
+from cerberus.usage_bars import CELLS, bar, tightest_first
 from cerberus.usage_table import columns, cut, limits_line, pad, text_width
 
 _HELP = "↑↓ choose  ⏎ start  c continue  p pin  d default  q quit"
@@ -29,6 +30,7 @@ _MOST_AROUND = 5  # header, help, message and two empty lines
 # Columns that a row keeps beside its marker, or the marker is shortened, or
 # left out.
 _ROOM_BESIDE_LONG, _ROOM_BESIDE_SHORT = 44, 24
+_BARS_FROM = 97  # columns for a row, so that its text keeps about 75
 _CLOSE_WAIT = 1.0
 # Seconds, so that ages and limits that have reset are kept up to date.
 _REDRAW_EVERY = 60
@@ -112,6 +114,51 @@ def _marker(row: Row, width: int) -> str:
     return ""
 
 
+def _limits(rows: Sequence[Row], now: float) -> list[Usage | None]:
+    return [row.usage and unexpired(row.usage, now) for row in rows]
+
+
+def _tightest(usage: Usage | None) -> Window | None:
+    return next(iter(tightest_first(usage)), None) if usage else None
+
+
+def _body(name: str, label: str, usage: Usage | None, now: float, room: int) -> str:
+    if usage is None:
+        return cut(_GAP.join((name, label, "checking…")), room)
+    return limits_line(name, label, usage, now, room)
+
+
+def _bodies(
+    cells: Sequence[tuple[str, str]],
+    usages: Sequence[Usage | None],
+    now: float,
+    rooms: Sequence[int],
+) -> list[str]:
+    each = zip(cells, usages, rooms, strict=True)
+    return [_body(*cell, usage, now, room) for cell, usage, room in each]
+
+
+def _with_bars(
+    cells: Sequence[tuple[str, str]],
+    usages: Sequence[Usage | None],
+    now: float,
+    rooms: Sequence[int],
+) -> list[str] | None:
+    """With a bar for the tightest limit. None if a name had to be shortened for
+    it, as the bars would not be under each other then."""
+    less = [room - CELLS - len(_GAP) for room in rooms]
+    bodies = _bodies(cells, usages, now, less)
+    lines = []
+    for cell, body, usage in zip(cells, bodies, usages, strict=True):
+        start = _GAP.join(cell) + _GAP
+        if not body.startswith(start):
+            return None
+        window = _tightest(usage)
+        drawn = bar(window, color=False) if window else " " * CELLS
+        lines.append(f"{start}{drawn}{_GAP}{body.removeprefix(start)}")
+    return lines
+
+
 def _row_lines(rows: Sequence[Row], now: float, width: int) -> list[str]:
     """One line per account, with the markers under each other."""
     labels = [
@@ -119,20 +166,29 @@ def _row_lines(rows: Sequence[Row], now: float, width: int) -> list[str]:
     ]
     names = [clean(row.account.name) for row in rows]
     cells = columns(list(zip(names, labels, strict=True)), width)
-    bodies = []
-    for row, (name, label) in zip(rows, cells, strict=True):
-        marker = _marker(row, width)
-        room = width - text_width(_GAP + marker) if marker else width
-        if row.usage is None:
-            body = cut(_GAP.join((name, label, "checking…")), room)
-        else:
-            body = limits_line(name, label, unexpired(row.usage, now), now, room)
-        bodies.append((body, marker, room))
-    widest = max((text_width(body) for body, _, _ in bodies), default=0)
+    usages = _limits(rows, now)
+    markers = [_marker(row, width) for row in rows]
+    rooms = [width - text_width(_GAP + m) if m else width for m in markers]
+    bodies = None
+    if width >= _BARS_FROM and any(map(_tightest, usages)):
+        bodies = _with_bars(cells, usages, now, rooms)
+    bodies = bodies or _bodies(cells, usages, now, rooms)
+    widest = max(map(text_width, bodies), default=0)
     return [
         pad(body, min(widest, room)) + _GAP + marker if marker else body
-        for body, marker, room in bodies
+        for body, marker, room in zip(bodies, markers, rooms, strict=True)
     ]
+
+
+def _paint(line: str, usage: Usage | None, selected: bool) -> str:
+    """The bar, if there is one, in its own color."""
+    window = _tightest(usage)
+    parts = line.partition(bar(window, color=False)) if window else (line, "", "")
+    before, found, after = parts
+    if selected:
+        before = f"{_SELECTED}{before}{_PLAIN}"
+        after = f"{_SELECTED}{after}{_PLAIN}" if after else ""
+    return before + (bar(window, color=True) if found else "") + after
 
 
 def _around(state: State, height: int) -> tuple[list[str], list[str]]:
@@ -165,12 +221,12 @@ def render(
     above, below = _around(state, height)
     room = height - len(above) - len(below)
     first = max(0, min(state.selected - room // 2, len(state.rows) - room))
-    lines = []
+    lines, usages = [], _limits(state.rows, now)
     row_lines = _row_lines(state.rows, now, max(1, width - len(_POINTER)))
     for index, line in list(enumerate(row_lines))[first : first + room]:
         selected = index == state.selected
         line = cut((_POINTER if selected else _NO_POINTER) + line, width).rstrip()
-        lines.append(_SELECTED + line + _PLAIN if selected and color else line)
+        lines.append(_paint(line, usages[index], selected) if color else line)
     return [
         *(cut(line, width) for line in above),
         *lines,
