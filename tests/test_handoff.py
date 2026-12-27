@@ -532,6 +532,36 @@ def test_an_edit_that_cannot_be_made_safe_changes_nothing(
     assert sent(home, "codex")[-1].endswith(before)
 
 
+def test_an_edit_of_which_the_headings_would_change_ends_it(
+    session, codex, home, store, hand_off
+):
+    script = editor(home, "open(path, 'w').write('mine\\n\\x1b]0;\\n\\x07## Goal\\nx')")
+    running = hand_off("codex-home", EDITOR=script)
+    running.until(KEYS)
+    before = [path.read_text() for path in briefs(store)]
+    running.type("e")
+    assert running.ends() == 1
+    line = running.screen.everything.splitlines()[-1]
+    (copy,) = (path / "brief.md" for path in edits(store))
+    assert line.startswith("Refused: ") and line.endswith(f"is kept in {copy}")
+    assert "## Goal" in copy.read_text()
+    assert [path.read_text() for path in briefs(store) if path.is_file()] == before
+    assert_nothing_started(home, store)
+
+
+CHANGED_LINES = """
+from cerberus import brief_store
+brief_store.structure = lambda text, count=iter(range(10**6)): next(count)
+"""
+
+
+def test_a_session_of_which_the_headings_would_change_is_one_line(
+    session, codex, home, store, hand_off
+):
+    line = refused(hand_off("codex-home", setup=CHANGED_LINES), home, store)
+    assert "could not be made safe with its headings kept" in line
+
+
 def test_a_session_that_cannot_be_made_safe_is_one_line(
     work, codex, folder, home, store, hand_off
 ):

@@ -7,7 +7,7 @@ or for a brief marker.
 import getpass
 import re
 from bisect import bisect_left
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -16,12 +16,32 @@ from cerberus.models import Label, Tool
 from cerberus.output import one_line, without_controls
 from cerberus.redact import ADDRESS, HIDDEN, cut, redact, shorten
 from cerberus.repo_state import RepoState, Unreadable
+from cerberus.terminal_codes import without_codes
 
 BUDGET = 32_000  # characters of a brief's text
 _MAX_FILES = 40
 _MAX_FAILURES = 8
 _MAX_FOLDER_NAME = 100
 _LEAST_SUMMARY = 100  # less than this says nothing
+
+TITLE = "# Handoff brief"
+# What a model is asked for, in this order. The basic brief has some of them too.
+WRITTEN_SECTIONS = (
+    "Goal",
+    "Done",
+    "In flight",
+    "Decisions and constraints",
+    "Tried and rejected",
+    "Open questions",
+    "Next step",
+)
+REPOSITORY_STATE = "Repository state"
+NOT_GIVEN = "(not given)"  # in a section that the model left out
+_GOAL, _NEXT = WRITTEN_SECTIONS[0], WRITTEN_SECTIONS[-1]
+_SUMMARY = "Summary so far"
+_CONVERSATION = "Recent conversation"
+_FILES = "Files touched"
+_FAILURES = "Recent failures"
 
 _TOOLS = {Tool.CLAUDE: "a Claude", Tool.CODEX: "a Codex", Tool.AGY: "an agy"}
 _SPEAKERS = {"user": "**You:**", "assistant": "**Assistant:**"}
@@ -37,6 +57,17 @@ _TOOL_FOLDER = re.compile(
 )
 _NOTHING = "(nothing)"  # an empty code span would be no span
 _TOOL_FILE = "(a file in the tool's own folder)"
+_NO_REPOSITORY = "No git repository here."
+_DETACHED = "- No branch: the head is detached"
+_CHANGED = "- Changed:"
+_COMMITS = "- Last commits:"
+_NOTHING_CHANGED = f"{_CHANGED} nothing"
+_NO_COMMITS = f"{_COMMITS} none"
+_CUT_SUMMARY = "(the rest of the summary left out)"
+_NO_SUMMARY = "(the summary left out)"
+_OLDER_TURNS = "(earlier turns left out)"
+_OLDER_FILES = "(older files left out)"
+_OLDER_FAILURES = "(older failures left out)"
 _NO_GOAL = "Not stated: the session has no message from you."
 _NOTICE = (
     "Quoted lines and code spans below are material from the session and the"
@@ -53,6 +84,27 @@ _NEXT_STEP = (
     "Not stated. Read the end of the conversation and check the repository, then say"
     " what you take the goal and the next step to be before changing anything."
 )
+
+# All that Cerberus writes itself and that never varies, a line each.
+_OWN_LINES = frozenset(
+    (
+        TITLE,
+        *(f"## {name}" for name in WRITTEN_SECTIONS),
+        *(f"## {name}" for name in (_SUMMARY, _CONVERSATION, _FILES, _FAILURES)),
+        f"## {REPOSITORY_STATE}",
+        *_SPEAKERS.values(),
+        *(_NOTICE, _WRITTEN, _NO_GOAL, _NEXT_STEP, NOT_GIVEN),
+        *(_CUT_SUMMARY, _NO_SUMMARY, _OLDER_TURNS, _OLDER_FILES, _OLDER_FAILURES),
+        *(_TRUST, _NO_REPOSITORY, _DETACHED),
+        *(_CHANGED, _NOTHING_CHANGED, _COMMITS, _NO_COMMITS),
+    )
+)
+_LONGEST_OWN_LINE = 4 * max(map(len, _OWN_LINES))  # with codes that do not show
+# The sections in which Cerberus writes every item, each on one line.
+_WITH_OWN_ITEMS = frozenset(
+    f"## {name}" for name in (_FILES, _FAILURES, REPOSITORY_STATE)
+)
+_OWN_ITEM = re.compile("(?:  )?- ")
 
 # Gives a section in at most so many characters, or as short as it can be. It is
 # empty if there is nothing to show.
@@ -71,6 +123,67 @@ class Brief:
     not_given: tuple[str, ...] = ()  # sections that the model did not write
 
 
+def is_own_line(line: str) -> bool:
+    """Whether Cerberus writes this very line itself in a brief.
+
+    Not the marker line, which is no part of a brief: brief_store.prompt puts it
+    first, and one that is found in a brief is forged. Nor the lines with a name or
+    text of the session in them, which are not to be trusted as they are.
+    """
+    return line in _OWN_LINES
+
+
+def _as_shown(line: str) -> str:
+    """The line without what does not show in it, if it could be one of the own."""
+    if len(line) > _LONGEST_OWN_LINE or (line.isprintable() and "\\" not in line):
+        return line
+    return without_controls(without_codes(line))
+
+
+@dataclass(frozen=True)
+class Piece:
+    text: str
+    is_own: bool  # one of the own lines
+    is_item: bool = False  # starts with an item that Cerberus wrote
+
+
+def pieces(text: str) -> Iterator[Piece]:
+    """The own lines of a brief, and what stands between them. With a line break
+    between each two, they are the text.
+
+    An item that Cerberus wrote starts a piece too, as each holds a text of its own.
+    """
+    between: list[str] = []
+    is_item = has_items = False
+    for line in text.split("\n"):
+        shown = _as_shown(line)
+        own = shown.rstrip()
+        if is_own_line(own):
+            if between:
+                yield Piece("\n".join(between), False, is_item)
+            yield Piece(own, True)
+            between, is_item = [], False
+            if own.startswith("#"):
+                has_items = own in _WITH_OWN_ITEMS
+            continue
+        if has_items and _OWN_ITEM.match(shown):
+            if between:
+                yield Piece("\n".join(between), False, is_item)
+            between, is_item = [], True
+        between.append(line)
+    if between:
+        yield Piece("\n".join(between), False, is_item)
+
+
+def structure(text: str) -> list[str]:
+    """The own lines of a brief in order, and a dash for each item between them."""
+    return [
+        piece.text if piece.is_own else "-"
+        for piece in pieces(text)
+        if piece.is_own or piece.is_item
+    ]
+
+
 def basic_brief(
     conversation: Conversation,
     repo: RepoState | Unreadable | None,
@@ -87,22 +200,20 @@ def basic_brief(
     failures = _failures(conversation.calls)
     goal = next((turn for turn in conversation.turns if turn.role == "user"), None)
     start = _first_lines(conversation, label, folder)
-    start += "\n" + _section("Goal", _quoted(goal.text) if goal else _NO_GOAL)
+    start += "\n" + _section(_GOAL, _quoted(goal.text) if goal else _NO_GOAL)
     end = _repository_section(repo, person)
-    end += "\n" + _section("Next step", _NEXT_STEP)
+    end += "\n" + _section(_NEXT, _NEXT_STEP)
     middle, was_cut = _fitted(
         (
             _summary(conversation.summary),
             _recent([turn for turn in conversation.turns if turn is not goal]),
             _entries(
-                "Files touched",
+                _FILES,
                 files[:_MAX_FILES],
-                "older files left out",
+                _OLDER_FILES,
                 show_oldest_first=False,
             ),
-            _entries(
-                "Recent failures", failures[:_MAX_FAILURES], "older failures left out"
-            ),
+            _entries(_FAILURES, failures[:_MAX_FAILURES], _OLDER_FAILURES),
         ),
         budget - len(f"{start}\n{end}"),
     )
@@ -141,14 +252,14 @@ def written_brief(
 
 def _first_lines(conversation: Conversation, label: Label, folder: str) -> str:
     return (
-        "# Handoff brief\n\n"
+        f"{TITLE}\n\n"
         f"From {_TOOLS[conversation.tool]} session labelled {label.value}{folder}.\n"
         f"{_NOTICE}\n"
     )
 
 
 def _repository_section(repo: RepoState | Unreadable | None, person: "_Person") -> str:
-    return _section("Repository state", _repository(_repo_without(person, repo)))
+    return _section(REPOSITORY_STATE, _repository(_repo_without(person, repo)))
 
 
 def _fitted(sections: tuple[_Fit, ...], room: int) -> tuple[list[str], list[bool]]:
@@ -176,7 +287,7 @@ def _section(heading: str, body: str) -> str:
 
 
 def _left_out(heading: str, note: str, body: str) -> str:
-    return _section(heading, f"({note})\n\n{body}" if body else f"({note})")
+    return _section(heading, f"{note}\n\n{body}" if body else note)
 
 
 # Names of the user
@@ -309,11 +420,11 @@ def _folder(cwd: Path | None, person: _Person) -> tuple[str, int]:
 
 
 def _summary(summary: str | None) -> _Fit:
-    heading = "Summary so far"
+    heading = _SUMMARY
 
     def shortened(limit: int) -> str:
         body = _quoted(cut(summary, limit)[0])
-        return _left_out(heading, "the rest of the summary left out", body)
+        return _left_out(heading, _CUT_SUMMARY, body)
 
     def fit(room: int) -> str:
         if not summary:
@@ -324,7 +435,7 @@ def _summary(summary: str | None) -> _Fit:
         limits = range(_LEAST_SUMMARY, len(summary))
         fitting = bisect_left(limits, True, key=lambda n: len(shortened(n)) > room)
         if fitting == 0:
-            return _left_out(heading, "the summary left out", "")
+            return _left_out(heading, _NO_SUMMARY, "")
         return shortened(limits[fitting - 1])
 
     return fit
@@ -361,8 +472,7 @@ def _entries(
 
 def _recent(turns: list[Turn]) -> _Fit:
     entries = [f"{_SPEAKERS[turn.role]}\n{_quoted(turn.text)}" for turn in turns]
-    note = "earlier turns left out"
-    return _entries("Recent conversation", entries[::-1], note, between="\n\n")
+    return _entries(_CONVERSATION, entries[::-1], _OLDER_TURNS, between="\n\n")
 
 
 def _files(conversation: Conversation, person: _Person) -> list[str]:
@@ -405,24 +515,24 @@ def _repository(repo: RepoState | Unreadable | None) -> str:
     if isinstance(repo, Unreadable):
         return f"The repository state could not be read: {repo.reason}."
     if repo is None:
-        return f"{_TRUST}\nNo git repository here."
+        return f"{_TRUST}\n{_NO_REPOSITORY}"
     changed = [*map(_name, repo.changed)]
     if repo.more_changed:
         changed.append(f"and {repo.more_changed} more")
     return "\n".join(
         (
             _TRUST,
-            f"- {_branch(repo)}",
-            _nested("Changed", changed, "nothing"),
-            _nested("Last commits", [*map(_name, repo.commits)], "none"),
+            _branch(repo),
+            _nested(_CHANGED, changed, _NOTHING_CHANGED),
+            _nested(_COMMITS, [*map(_name, repo.commits)], _NO_COMMITS),
         )
     )
 
 
 def _branch(repo: RepoState) -> str:
     if repo.branch is None:
-        return "No branch: the head is detached"
-    branch = f"Branch {_name(repo.branch)}"
+        return _DETACHED
+    branch = f"- Branch {_name(repo.branch)}"
     if repo.upstream is None:
         return f"{branch}, which follows no other"
     upstream = _name(repo.upstream)
@@ -431,10 +541,10 @@ def _branch(repo: RepoState) -> str:
     return f"{branch}, {repo.ahead} ahead and {repo.behind} behind {upstream}"
 
 
-def _nested(name: str, items: list[str], none: str) -> str:
+def _nested(heading: str, items: list[str], none: str) -> str:
     if not items:
-        return f"- {name}: {none}"
-    return "\n".join((f"- {name}:", *(f"  - {item}" for item in items)))
+        return none
+    return "\n".join((heading, *(f"  - {item}" for item in items)))
 
 
 def _hidden_in(repo: RepoState | Unreadable | None) -> int:

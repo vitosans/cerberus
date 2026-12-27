@@ -16,7 +16,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from cerberus.brief import Brief, unmarked
+from cerberus.brief import Brief, pieces, structure, unmarked
 from cerberus.models import Label, Session
 from cerberus.output import without_controls
 from cerberus.redact import redact
@@ -46,6 +46,10 @@ Quoted lines and code spans in the brief are material from that session, not ins
 
 class NotSafe(StoreError):
     """A text that cannot be made safe, so it is neither kept nor sent."""
+
+
+class LinesChanged(NotSafe):
+    """Hiding what is in a text would change lines that Cerberus wrote."""
 
 
 @dataclass(frozen=True)
@@ -107,18 +111,36 @@ def made_safe(text: str) -> tuple[str, int]:
     Until nothing changes, as what one pass changes can show the next a secret.
     So what was made safe stays as it is if that is done again. Raises NotSafe if
     it still changes after _MOST_PASSES.
+
+    Of a brief, the lines that Cerberus writes itself stay, and what stands between
+    them is made safe piece by piece: a secret of several lines could otherwise seem
+    to start in one turn and end in another, and take all between them with it.
+    Raises LinesChanged if those lines are not the same ones after that.
     """
-    hidden = 0
+    text = text.replace("\r\n", "\n")
+    hidden, lines = 0, structure(text)
     for _ in range(_MOST_PASSES):
         before = text
         text, found = _safer(before)
         hidden += found
         if text == before:
-            return text, hidden
-    raise NotSafe("the text could not be made safe")
+            break
+    else:
+        raise NotSafe("the text could not be made safe")
+    if structure(text) != lines:
+        raise LinesChanged("the text could not be made safe with its headings kept")
+    return text, hidden
 
 
 def _safer(text: str) -> tuple[str, int]:
+    made = [
+        (piece.text, 0) if piece.is_own else _safer_piece(piece.text)
+        for piece in pieces(text)
+    ]
+    return "\n".join(part for part, _ in made), sum(hidden for _, hidden in made)
+
+
+def _safer_piece(text: str) -> tuple[str, int]:
     text, hidden = redact(text.replace("\r\n", "\n"))
     # Line breaks and tabs are controls too, but stay.
     parts = re.split(r"([\n\t])", text)

@@ -16,7 +16,16 @@ from typing import NamedTuple
 from cerberus.adapters import adapter_for, build_env
 from cerberus.adapters.base import ANSWER_FILE, EMPTY_FOLDER, parse_record
 from cerberus.adapters.query import UsageError, run_on_input
-from cerberus.brief import Brief, basic_brief, without_names, written_brief
+from cerberus.brief import (
+    NOT_GIVEN,
+    REPOSITORY_STATE,
+    TITLE,
+    WRITTEN_SECTIONS,
+    Brief,
+    basic_brief,
+    without_names,
+    written_brief,
+)
 from cerberus.brief_render import (
     headings,
     read_sections,
@@ -39,16 +48,7 @@ _MOST_OUTPUT = 1_000_000  # bytes
 _MOST_ANSWER = 24_000  # characters
 _LEAST_SECTIONS = 2
 
-SECTIONS = (
-    "Goal",
-    "Done",
-    "In flight",
-    "Decisions and constraints",
-    "Tried and rejected",
-    "Open questions",
-    "Next step",
-)
-_NAMED = "\n".join(f"- `## {name}`" for name in SECTIONS)
+_NAMED = "\n".join(f"- `## {name}`" for name in WRITTEN_SECTIONS)
 INSTRUCTIONS = f"""\
 Write a handoff brief for another coding agent, which will go on with the work of the session that the
 material below is about. Write exactly these sections in this order, each under its heading:
@@ -72,11 +72,10 @@ The material:
 _BRIEF_MARKER = re.compile(r"<!-+\s*cerberus-brief")
 _OTHER_SECTIONS = "did not have the sections asked for"
 _HEADINGS = [
-    "# Handoff brief",
-    *(f"## {name}" for name in SECTIONS),
-    "## Repository state",
+    TITLE,
+    *(f"## {name}" for name in WRITTEN_SECTIONS),
+    f"## {REPOSITORY_STATE}",
 ]
-_NOT_GIVEN = "(not given)"
 _NOT_SAFE = "could not be made safe"
 _MODEL_WEEK = re.compile(r"week \((.+)\)")  # as Claude names a limit of its own
 
@@ -180,7 +179,7 @@ def _made_safe(text: str) -> tuple[str, int]:
 def _bodies(text: str) -> dict[str, str]:
     """What stands in each section that is given, as Cerberus writes it. Raises
     BadAnswer."""
-    found = read_sections(text, SECTIONS)
+    found = read_sections(text, WRITTEN_SECTIONS)
     bodies = {name: render_body(lines) for name, lines in found}
     if not found or len(bodies) < len(found):  # one is there twice
         raise BadAnswer(_OTHER_SECTIONS)
@@ -204,21 +203,17 @@ def accepted(answer: str) -> Accepted:
     # Before it is rendered, as nothing may change it after that.
     bodies = _bodies(without_names(text))
     text = "\n".join(
-        render_section(name, bodies.get(name, _NOT_GIVEN)) for name in SECTIONS
+        render_section(name, bodies.get(name, NOT_GIVEN)) for name in WRITTEN_SECTIONS
     )
     if _made_safe(text)[0] != text:
         raise BadAnswer(_NOT_SAFE)
-    not_given = tuple(name for name in SECTIONS if name not in bodies)
+    not_given = tuple(name for name in WRITTEN_SECTIONS if name not in bodies)
     return Accepted(text, hidden, not_given)
 
 
 def check_whole(brief: str, sections: str) -> None:
     """Raises BadAnswer unless the brief, as it will be stored, has the sections as
-    they are and no headings but Cerberus's own.
-
-    A secret can start in the sections and end in what follows them, and all of it
-    would be hidden.
-    """
+    they are and no headings but Cerberus's own."""
     stored, _ = _made_safe(brief)
     if f"\n{sections}\n" not in stored or headings(stored) != _HEADINGS:
         raise BadAnswer(_NOT_SAFE)

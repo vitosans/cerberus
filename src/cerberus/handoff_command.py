@@ -13,7 +13,7 @@ from contextlib import contextmanager, suppress
 from pathlib import Path
 
 from cerberus.account_commands import CommandError
-from cerberus.brief_store import NotSafe, edit_copy, is_blank
+from cerberus.brief_store import LinesChanged, NotSafe, edit_copy, is_blank
 from cerberus.confirm import can_ask, confirm
 from cerberus.handoff import (
     Draft,
@@ -187,7 +187,10 @@ def _view(draft: Draft) -> None:
 
 
 def _edited_text(editor: Sequence[str], copy: Path, old: str) -> str | None:
-    """What the user made of the copy, or None after saying why it is not used."""
+    """What the user made of the copy, or None after saying why it is not used.
+
+    Raises CommandError if its headings would change, and keeps the copy then.
+    """
     if not _runs([*editor, str(copy)]):
         say("The editor failed. The brief is as it was.")
         return None
@@ -200,6 +203,11 @@ def _edited_text(editor: Sequence[str], copy: Path, old: str) -> str | None:
         if is_blank(text):
             say("The edited brief was empty, so it is as it was.")
             return None
+    except LinesChanged as error:
+        raise CommandError(
+            "Refused: hiding what is secret in the edited brief would change its "
+            f"headings. What you wrote is kept in {copy}"
+        ) from error
     except NotSafe:
         say("The edited brief could not be made safe, so it is as it was.")
         return None
