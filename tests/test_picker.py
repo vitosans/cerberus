@@ -139,14 +139,14 @@ def test_a_bar_costs_no_number(width):
 
 
 def test_a_bar_keeps_its_own_color_in_the_selected_row():
-    two = state(row("a", usage=left(10)), row("b", usage=left(90)))
+    two = state(row("a", usage=left(11)), row("b", usage=left(90)))
     plain, colored = render(two, 120), render(two, 120, look=Look(Color.INDEXED))
     for index, color in ((2, "\x1b[38;5;215m"), (3, "\x1b[38;5;72m")):
         assert f"{color}━" in colored[index]
         assert re.sub(r"\x1b\[[0-9;]+m", "", colored[index]) == plain[index]
     before, after = colored[2].split("\x1b[38;5;215m")
     assert before == "\x1b[1;36m ▸ a  work  \x1b[0m"
-    assert after.endswith("\x1b[1;36m  w10 90% used\x1b[0m")
+    assert after.endswith("\x1b[1;36m  w11 89% used\x1b[0m")
 
 
 def test_pin_of_a_parent_folder_says_so():

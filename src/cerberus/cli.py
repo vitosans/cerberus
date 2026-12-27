@@ -29,6 +29,7 @@ from cerberus.launch import Seen, ToolMissing, login_key, start
 from cerberus.marks import look_for
 from cerberus.migrate_command import migrate_claude
 from cerberus.models import Account, Label, Session, Tool, Usage
+from cerberus.nearly_out import hints, is_nearly_out
 from cerberus.output import age_text, clean, say, warn
 from cerberus.picker_command import can_draw, choose
 from cerberus.pins import pin_question, unpin_question
@@ -245,6 +246,7 @@ def _usage_json(account: Account, usage: Usage) -> dict:
         ],
         "credits": None if unlimited else usage.credits,
         "unlimited": unlimited,
+        "nearly_out": is_nearly_out(usage),
         "measured_at": usage.measured_at or None,
         "error": usage.error and clean(usage.error),
     }
@@ -281,11 +283,12 @@ def _usage(args: argparse.Namespace, store: Store) -> int:
         if hasattr(sys.stdout, "reconfigure"):
             sys.stdout.reconfigure(errors="replace")
         width = shutil.get_terminal_size().columns
+        found = hints(accounts.values(), usages)
         if shows_bars(sys.stdout, width):
             look = look_for(sys.stdout)
-            print(bars(accounts.values(), usages, now, width, look))
+            print(bars(accounts.values(), usages, now, width, look, found))
         else:
-            print(table(accounts.values(), usages, now, width))
+            print(table(accounts.values(), usages, now, width, found))
     return 0
 
 

@@ -14,6 +14,8 @@ from cerberus.marks import (
 from cerberus.models import Account, Label, Usage, Window
 from cerberus.output import clean
 from cerberus.usage_table import (
+    NO_HINTS,
+    Hints,
     cut,
     notes_on,
     pad,
@@ -21,6 +23,7 @@ from cerberus.usage_table import (
     reset_words,
     text_width,
     used_text,
+    with_hint,
 )
 
 LEAST_WIDTH = 60  # columns, below which the plain table is easier to read
@@ -87,6 +90,7 @@ def bars(
     now: float,
     width: int,
     look: Look,
+    hints: Hints = NO_HINTS,
 ) -> str:
     """No line is wider than width, which is at least LEAST_WIDTH."""
     accounts = list(accounts)
@@ -109,4 +113,7 @@ def bars(
             amount = "unlimited" if unlimited else f"{usage.credits:.2f}"
             label = pad(cut("credits", limits), limits)
             lines.append(cut(f"  {label}  {amount}", width))
+        if hint := with_hint("", hints.get(account.name, ()), width):
+            used = percent_used(tightest_first(usage)[0])
+            lines.append(paint(hint, limit_style(used, look.color), look.color))
     return "\n".join(lines)

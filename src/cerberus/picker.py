@@ -16,11 +16,12 @@ from queue import Empty, SimpleQueue
 from cerberus.adapters.query import Children
 from cerberus.marks import MARK_COLUMN, NO_LOOK, PLAIN, Color, Look, mark_cell
 from cerberus.models import Account, Label, Usage, Window
+from cerberus.nearly_out import hints
 from cerberus.output import clean, one_line
 from cerberus.terminal import Terminal, TerminalGone
 from cerberus.usage import unexpired
 from cerberus.usage_bars import CELLS, bar, tightest_first
-from cerberus.usage_table import columns, cut, limits_line, pad, text_width
+from cerberus.usage_table import columns, cut, limits_line, pad, text_width, with_hint
 
 _HELP = "↑↓ choose  ⏎ start  c continue  p pin  d default  q quit"
 POINTER, NO_POINTER = " ▸ ", "   "
@@ -209,6 +210,22 @@ def _with_marks(
     return marked, less_bars, True
 
 
+def _with_hints(
+    lines: Sequence[str],
+    rows: Sequence[Row],
+    usages: Sequence[Usage | None],
+    width: int,
+) -> list[str]:
+    """After all else, where there is room left."""
+    accounts = [replace(row.account, label=row.label) for row in rows]
+    names = [account.name for account in accounts]
+    found = hints(accounts, dict(zip(names, usages, strict=True)))
+    return [
+        with_hint(line, found.get(name, ()), width)
+        for name, line in zip(names, lines, strict=True)
+    ]
+
+
 def paint_line(line: str, painted: Sequence[tuple[str, str]], selected: bool) -> str:
     """The parts that have a color of their own in it, and the rest highlighted if
     selected. painted has these parts in order, each without and with its color."""
@@ -284,13 +301,11 @@ def render(
     room = max(0, height - len(above) - len(below))
     first = first_shown(state.selected, len(state.rows), room)
     lines, usages = [], _limits(state.rows, now)
+    row_width = max(1, width - len(POINTER))
     row_lines, has_bars, has_marks = _with_marks(
-        state.rows,
-        now,
-        max(1, width - len(POINTER)),
-        allow_bars=allow_bars,
-        marks=look.marks,
+        state.rows, now, row_width, allow_bars=allow_bars, marks=look.marks
     )
+    row_lines = _with_hints(row_lines, state.rows, usages, row_width)
     for index, line in list(enumerate(row_lines))[first : first + room]:
         selected = index == state.selected
         line = cut((POINTER if selected else NO_POINTER) + line, width).rstrip()

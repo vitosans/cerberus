@@ -3,11 +3,16 @@
 import math
 import re
 import unicodedata
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
+from types import MappingProxyType
 
 from cerberus.adapters.query import reset_text
 from cerberus.models import Account, Label, Usage, Window
 from cerberus.output import age_text, clean
+
+# By account name what to say beside its limits, the longest way first.
+Hints = Mapping[str, Sequence[str]]
+NO_HINTS: Hints = MappingProxyType({})
 
 _SHOW_AGE_AFTER = 300
 _ZONE = re.compile(r"\s*\([^()]*\)\s*$")
@@ -182,6 +187,15 @@ def limits_line(name: str, label: str, usage: Usage, now: float, width: int) -> 
     return _squeeze(name, label, usage, notes, numbers[0], more, width)
 
 
+def with_hint(line: str, hint: Sequence[str], width: int) -> str:
+    """The line with the longest hint that there is still room for, if any."""
+    for text in hint:
+        longer = f"{line}  {text}"
+        if text_width(longer) <= width:
+            return longer
+    return line
+
+
 def columns(cells: Sequence[tuple[str, str]], width: int) -> list[tuple[str, str]]:
     """Names and labels, each padded to line up, and long names cut."""
     names = max((text_width(name) for name, _ in cells), default=0)
@@ -195,6 +209,7 @@ def table(
     usages: dict[str, Usage],
     now: float,
     width: int,
+    hints: Hints = NO_HINTS,
 ) -> str:
     """One line per account, no wider than width."""
     accounts = list(accounts)
@@ -208,5 +223,6 @@ def table(
     lines = []
     for account, (name, label) in zip(accounts, columns(cells, width), strict=True):
         usage = usages.get(account.name, Usage(error="not checked"))
-        lines.append(limits_line(name, label, usage, now, width))
+        line = limits_line(name, label, usage, now, width)
+        lines.append(with_hint(line, hints.get(account.name, ()), width))
     return "\n".join(lines)

@@ -183,7 +183,7 @@ def usages(accounts, *percents):
 
 @pytest.fixture
 def measured(three, monkeypatch):
-    found = usages(three, 60, 10, 100)
+    found = usages(three, 60, 11, 100)
     monkeypatch.setattr(cli, "gather", lambda *args: found)
     return three
 
@@ -215,7 +215,7 @@ def test_marks_stay_without_color(measured, monkeypatch, name, value):
 def test_piped_and_narrow_usage_is_the_plain_table(measured, monkeypatch):
     table = (
         "home        personal  5h 40% used\n"
-        "codex-work  work      5h 90% used\n"
+        "codex-work  work      5h 89% used\n"
         "agy         personal  5h 0% used\n"
     )
     assert printed(monkeypatch, out(tty=False), "usage") == table
@@ -256,10 +256,10 @@ def rows(*percents, names=("a", "long-name", "agy")):
 
 
 def test_the_picker_has_a_column_of_marks():
-    lines = render(State(rows(60, 10, 100), 1), 79, now=time.time(), look=PLAIN)[2:5]
+    lines = render(State(rows(60, 11, 100), 1), 79, now=time.time(), look=PLAIN)[2:5]
     assert lines == [
         "   ✻  a          work  5h 40% used",
-        " ▸ >_ long-name  work  5h 90% used",
+        " ▸ >_ long-name  work  5h 89% used",
         "   ✦  agy        work  5h 0% used",
     ]
 
