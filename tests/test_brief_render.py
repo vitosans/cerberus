@@ -118,9 +118,29 @@ def test_code_that_does_not_end_ends_with_its_section():
     assert body("a\n```\nx\n- y") == "a\n```\nx\n- y\n```"
 
 
-@pytest.mark.parametrize("info", ["a b", "<b>", "é", "x" * 21, "{.sh}", "@a"])
-def test_other_words_after_a_fence_are_left_out(info):
-    assert body(f"```{info}\nx\n```") == "```\nx\n```"
+@pytest.mark.parametrize(
+    ("words", "written"),
+    [
+        *((words, words) for words in ("a b", "é", "x" * 21, "{.sh}", "@a", "sh x=1")),
+        ("<b>", "&lt;b>"),
+        ("# x", "\\# x"),
+        ("- x", "\\- x"),
+        ("1. x", "1\\. x"),
+        ("===", "\\==="),
+        ("## Goal", "\\## Goal"),
+    ],
+)
+@pytest.mark.parametrize("fence", ["```", "~~~~", "- ```", "2. ~~~"])
+def test_words_before_code_that_name_no_language_are_kept(words, written, fence):
+    end = fence.split(" ")[-1]
+    assert body(f"a\n{fence} {words}\nx\n{end}") == f"a\n{written}\n```\nx\n```"
+    assert body(f"{fence}{words}\n \n{end}\nb") == f"{written}\n\nb"
+    assert body(f"{fence}{words}") == written
+
+
+def test_backticks_after_a_fence_of_tildes_are_text():
+    assert body("~~~ ```\nx\n~~~") == "\\```\n```\nx\n```"
+    assert body("~~~ a `b`\nx\n~~~") == "a `b`\n```\nx\n```"
 
 
 @pytest.mark.parametrize("marker", ["-", "*", "2.", "- 1)"])
@@ -145,6 +165,23 @@ def test_words_after_the_end_of_code_are_kept(words, written):
 def test_a_line_with_code_between_backticks_ends_no_code():
     text = "~~~\n```ls```\n~~~"
     assert body(text) == "````\n```ls```\n````"
+
+
+@pytest.mark.parametrize(
+    ("fence", "inside"),
+    [
+        *(("```", "~~~"), ("```", "~~~~~"), ("~~~", "```"), ("~~~", "`````")),
+        *(("````", "```"), ("````", "``` words"), ("~~~~", "~~~"), ("`````", "````")),
+    ],
+)
+@pytest.mark.parametrize("item", ["", "- "])
+def test_a_shorter_or_other_fence_does_not_end_code(fence, inside, item):
+    code = f"x\n{inside}\n# y\n{inside}"
+    longest = max(3, *(len(run) + 1 for run in re.findall("`+", inside)), 0)
+    own = "`" * longest
+    written = f"{own}sh\n{code}\n{own}\nafter"
+    assert body(f"{item}{fence}sh\n{code}\n{fence}\nafter") == written
+    assert body(f"{item}{fence}sh\n{code}\n{fence}{fence[0]}\nafter") == written
 
 
 def test_code_without_a_line_is_left_out():
@@ -229,3 +266,13 @@ def test_two_megabytes_take_seconds(part, start):
     for _, lines in read_sections(text, NAMES):
         headings(render_body(lines))
     assert time.monotonic() - began < 30
+
+
+def test_no_word_is_dropped():
+    dice = random.Random(8)
+    edges = ["```", "````", "~~~", "~~~~", "- ```", "\n", "\n", "\n\n", " ", "- ", "# "]
+    for _ in range(20_000):
+        words = [f"w{n}." for n in range(dice.randint(1, 12))]  # none is a language
+        parts = [dice.choice(edges) + word + dice.choice(edges) for word in words]
+        found = body("".join(parts))
+        assert re.findall(r"w\d+\.", found) == words, repr("".join(parts))

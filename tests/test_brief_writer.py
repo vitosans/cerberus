@@ -469,6 +469,11 @@ def only(**given):
         ),
         ("## Next step\nb\n## Goal\na", {"next": "b", "goal": "a"}),
         ("## Goal\na\n## Done\n \n## Next step\nb", {"next": "b", "goal": "a"}),
+        # As the model could say itself that there is nothing.
+        (
+            "## Goal\na\n## Done\n\n (not given) \n## Next step\nb",
+            {"next": "b", "goal": "a"},
+        ),
         (
             answer()[:60],
             {"goal": "About Goal.", "done": "About Done.", "in": "About"},
@@ -481,6 +486,11 @@ def test_a_section_that_is_not_given_says_so(text, given):
     assert accepted(text).not_given == tuple(missing)
 
 
+def test_more_than_that_is_given():
+    text = answer(done="(not given)\nyet", goal="It was (not given)")
+    assert accepted(text) == (text, 0, ())
+
+
 @pytest.mark.parametrize(
     "heading", ["## Finished", "Done", "### Done", "# Done", "## done"]
 )
@@ -491,7 +501,13 @@ def test_a_section_with_another_heading_is_not_given(heading):
     assert found == answer(goal=goal, done="(not given)")
 
 
-@pytest.mark.parametrize("text", ["## Goal\nx", answer()[:9], "## Goal\nx\n## Done\n"])
+@pytest.mark.parametrize(
+    "text",
+    [
+        *("## Goal\nx", answer()[:9], "## Goal\nx\n## Done\n"),
+        "## Goal\nx\n## Done\n(not given)",
+    ],
+)
 def test_a_single_section_is_refused(text):
     with pytest.raises(BadAnswer, match="did not have the sections"):
         accepted(text)
@@ -587,6 +603,10 @@ def test_an_underlined_text_is_no_heading(line, space):
         "````\n```",
         "``` a`b\nstill text",
         "~~~ `\ncode\n~~~",
+        "````\n```\n## Repository state\n```",
+        "``` ## Repository state\nx\n```",
+        "~~~ ## Goal\n~~~",
+        "```\n~~~\n# Repository state",
     ],
 )
 def test_no_fence_hides_what_follows(extra):
@@ -596,7 +616,7 @@ def test_no_fence_hides_what_follows(extra):
 
 def test_a_home_folder_that_is_left_out_makes_no_fence(home):
     """It is ~ by then, and that is what is read."""
-    found = finished(answer(next=f"~~{home}\nx\n```"))
+    found = finished(answer(next=f"~~{home}\nx\n~~~"))
     assert found.endswith("## Next step\n```\nx\n```\n")
     assert finished(answer(next=f"- ~~{home}\nx\n~~~")) == found
 
@@ -705,7 +725,7 @@ def test_an_empty_answer_is_refused(text):
         accepted(text)
 
 
-@pytest.mark.parametrize("body", ["", "\xa0\n", "```\n\n```"])
+@pytest.mark.parametrize("body", ["", "\xa0\n", "```\n\n```", "(not given)"])
 def test_sections_without_a_word_are_empty(body):
     with pytest.raises(BadAnswer, match="was empty"):
         accepted("\n".join(f"## {name}\n{body}" for name in SECTIONS))

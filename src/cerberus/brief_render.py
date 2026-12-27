@@ -13,7 +13,7 @@ _HEADING = "## "
 _LEAST_FENCE = 3  # backticks
 _SPACE = re.compile(r"[^\S\n]")
 # A row of backticks with another one behind it is no fence, but code in a line.
-_FENCE = r"(?:`{3,}+(?=[^`]*\Z)|~{3,}+)(.*)"
+_FENCE = r"(`{3,}+(?=[^`]*\Z)|~{3,}+)(.*)"
 _CODE_END = re.compile(_FENCE)
 _CODE_START = re.compile(rf"(?:(?:[-*+]|[0-9]++[.)]) ++)*+{_FENCE}")  # also in a list
 _LANGUAGE = re.compile(r"[A-Za-z0-9_+-]{1,20}")
@@ -73,10 +73,13 @@ def _blocks(lines: list[str]) -> Iterator[_Block]:
     for line in rest:
         text = _stripped(line)
         if start := _CODE_START.match(text):
-            code, words = _up_to_end(rest)
-            yield _code(start[1].strip(" "), code)
-            if words:
-                yield _Text(words)
+            before, (code, behind) = start[2].strip(" "), _up_to_end(rest, start[1])
+            is_language = _LANGUAGE.fullmatch(before) is not None
+            if before and not is_language:
+                yield _Text(before)
+            yield _code(before if is_language else "", code)
+            if behind:
+                yield _Text(behind)
         elif marker := _ITEM.match(text):
             yield _Item(text[marker.end() :])
         else:
@@ -86,15 +89,17 @@ def _blocks(lines: list[str]) -> Iterator[_Block]:
 def _code(language: str, lines: list[str]) -> _Block:
     if not any(map(_stripped, lines)):
         return _BLANK
-    return _Code(language if _LANGUAGE.fullmatch(language) else "", tuple(lines))
+    return _Code(language, tuple(lines))
 
 
-def _up_to_end(rest: Iterator[str]) -> tuple[list[str], str]:
-    """The lines of a block of code, and what stands behind the fence that ends it."""
+def _up_to_end(rest: Iterator[str], fence: str) -> tuple[list[str], str]:
+    """The lines of a block of code, and what stands behind the fence that ends it:
+    one of the same character that is at least as long as the one at its start."""
     lines = []
     for line in rest:
-        if end := _CODE_END.match(_stripped(line)):
-            return lines, end[1].strip(" ")
+        end = _CODE_END.match(_stripped(line))
+        if end and end[1].startswith(fence):
+            return lines, end[2].strip(" ")
         lines.append(line)
     return lines, ""
 

@@ -187,9 +187,10 @@ def _bodies(text: str) -> dict[str, str]:
     bodies = {name: render_body(lines) for name, lines in found}
     if not found or len(bodies) < len(found):  # one is there twice
         raise BadAnswer(_OTHER_SECTIONS)
-    if not any(bodies.values()):
+    # A model can also say itself that a section is not given.
+    given = {name: body for name, body in bodies.items() if body not in ("", NOT_GIVEN)}
+    if not given:
         raise BadAnswer("was empty")
-    given = {name: body for name, body in bodies.items() if body}
     if len(given) < _LEAST_SECTIONS:
         raise BadAnswer(_OTHER_SECTIONS)
     return given
