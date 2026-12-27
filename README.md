@@ -28,6 +28,9 @@ them, or switch accounts by itself.
   that session on that account.
 - **Sessions you can pick from.** `cerberus sessions` lists a folder's
   sessions and resumes the one you choose, with the same check.
+- **Handing work off.** `cerberus handoff NAME` starts another account, or
+  another tool, from a brief of where a session left off. You read the brief
+  first.
 - **Pins.** A folder can be pinned to an account, so a plain `cerberus
   continue` there always uses it.
 - **A doctor.** `cerberus doctor` finds problems in the setup and prints the
@@ -75,6 +78,7 @@ cerberus                    # pick an account from a list
 cerberus continue           # resume this folder's latest session, or start one
 cerberus continue NAME      # the same, on the account you name
 cerberus sessions           # choose any session in this folder
+cerberus handoff NAME       # carry on with a session's work on another account
 cerberus run NAME           # start a new session on an account
 cerberus usage              # limits for every account
 cerberus pin NAME           # always use this account in this folder
@@ -94,6 +98,65 @@ cerberus doctor             # check the setup
 
 When the output is piped it prints plain lines, and `--json` gives JSON, so
 both are safe to use in scripts.
+
+An account that has used 90% or more of a limit is marked `nearly out`. If
+another account with the same label has room, the mark names it and the command
+to hand off to it. An account with the other label is never suggested.
+
+## Handing work off
+
+When an account runs out, or another tool suits the next step better, you can
+carry the work over:
+
+```sh
+cerberus handoff codex                        # the newest session here, to codex
+cerberus handoff agy --from claude-personal   # say whose session it is
+cerberus handoff codex --session 1a2b3c4d     # a session by the start of its ID
+```
+
+Or press `h` on a session in `cerberus sessions` and choose the account.
+Without `--from`, the session is one of the account that is pinned or the
+default here.
+
+Cerberus writes a brief of the session and of the state of the repository, and
+shows you what it is about to do:
+
+```
+Handoff  ✻ claude-personal (personal)  →  >_ codex (personal)
+Session  "Fix the parser", 3h ago
+Brief    written by claude-personal · 4.2 KB · 1 secret or address hidden
+[v]iew  [e]dit  [b]asic  [g]o  [q]uit
+```
+
+`v` shows exactly what will be sent, and `e` opens it in your editor. Nothing
+goes to the other account before you press `g`. If the session is work and the
+account personal, or the reverse, Cerberus then asks, and the answer defaults to
+no. The new session keeps the label of the one it came from.
+
+There are two kinds of brief:
+
+- **Basic.** Cerberus puts it together itself from the session and from git. No
+  model is involved.
+- **Written.** The account you are leaving writes it with its own model, which
+  uses a little of its limits. This happens only if the session has the same
+  label as that account and the folder is not pinned to one with another label.
+  Codex is not asked to write one for now.
+
+The basic brief is always made. It is used when there is no written one, `b`
+switches between the two, and `--basic` leaves the model out.
+
+What to know before you use it:
+
+- **Read the brief.** Secrets are found by pattern, so one can be missed.
+- **Others on the machine can see it.** The brief is passed as the tool's first
+  prompt, so it is in the process list, where other users of the machine can
+  read it while the tool runs.
+- **agy can only receive.** Its sessions cannot be read for a brief yet.
+- **Briefs are kept for 30 days** in `~/.local/state/cerberus`, readable only by
+  you. Older ones are deleted on the next handoff.
+
+The sections of the brief follow [hatswap](https://github.com/orvi2014/hatswap)
+(MIT).
 
 ## How work and personal are told apart
 
@@ -155,14 +218,12 @@ separate step that moves the copied originals out of the personal history.
   `~/.local/state/cerberus`, readable only by you.
 - It changes a tool's files only in `cerberus migrate` and `cerberus doctor
   --fix`, after showing what will change and asking.
-- It sends nothing anywhere. The only network traffic is what the tools do
-  themselves when asked for their limits.
+- It sends nothing anywhere itself. The only network traffic is what the tools
+  do when asked for their limits, or to write a brief for a handoff.
 
 ## Known limits
 
 - Tested on Linux. The macOS paths are written but untried.
-- Moving a session from one tool to another, with a brief of where you left
-  off, is not built yet.
 - opencode and Grok are not supported yet.
 - Checking Codex's login and limits starts its app server for a moment, which
   takes a second or two.
