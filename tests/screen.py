@@ -193,7 +193,9 @@ class Running:
         return self.screen.text
 
     def selected(self, name):
-        return self.until(lambda screen: f"▸ {name}" in screen.text)
+        """With or without a tool's mark before the name."""
+        row = re.compile(rf"▸ (?:(?:✻ |>_|✦ ) )?{re.escape(name)}")
+        return self.until(lambda screen: row.search(screen.text))
 
     def ends(self):
         """The exit code, after everything it printed was read."""

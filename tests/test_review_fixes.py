@@ -42,6 +42,7 @@ from cerberus.adapters import adapter_for, agy, claude, codex, codex_server
 from cerberus.adapters.base import check_session_id, folder_entries
 from cerberus.cli import main
 from cerberus.labels import label_advice, label_changes
+from cerberus.marks import Color, Look
 from cerberus.migrate_files import MigrationError
 from cerberus.models import Account, Label, Tool, Usage, Window
 from cerberus.output import age_text, one_line, safe_print
@@ -511,9 +512,9 @@ def test_picker_shows_asking_prompt_on_short_terminal_and_no_false_bar_paint(hom
 
     # Narrow render (no bars drawn) must not color 20-dash window name as a bar.
     colored = picker.render(
-        replace(st, asking=False, message=""), 70, now=1000, color=True
+        replace(st, asking=False, message=""), 70, now=1000, look=Look(Color.INDEXED)
     )
-    assert "\x1b[32m" not in colored[2] and "\x1b[2m" not in colored[2]
+    assert "\x1b[38;" not in colored[2] and "\x1b[2m" not in colored[2]
 
 
 def test_keys_split_osc_st_does_not_emit_spurious_escape():
@@ -543,7 +544,7 @@ def test_usage_fallback_preserves_live_error_when_cache_expired(home, store):
 def test_usage_bars_cuts_huge_credits_and_used_text_handles_edge_values(home):
     acc = Account("work", Tool.CODEX, Label.WORK, home / ".codex")
     huge = Usage((Window("a" * 25, 1e-8, None),), credits=1e40, measured_at=1000)
-    rendered = bars([acc], {"work": huge}, 1000, 60, color=False)
+    rendered = bars([acc], {"work": huge}, 1000, 60, Look())
     assert all(len(line) <= 60 for line in rendered.splitlines())
     assert used_text(Window("w", 1e-8, None)) == "99% used"
     assert used_text(Window("w", float("nan"), None)) == "100% used"

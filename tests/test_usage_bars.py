@@ -4,20 +4,21 @@ import unicodedata
 import pytest
 
 from cerberus import cli
+from cerberus.marks import Color, Look
 from cerberus.models import Account, Label, Tool, Usage, Window
 from cerberus.usage_bars import bars
 
-COLOR = re.compile(r"\x1b\[[0-9]+m")
-GREEN, YELLOW, RED = "\x1b[32m", "\x1b[33m", "\x1b[31m"
+COLOR = re.compile(r"\x1b\[[0-9;]+m")
+GREEN, AMBER, ORANGE, RED = (f"\x1b[38;5;{n}m" for n in (72, 179, 215, 168))
 
 
 def _width(text):
     return sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in text)
 
 
-def _draw(home, usages, width=100, color=False, now=1):
+def _draw(home, usages, width=100, color=Color.NONE, now=1):
     accounts = [Account(name, Tool.CLAUDE, Label.WORK, home) for name in usages]
-    return bars(accounts, usages, now, width, color).split("\n")
+    return bars(accounts, usages, now, width, Look(color)).split("\n")
 
 
 def test_each_limit_has_a_bar_on_its_own_line(home):
@@ -59,12 +60,13 @@ def test_a_bar_is_never_empty_or_full_unless_that_is_true(home, left, cells, say
 
 
 @pytest.mark.parametrize(
-    ("left", "color"), [(100, GREEN), (51, GREEN), (50, YELLOW), (20, RED), (0, RED)]
+    ("left", "color"),
+    [(100, GREEN), (51, GREEN), (50, AMBER), (20, ORANGE), (5, RED), (0, RED)],
 )
 def test_the_color_says_how_much_is_left(home, left, color):
     usages = {"a": Usage((Window("5h", left, None),), measured_at=1)}
 
-    drawn, plain = _draw(home, usages, color=True), _draw(home, usages)
+    drawn, plain = _draw(home, usages, color=Color.INDEXED), _draw(home, usages)
 
     assert color in drawn[1]
     assert [COLOR.sub("", line) for line in drawn] == plain

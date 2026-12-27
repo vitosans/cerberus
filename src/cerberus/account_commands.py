@@ -7,7 +7,10 @@ cannot be read ("") is never saved, and one that changed is only labelled by
 
 import argparse
 import os
+import shutil
 import subprocess
+import sys
+from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
 
@@ -22,6 +25,7 @@ from cerberus.labels import (
     sign_in_command,
 )
 from cerberus.launch import Seen, find_program, login_key, read_login
+from cerberus.marks import MARK_COLUMN, Color, look_for, mark_cell, marks_fit
 from cerberus.models import Account, Label, Tool
 from cerberus.output import one_line, safe_print, say, warn
 from cerberus.past_use import departs
@@ -41,6 +45,7 @@ _ONE_AGY = (
     "Only one agy account is supported, in its default folder: users have "
     "reported suspensions after switching between agy accounts."
 )
+_TITLES = ("NAME", "TOOL", "LABEL", "DEFAULT", "STATE", "HOME")
 _FULL_ID = 36  # the length of an ID that is given in full
 
 
@@ -301,20 +306,50 @@ def _state(account: Account) -> str:
     return "signed in as recorded" if same else "different login"
 
 
+def _aligned(rows: Sequence[Sequence[str]]) -> list[str]:
+    widths = [max(map(len, column)) for column in zip(*rows, strict=True)]
+    return [
+        "  ".join(c.ljust(w) for c, w in zip(row, widths, strict=True)).rstrip()
+        for row in rows
+    ]
+
+
+def _with_marks(
+    plain: list[str], rows: Sequence[Sequence[str]], tools: Sequence[Tool], color: Color
+) -> list[str]:
+    """The lines with each tool's mark, or as they are if one would not fit then."""
+    cells = [
+        (name, mark_cell(tool) + tool, *others)
+        for tool, (name, _, *others) in zip(tools, rows, strict=True)
+    ]
+    header, *marked = _aligned([_TITLES, *cells])
+    if not marks_fit(plain, [header, *marked], shutil.get_terminal_size().columns):
+        return plain
+    at = header.index(_TITLES[1])
+    painted = [
+        line[:at] + mark_cell(tool, color) + line[at + MARK_COLUMN :]
+        for tool, line in zip(tools, marked, strict=True)
+    ]
+    return [header, *painted]
+
+
 def show(args: argparse.Namespace, store: Store) -> int:
     accounts, default = store.accounts_and_default()
     if not accounts:
         say(HOW_TO_ADD)
         return 0
-    rows = [("NAME", "TOOL", "LABEL", "DEFAULT", "STATE", "HOME")]
+    rows = []
     for name, account in accounts.items():
         mark = "default" if name == default else "-"
         home = one_line(account.home)
         rows.append((name, account.tool, account.label, mark, _state(account), home))
-    widths = [max(map(len, column)) for column in zip(*rows, strict=True)]
-    for row in rows:
-        cells = (c.ljust(w) for c, w in zip(row, widths, strict=True))
-        safe_print("  ".join(cells).rstrip())
+    lines = _aligned([_TITLES, *rows])
+    look = look_for(sys.stdout)
+    if look.marks:
+        tools = [account.tool for account in accounts.values()]
+        lines = _with_marks(lines, rows, tools, look.color)
+    for line in lines:
+        safe_print(line)
     return 0
 
 

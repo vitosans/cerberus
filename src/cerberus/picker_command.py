@@ -13,6 +13,7 @@ from cerberus.account_commands import (
     find_account,
 )
 from cerberus.labels import label_now
+from cerberus.marks import look_for
 from cerberus.models import Account, Label
 from cerberus.output import say
 from cerberus.picker import Action, Row, State, folder_text, pick
@@ -190,7 +191,7 @@ def choose(store: Store, cwd: Path) -> tuple[str, str] | None:
         ),
         lambda state, action: _change(state, action, store, cwd),
         Terminal(sys.stdin.fileno(), sys.stdout.fileno(), encoding),
-        color=not os.environ.get("NO_COLOR"),
+        look=look_for(sys.stdout),
         allow_bars=_can_encode_bars(encoding),
     )
     if choice is None:

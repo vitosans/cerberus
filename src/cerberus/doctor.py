@@ -7,6 +7,8 @@ first question, and nothing that exists in a client's folder is ever replaced.
 import argparse
 import os
 import re
+import shutil
+import sys
 import threading
 import time
 from collections import Counter
@@ -30,6 +32,7 @@ from cerberus.adapters.query import (
 from cerberus.confirm import can_ask, confirm
 from cerberus.doctor_checks import Check, Login, reason
 from cerberus.launch import find_program, login_key
+from cerberus.marks import look_for, mark_cell, marks_fit
 from cerberus.models import Account, Tool
 from cerberus.output import clean_advice, one_line, safe_print, say, warn
 from cerberus.sessions import SessionIndex
@@ -203,21 +206,28 @@ def run(store: Store, index: SessionIndex) -> list[Check]:
 # Showing and repairing
 
 
-def _heading(group: str, accounts: dict[str, Account]) -> str:
-    if group in _GROUPS:
-        return group
-    account = accounts[group]
-    return f"{account.name} ({account.tool}, {account.label})"
+def _headings(accounts: Sequence[Account]) -> dict[str, str]:
+    """Of each group, with the marks of the tools if they fit."""
+    names = {a.name: f"{a.name} ({a.tool}, {a.label})" for a in accounts}
+    plain = [one_line(name) for name in names.values()]
+    look, width = look_for(sys.stdout), shutil.get_terminal_size().columns
+    marked = [mark_cell(a.tool) + p for a, p in zip(accounts, plain, strict=True)]
+    if look.marks and marks_fit(plain, marked, width):
+        plain = [
+            mark_cell(a.tool, look.color) + p
+            for a, p in zip(accounts, plain, strict=True)
+        ]
+    return dict(zip(names, plain, strict=True))
 
 
 def _show(found: Sequence[Check], accounts: Sequence[Account]) -> None:
-    by_name = {account.name: account for account in accounts}
+    headings = _headings(accounts) | {group: group for group in _GROUPS}
     width = max(len(check.name) for check in found)
     group = None
     for check in found:
         if check.group != group:
             group = check.group
-            safe_print(one_line(_heading(group, by_name)))
+            safe_print(headings[group])
         detail = one_line(clean_advice(check.detail))
         safe_print(f"  {check.status:<4}  {check.name:<{width}}  {detail}")
     counts = Counter(check.status for check in found)

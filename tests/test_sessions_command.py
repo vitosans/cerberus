@@ -13,6 +13,7 @@ from cerberus import cli, launch
 from cerberus.adapters import ADAPTERS
 from cerberus.adapters.claude import project_dir_name
 from cerberus.cli import main
+from cerberus.marks import Color, Look
 from cerberus.models import Account, Label, Session, Tool
 from cerberus.session_list import Row, State, on_key, render
 from cerberus.sessions import SessionIndex
@@ -297,10 +298,10 @@ def test_every_row_is_marked_if_the_account_has_no_label():
 
 
 @pytest.mark.parametrize("width", [1, 3, 20, 40, 79, 200])
-@pytest.mark.parametrize("color", [False, True])
+@pytest.mark.parametrize("color", [Color.NONE, Color.INDEXED])
 def test_render_never_exceeds_width(width, color):
     rows = tuple(row(n, label, HOSTILE) for n, label in enumerate(Label))
-    for line in render(state(*rows, selected=1), width, 24, now=1000, color=color):
+    for line in render(state(*rows, selected=1), width, 24, now=1000, look=Look(color)):
         line = line.removeprefix("\x1b[1;36m").removesuffix("\x1b[0m")
         assert not set(line) & set("\x1b\n\u202e")
         assert "secret.example" not in line

@@ -8,12 +8,12 @@ import time
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 
+from cerberus.marks import NO_LOOK, PLAIN, Look, tool_mark
 from cerberus.models import Account, Label, Session
 from cerberus.output import age_text, clean, one_line
 from cerberus.picker import (
     MOVES,
     NO_POINTER,
-    PLAIN,
     POINTER,
     REDRAW_EVERY,
     SELECTED,
@@ -28,6 +28,7 @@ _HELP = " ↑↓ choose  ⏎ resume  q quit"
 _ASKS, _NO_ASKS = "! ", "  "
 _WHY_ASKS = " ! asks first, unless you agreed before"
 _GAP = "  "
+_BEFORE_NAME = "cerberus ─ "
 _LABELS = max(len(label) for label in Label)
 
 
@@ -66,15 +67,25 @@ def _asks(row: Row, account: Label) -> bool:
     return decide_resume(row.content, account, False) is not Decision.ALLOW
 
 
-def _header(state: State) -> str:
+def _header(state: State, marks: bool) -> str:
     label = "unlabelled" if state.label is Label.UNKNOWN else state.label.value
     name = clean(state.account.name)
-    return f"cerberus ─ {name} ({label}) ─ {one_line(state.folder)}"
+    mark = f"{tool_mark(state.account.tool)} " if marks else ""
+    return f"{_BEFORE_NAME}{mark}{name} ({label}) ─ {one_line(state.folder)}"
 
 
-def _around(state: State, height: int) -> tuple[list[str], list[str]]:
+def _paint_header(line: str, state: State, look: Look) -> str:
+    """With the mark in its color, if the line was not cut before its end."""
+    before = _BEFORE_NAME + tool_mark(state.account.tool)
+    if not look.marks or not line.startswith(before):
+        return line
+    mark = tool_mark(state.account.tool, look.color)
+    return f"{_BEFORE_NAME}{mark}{line.removeprefix(before)}"
+
+
+def _around(state: State, height: int, marks: bool) -> tuple[list[str], list[str]]:
     """What goes above and below the rows, leaving things out if it is low."""
-    header = _header(state)
+    header = _header(state, marks)
     why = [_WHY_ASKS] if any(_asks(row, state.label) for row in state.rows) else []
     choices = (([header, ""], ["", *why, _HELP]), ([header], [*why, _HELP]), ([], why))
     return what_fits(choices, len(state.rows), height) or ([], [])
@@ -87,10 +98,10 @@ def _row_line(row: Row, account: Label, age: str) -> str:
 
 
 def render(
-    state: State, width: int, height: int, *, now: float, color: bool = False
+    state: State, width: int, height: int, *, now: float, look: Look = NO_LOOK
 ) -> list[str]:
     """The lines to show, scrolled to the selected row if height is too low."""
-    above, below = _around(state, height)
+    above, below = _around(state, height, look.marks)
     room = max(0, height - len(above) - len(below))
     first = first_shown(state.selected, len(state.rows), room)
     ages = [session_age(row.session, now) for row in state.rows]
@@ -100,9 +111,9 @@ def render(
         selected = index == state.selected
         line = _row_line(state.rows[index], state.label, ages[index].rjust(widest))
         line = cut((POINTER if selected else NO_POINTER) + line, width).rstrip()
-        lines.append(f"{SELECTED}{line}{PLAIN}" if color and selected else line)
+        lines.append(f"{SELECTED}{line}{PLAIN}" if look.color and selected else line)
     return [
-        *(cut(line, width) for line in above),
+        *(_paint_header(cut(line, width), state, look) for line in above),
         *lines,
         *(cut(line, width) for line in below),
     ]
@@ -121,7 +132,7 @@ def _handle(state: State, keys: Sequence[str]) -> tuple[State, bool, Session | N
     return state, False, None
 
 
-def pick_session(state: State, tty: Terminal, *, color: bool = True) -> Session | None:
+def pick_session(state: State, tty: Terminal, *, look: Look) -> Session | None:
     """The session chosen, or None to quit. Ctrl-C raises KeyboardInterrupt."""
     try:
         with tty.opened():
@@ -129,7 +140,7 @@ def pick_session(state: State, tty: Terminal, *, color: bool = True) -> Session 
                 width, height = tty.size()
                 # The last column stays empty, as writing there can wrap.
                 width = max(1, width - 1)
-                tty.draw(render(state, width, height, now=time.time(), color=color))
+                tty.draw(render(state, width, height, now=time.time(), look=look))
                 state, done, chosen = _handle(state, tty.keys(REDRAW_EVERY))
                 if done:
                     return chosen

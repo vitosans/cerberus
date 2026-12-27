@@ -10,6 +10,7 @@ from pathlib import Path
 
 from cerberus.account_commands import CommandError
 from cerberus.labels import label_now
+from cerberus.marks import look_for
 from cerberus.models import Account, Session
 from cerberus.output import clean, one_line, say
 from cerberus.picker import folder_text
@@ -106,5 +107,5 @@ def choose_session(
     return pick_session(
         State(rows, account, label_now(account, store), folder_text(cwd, Path.home())),
         Terminal(sys.stdin.fileno(), sys.stdout.fileno(), sys.stdout.encoding),
-        color=not os.environ.get("NO_COLOR"),
+        look=look_for(sys.stdout),
     )

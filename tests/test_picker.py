@@ -19,6 +19,7 @@ from screen import Running, char_width
 from cerberus import cli
 from cerberus.adapters import ADAPTERS
 from cerberus.adapters.claude import project_dir_name
+from cerberus.marks import Color, Look
 from cerberus.models import Account, Label, Tool, Usage, Window
 from cerberus.picker import Action, Row, State, folder_text, on_key, render
 
@@ -139,11 +140,11 @@ def test_a_bar_costs_no_number(width):
 
 def test_a_bar_keeps_its_own_color_in_the_selected_row():
     two = state(row("a", usage=left(10)), row("b", usage=left(90)))
-    plain, colored = render(two, 120), render(two, 120, color=True)
-    for index, color in ((2, "\x1b[31m"), (3, "\x1b[32m")):
+    plain, colored = render(two, 120), render(two, 120, look=Look(Color.INDEXED))
+    for index, color in ((2, "\x1b[38;5;215m"), (3, "\x1b[38;5;72m")):
         assert f"{color}━" in colored[index]
         assert re.sub(r"\x1b\[[0-9;]+m", "", colored[index]) == plain[index]
-    before, after = colored[2].split("\x1b[31m")
+    before, after = colored[2].split("\x1b[38;5;215m")
     assert before == "\x1b[1;36m ▸ a  work  \x1b[0m"
     assert after.endswith("\x1b[1;36m  w10 90% used\x1b[0m")
 
@@ -181,7 +182,7 @@ def test_text_is_cleaned_of_control_characters():
 
 def test_the_selected_row_shows_with_and_without_color():
     two = state(row("a"), row("b"), selected=1)
-    plain, colored = render(two, 79), render(two, 79, color=True)
+    plain, colored = render(two, 79), render(two, 79, look=Look(Color.INDEXED))
     assert plain[3].startswith(" ▸ b") and "\x1b" not in "".join(plain)
     assert plain[3] in colored[3] and colored[3].startswith("\x1b[")
     assert colored[3].endswith("\x1b[0m")
@@ -349,6 +350,7 @@ picker_command.gather = gather
 
 CLOCK = """
 import types
+from cerberus.marks import Color, Look
 from cerberus.models import Usage, Window
 later = {later!r}
 picker.time = types.SimpleNamespace(
@@ -498,7 +500,9 @@ def test_c_continues_like_continue(accounts, folder, launch):
 def test_p_pins_and_unpins_and_stays_open(accounts, store, folder, launch):
     store.pin(folder.parent, "claude-home")
     picker = launch()
-    picker.until(lambda s: "▸ claude-home" in s.text and "by a parent folder" in s.text)
+    picker.until(
+        lambda s: "▸ ✻  claude-home" in s.text and "by a parent folder" in s.text
+    )
     picker.type("kp")
     picker.until("[y/N] Pinned to claude-home (personal). Pin to claude-work (work)")
     picker.type("y")
@@ -576,7 +580,7 @@ def test_a_missing_default_is_a_message(home, accounts, launch):
 def test_a_pin_to_a_missing_account_is_a_message(accounts, store, folder, launch):
     store.pin(folder, "gone")
     text = launch().until("names gone, which does not exist.")
-    assert "pinned here" not in text and "▸ claude-work" in text
+    assert "pinned here" not in text and "▸ ✻  claude-work" in text
 
 
 @pytest.mark.parametrize("key", ["\x1b", "q"])

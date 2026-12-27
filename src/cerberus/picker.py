@@ -14,6 +14,7 @@ from pathlib import Path
 from queue import Empty, SimpleQueue
 
 from cerberus.adapters.query import Children
+from cerberus.marks import MARK_COLUMN, NO_LOOK, PLAIN, Color, Look, mark_cell
 from cerberus.models import Account, Label, Usage, Window
 from cerberus.output import clean, one_line
 from cerberus.terminal import Terminal, TerminalGone
@@ -23,8 +24,9 @@ from cerberus.usage_table import columns, cut, limits_line, pad, text_width
 
 _HELP = "↑↓ choose  ⏎ start  c continue  p pin  d default  q quit"
 POINTER, NO_POINTER = " ▸ ", "   "
-SELECTED, PLAIN = "\x1b[1;36m", "\x1b[0m"
+SELECTED = "\x1b[1;36m"
 _GAP = "  "
+_USED = "% used"  # in every line that shows a limit
 _FEWEST_ROWS = 3  # to show before anything around them
 _MOST_AROUND = 5  # header, help, message and two empty lines
 # Columns that a row keeps beside its marker, or the marker is shortened, or
@@ -156,7 +158,7 @@ def _with_bars(
         if not body.startswith(start):
             return None
         window = _tightest(usage)
-        drawn = bar(window, color=False) if window else " " * CELLS
+        drawn = bar(window, Color.NONE) if window else " " * CELLS
         lines.append(f"{start}{drawn}{_GAP}{body.removeprefix(start)}")
     return lines
 
@@ -186,15 +188,49 @@ def _row_lines(
     return lines, has_bars
 
 
-def _paint(line: str, usage: Usage | None, selected: bool, has_bars: bool) -> str:
-    """The bar, if one was drawn, in its own color."""
-    window = _tightest(usage) if has_bars else None
-    parts = line.partition(bar(window, color=False)) if window else (line, "", "")
-    before, found, after = parts
-    if selected:
-        before = f"{SELECTED}{before}{PLAIN}"
-        after = f"{SELECTED}{after}{PLAIN}" if after else ""
-    return before + (bar(window, color=True) if found else "") + after
+def _with_marks(
+    rows: Sequence[Row], now: float, width: int, *, allow_bars: bool, marks: bool
+) -> tuple[list[str], bool, bool]:
+    """Like _row_lines, with a column of marks before them, and whether it drew.
+
+    It is left out where a row would lose its tightest limit to it.
+    """
+    lines, has_bars = _row_lines(rows, now, width, allow_bars=allow_bars)
+    if not marks or width <= MARK_COLUMN:
+        return lines, has_bars, False
+    less, less_bars = _row_lines(rows, now, width - MARK_COLUMN, allow_bars=allow_bars)
+    if any(_USED in a and _USED not in b for a, b in zip(lines, less, strict=True)):
+        return lines, has_bars, False
+    marked = [
+        mark_cell(row.account.tool) + line for row, line in zip(rows, less, strict=True)
+    ]
+    return marked, less_bars, True
+
+
+def _paint(line: str, painted: Sequence[tuple[str, str]], selected: bool) -> str:
+    """The parts that have a color of their own in it, and the rest highlighted if
+    selected. painted has these parts in order, each without and with its color."""
+    done = []
+    for plain, colored in [*painted, ("", "")]:
+        before, found, after = line.partition(plain) if plain else (line, "", "")
+        if plain and not found:
+            continue
+        done.append(f"{SELECTED}{before}{PLAIN}" if selected and before else before)
+        done.append(colored)
+        line = after
+    return "".join(done)
+
+
+def _own_colors(
+    row: Row, usage: Usage | None, has_marks: bool, has_bars: bool, color: Color
+) -> list[tuple[str, str]]:
+    """The parts of a row's line that keep their own color, for _paint."""
+    parts = []
+    if has_marks:
+        parts.append((mark_cell(row.account.tool), mark_cell(row.account.tool, color)))
+    if has_bars and (window := _tightest(usage)):
+        parts.append((bar(window, Color.NONE), bar(window, color)))
+    return parts
 
 
 def what_fits(
@@ -236,7 +272,7 @@ def render(
     *,
     height: int | None = None,
     now: float = 0,
-    color: bool = False,
+    look: Look = NO_LOOK,
     allow_bars: bool = True,
 ) -> list[str]:
     """The lines to show, scrolled to the selected row if height is too low."""
@@ -246,13 +282,21 @@ def render(
     room = max(0, height - len(above) - len(below))
     first = first_shown(state.selected, len(state.rows), room)
     lines, usages = [], _limits(state.rows, now)
-    row_lines, has_bars = _row_lines(
-        state.rows, now, max(1, width - len(POINTER)), allow_bars=allow_bars
+    row_lines, has_bars, has_marks = _with_marks(
+        state.rows,
+        now,
+        max(1, width - len(POINTER)),
+        allow_bars=allow_bars,
+        marks=look.marks,
     )
     for index, line in list(enumerate(row_lines))[first : first + room]:
         selected = index == state.selected
         line = cut((POINTER if selected else NO_POINTER) + line, width).rstrip()
-        lines.append(_paint(line, usages[index], selected, has_bars) if color else line)
+        if look.color:
+            row = state.rows[index]
+            parts = _own_colors(row, usages[index], has_marks, has_bars, look.color)
+            line = _paint(line, parts, selected)
+        lines.append(line)
     return [
         *(cut(line, width) for line in above),
         *lines,
@@ -325,7 +369,7 @@ def _choose(
     refresh: _Refresh,
     change: Callable[[State, Action], State],
     tty: Terminal,
-    color: bool,
+    look: Look,
     allow_bars: bool,
 ) -> tuple[Action, str] | None:
     while not tty.ended:
@@ -337,7 +381,7 @@ def _choose(
             width,
             height=height,
             now=time.time(),
-            color=color,
+            look=look,
             allow_bars=allow_bars,
         )
         tty.draw(lines)
@@ -366,7 +410,7 @@ def pick(
     change: Callable[[State, Action], State],
     tty: Terminal,
     *,
-    color: bool = True,
+    look: Look,
     allow_bars: bool = True,
 ) -> tuple[Action, str] | None:
     """START or CONTINUE and an account's name, or None to quit.
@@ -379,7 +423,7 @@ def pick(
     try:
         with tty.opened():
             try:
-                return _choose(state, asking, change, tty, color, allow_bars)
+                return _choose(state, asking, change, tty, look, allow_bars)
             finally:
                 asking.stop()
     except TerminalGone:

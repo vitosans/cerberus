@@ -3,7 +3,6 @@
 import argparse
 import json
 import math
-import os
 import shlex
 import shutil
 import sys
@@ -27,6 +26,7 @@ from cerberus.confirm import confirm
 from cerberus.doctor import doctor
 from cerberus.labels import label_now
 from cerberus.launch import Seen, ToolMissing, login_key, start
+from cerberus.marks import look_for
 from cerberus.migrate_command import migrate_claude
 from cerberus.models import Account, Label, Session, Tool, Usage
 from cerberus.output import age_text, clean, say, warn
@@ -220,8 +220,8 @@ def _usage(args: argparse.Namespace, store: Store) -> int:
             sys.stdout.reconfigure(errors="replace")
         width = shutil.get_terminal_size().columns
         if shows_bars(sys.stdout, width):
-            color = not os.environ.get("NO_COLOR")
-            print(bars(accounts.values(), usages, now, width, color))
+            look = look_for(sys.stdout)
+            print(bars(accounts.values(), usages, now, width, look))
         else:
             print(table(accounts.values(), usages, now, width))
     return 0
