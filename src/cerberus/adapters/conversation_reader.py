@@ -11,7 +11,8 @@ from functools import partial
 from pathlib import Path
 from typing import BinaryIO
 
-from cerberus.adapters.base import BRIEF_MARKER, parse_record, text_value
+from cerberus.adapters.base import parse_record, text_value
+from cerberus.brief_marker import BRIEF_MARKER
 from cerberus.conversation import (
     MAX_ASSISTANT_TEXT,
     MAX_CALLS,
@@ -23,7 +24,6 @@ from cerberus.conversation import (
     MAX_PATH,
     MAX_PATHS,
     MAX_SUMMARY,
-    MAX_TITLE,
     MAX_TURNS,
     MAX_USER_TEXT,
     MAX_WHAT,
@@ -148,10 +148,10 @@ class ConversationReader:
     def __init__(self) -> None:
         self.cwd: Path | None = None
         # As the file has them, until conversation() redacts and cuts them.
-        self.title = ""
         self.summary: str | None = None
         self.at_start = True  # whether the file's first line is being read
         self._shortened = False
+        self._from_brief = False
         self._goal: _HeldTurn | None = None  # the first user turn
         self._turns: deque[_HeldTurn] = deque(maxlen=MAX_TURNS)
         self._calls: deque[_HeldCall] = deque(maxlen=MAX_CALLS)
@@ -185,7 +185,14 @@ class ConversationReader:
                 self.at_start = False
 
     def add_turn(self, role: str, text: str | None, when: float | None) -> None:
+        """A brief that the session was given is no turn: nobody typed it."""
         if not text or not text.strip():
+            return
+        if role == "user" and BRIEF_MARKER.match(text.lstrip()):
+            if self._goal is None:
+                self._from_brief = True
+            else:
+                self._shortened = True
             return
         turn = _HeldTurn(role, _held(text, _MAX_TEXT[role]), when)
         if self._goal is None and role == "user":
@@ -233,20 +240,8 @@ class ConversationReader:
             call.failed = True
             call.error = _held(text, MAX_ERROR)
 
-    def _title(self, tally: _Tally, turns: tuple[Turn, ...]) -> str:
-        """The one given, or else what the first user turn starts with.
-
-        What is hidden in that turn is counted already. A cut title does not
-        count as something left out.
-        """
-        typed = next((turn.text for turn in turns if turn.role == "user"), "")
-        text = BRIEF_MARKER.sub(" ", self.title or typed)
-        short = _held(text, MAX_TITLE, one_line=True)()
-        tally.hidden += short.hidden if self.title else 0
-        return short.text
-
     def conversation(self, session_id: str) -> Conversation:
-        """What was read. Without a title, it is named after the first user turn."""
+        """What was read."""
         tally = _Tally(self._shortened)
         held = list(self._turns)
         if self._goal and not any(turn is self._goal for turn in held):
@@ -255,15 +250,14 @@ class ConversationReader:
         turns = tuple(turn for turn in found if turn.text)
         calls = tuple(call.call(tally) for call in self._calls)
         summary = self.summary and tally.text(_held(self.summary, MAX_SUMMARY))
-        title = self._title(tally, turns)
         return Conversation(
             tool=self.tool,
             session_id=session_id[:MAX_ID],
             cwd=self.cwd,
-            title=title,
             summary=summary,
             turns=turns,
             calls=calls,
             shortened=tally.shortened,
             hidden=tally.hidden,
+            from_brief=self._from_brief,
         )

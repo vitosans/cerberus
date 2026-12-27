@@ -60,7 +60,7 @@ CLAUDE_ARGS = [
 def talk(tool, *said):
     turns = tuple(Turn("user", text, None) for text in said or ("Fix the parser",))
     cwd = Path("/invented/app")
-    return Conversation(tool, "s1", cwd, "", None, turns, (), False, 0)
+    return Conversation(tool, "s1", cwd, None, turns, (), False, 0)
 
 
 @pytest.fixture(autouse=True)

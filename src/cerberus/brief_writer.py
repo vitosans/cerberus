@@ -27,6 +27,7 @@ from cerberus.brief import (
     without_names,
     written_brief,
 )
+from cerberus.brief_marker import LIKE_A_MARKER
 from cerberus.brief_render import (
     headings,
     read_sections,
@@ -69,8 +70,6 @@ material below is about. Write exactly these sections in this order, each under 
 The material:
 """
 
-# Also as made_safe leaves it.
-_BRIEF_MARKER = re.compile(r"<!-+\s*cerberus-brief")
 _OTHER_SECTIONS = "did not have the sections asked for"
 _HEADINGS = [
     TITLE,
@@ -203,7 +202,7 @@ def accepted(answer: str) -> Accepted:
     text, hidden = _made_safe(answer)
     if not text.strip():
         raise BadAnswer("was empty")
-    if _BRIEF_MARKER.search(text):
+    if LIKE_A_MARKER.search(text):
         raise BadAnswer("had the marker of a brief")
     # Before it is rendered, as nothing may change it after that.
     bodies = _bodies(without_names(text))

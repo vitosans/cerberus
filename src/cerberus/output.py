@@ -4,6 +4,8 @@ import re
 import sys
 import unicodedata
 
+from cerberus.secret_patterns import HIDDEN
+
 # An address on its own. One inside a path is part of a folder's name.
 _BREAK = r"\s<>()\[\]\"',;:"
 _EMAIL = re.compile(rf"(?<![^{_BREAK}])[^{_BREAK}/@]+@[\w-]+(?:\.[\w-]+)+(?![\w@/-])")
@@ -11,9 +13,6 @@ _EMAIL = re.compile(rf"(?<![^{_BREAK}])[^{_BREAK}/@]+@[\w-]+(?:\.[\w-]+)+(?![\w@
 
 # As shlex.quote writes it, where a word can begin and end.
 _QUOTED = re.compile(r"""(?<!\S)('(?:[^']|'"'"')*')(?=[\s.,;]|$)""")
-
-
-HIDDEN = "[hidden]"  # in place of an address
 
 
 def _is_control(char: str) -> bool:

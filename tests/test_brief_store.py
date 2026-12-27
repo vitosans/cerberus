@@ -19,7 +19,6 @@ from cerberus.brief_store import (
     clear_old,
     edit_copy,
     fits,
-    issued,
     keep,
     made_safe,
     prompt,
@@ -246,7 +245,7 @@ def test_no_marker_in_the_text_works(store, write, label, form, gap):
 
     text = stored.path.read_text()
     assert not BRIEF_MARKER.search(text)
-    assert issued(store, stored.id) is Label.WORK
+    assert store.issued_label(stored.id) is Label.WORK
 
 
 # A password that only shows as one once there is a space after the @.
@@ -391,13 +390,13 @@ def test_the_record_says_where_a_brief_came_from(store, record):
     }
 
 
-def test_issued_gives_the_recorded_label(home, store):
-    assert issued(store, "0" * 16) is None
+def test_the_label_is_recorded(home, store):
+    assert store.issued_label("0" * 16) is None
     for label in Label:
         stored = put(store, label=label)
-        assert issued(store, stored.id) is label
-        assert issued(Store(home), stored.id) is label
-    assert issued(store, "0" * 16) is None
+        assert store.issued_label(stored.id) is label
+        assert Store(home).issued_label(stored.id) is label
+    assert store.issued_label("0" * 16) is None
 
 
 def test_what_would_damage_the_record_is_not_recorded(store, stored, record):
@@ -416,7 +415,7 @@ def test_an_id_is_recorded_only_once(store, monkeypatch, folder, record):
 
     assert (first.id, second.id) == ("a" * 16, "b" * 16)
     assert first.path.read_text() == "first"
-    assert issued(store, first.id) is Label.WORK
+    assert store.issued_label(first.id) is Label.WORK
 
 
 def test_keep_gives_up_on_ids_that_are_all_taken(store, monkeypatch, record):
@@ -467,7 +466,7 @@ def test_a_damaged_record_is_one_clear_line(store, record, content):
     record.write_text(content)
 
     for use in (
-        lambda: issued(store, "0" * 16),
+        lambda: store.issued_label("0" * 16),
         lambda: keep(store, brief(), Label.WORK, SOURCE),
     ):
         with pytest.raises(StoreError, match=r"briefs\.json") as error:
@@ -588,7 +587,7 @@ def test_only_old_briefs_are_cleared(store, folder, record):
     assert all(path.exists() for path in others)
     assert (folder / f"{'0' * 16}.md").is_dir()
     assert record.read_text() == before
-    assert issued(store, old.id) is Label.WORK
+    assert store.issued_label(old.id) is Label.WORK
 
 
 def test_what_is_left_of_old_edits_is_deleted(store, stored, folder):

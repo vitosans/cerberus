@@ -32,6 +32,7 @@ from cerberus.models import Session, Tool
 from cerberus.redact import ADDRESS, HIDDEN, cut
 
 STAMP = "2026-12-25T10:00:00.500Z"
+MARKER = "<!-- cerberus-brief id=0123456789abcdef label=personal -->"
 WHEN = datetime(2026, 12, 25, 10, 0, 0, 500_000, tzinfo=UTC).timestamp()
 
 
@@ -131,7 +132,7 @@ def test_a_missing_file_raises(tool, tmp_path):
 )
 def test_nothing_readable_is_an_empty_conversation(read, tool, session_id, records):
     assert read(tool, *records) == Conversation(
-        tool, session_id, None, "", None, (), (), False, 0
+        tool, session_id, None, None, (), (), False, 0
     )
 
 
@@ -204,8 +205,48 @@ class TestLimits:
 
         expected = [f"turn {n}" for n in range(5, MAX_TURNS + 5)]
         assert _texts(found) == ["The goal", *expected]
-        assert found.title == "The goal"
         assert found.shortened
+
+    @pytest.mark.parametrize("start", ["", "\n "])
+    def test_a_brief_that_it_started_from_is_not_typed(
+        self, read, tool, user, assistant, start
+    ):
+        brief = f"{start}{MARKER}\nYou are taking over\n\n# Handoff brief"
+
+        found = read(tool, user(brief), assistant("I will"), user("Go on"))
+
+        assert _texts(found) == ["I will", "Go on"]
+        assert found.from_brief and not found.shortened
+
+    def test_the_first_typed_turn_after_a_brief_stays(
+        self, read, tool, user, assistant
+    ):
+        later = [assistant(f"turn {n}") for n in range(MAX_TURNS + 5)]
+
+        found = read(tool, user(MARKER), user("The goal"), *later)
+
+        assert _texts(found)[0] == "The goal" and len(found.turns) == MAX_TURNS + 1
+
+    def test_a_session_of_only_a_brief_has_no_turns(self, read, tool, user, assistant):
+        found = read(tool, user(MARKER))
+
+        assert found.turns == () and found.from_brief
+
+    def test_a_brief_that_was_given_later_is_left_out(
+        self, read, tool, user, assistant
+    ):
+        found = read(tool, user("Hi"), user(f"{MARKER}\nx"), user("Go on"))
+
+        assert _texts(found) == ["Hi", "Go on"]
+        assert found.shortened and not found.from_brief
+
+    @pytest.mark.parametrize(
+        "text", [f"See {MARKER}", f"> {MARKER}", "The cerberus-brief marker"]
+    )
+    def test_talk_of_a_brief_is_typed(self, read, tool, user, assistant, text):
+        found = read(tool, user(text))
+
+        assert _texts(found) == [text] and not found.from_brief
 
     def test_a_huge_line_is_skipped(self, read, tool, user, assistant):
         found = read(tool, user("Hi"), user("x" * MAX_LINE), assistant("Yes"))
@@ -335,31 +376,6 @@ def test_claude_cwd_is_the_first_recorded(claude):
     assert found.cwd == Path("/invented/one")
 
 
-@pytest.mark.parametrize(
-    ("titles", "expected"),
-    [
-        ((), "Fix it"),
-        (({"type": "ai-title", "aiTitle": "One\n two"},), "One two"),
-        (
-            (
-                {"type": "ai-title", "aiTitle": "Old"},
-                {"type": "ai-title", "aiTitle": "New"},
-            ),
-            "New",
-        ),
-        (
-            (
-                {"type": "custom-title", "customTitle": "Mine"},
-                {"type": "ai-title", "aiTitle": "New"},
-            ),
-            "Mine",
-        ),
-    ],
-)
-def test_claude_title(claude, titles, expected):
-    assert claude(_user("Fix\nit"), *titles).title == expected
-
-
 def test_claude_latest_compaction_summary_is_no_turn(claude):
     found = claude(
         _user("Hi"),
@@ -449,7 +465,6 @@ def test_codex_turns_are_what_was_typed_and_answered(codex):
     assert found.tool is Tool.CODEX
     assert found.session_id == "c1"
     assert found.cwd == Path("/invented/repo")
-    assert found.title == "# Title"
     assert found.summary is None
     assert found.calls == ()
     assert not found.shortened
@@ -621,7 +636,7 @@ def test_long_texts_that_are_dropped_cost_no_redaction(claude, monkeypatch):
 
     claude(*(_user("fix the token parser " * 2000) for _ in range(MAX_TURNS * 2)))
 
-    assert len(calls) <= MAX_TURNS + 2  # and the first turn, and the title
+    assert len(calls) <= MAX_TURNS + 1  # and the first turn
 
 
 @pytest.mark.parametrize("extra", [0, 3])
@@ -663,23 +678,13 @@ def test_everything_kept_is_redacted_and_counted(claude):
         _use({"command": f"run\n{SECRET}", "path": f"/a/{SECRET}"}, name=SECRET),
         _result(f"bad {SECRET}", is_error=True),
         _user(f"Summary {SECRET}", isCompactSummary=True),
-        {"type": "ai-title", "aiTitle": "Old bob@example.com"},
-        {"type": "ai-title", "aiTitle": f"Title {SECRET}"},
     )
 
     assert _texts(found) == [f"Mail {ADDRESS} {HIDDEN}", f"Used {HIDDEN}"]
     call = Call(HIDDEN, f"run {HIDDEN}", True, f"bad {HIDDEN}", (f"/a/{HIDDEN}",))
     assert found.calls == (call,)
     assert found.summary == f"Summary {HIDDEN}"
-    assert found.title == f"Title {HIDDEN}"
-    assert found.hidden == 9
-    assert not found.shortened
-
-
-def test_a_title_from_what_was_typed_is_redacted_and_cut(claude):
-    found = claude(_user(f"password:\n hunter22 {'word ' * 20}"))
-
-    assert found.title == f"password: {HIDDEN}" + " word" * 11 + "…"
+    assert found.hidden == 8
     assert not found.shortened
 
 

@@ -15,7 +15,7 @@ from cerberus.output import clean, clean_advice
 )
 def test_addresses_are_hidden(text):
     found = clean(text)
-    assert "[hidden]" in found
+    assert "[redacted]" in found
     assert "one" not in found and "secret" not in found
 
 
@@ -48,9 +48,9 @@ def test_controls_are_removed():
 )
 def test_quoted_paths_in_commands_are_kept(path):
     text = f"Claude's file: chmod 600 {path}, then rm {path}. For a@b.example's sake"
-    expected = f"Claude's file: chmod 600 {path}, then rm {path}. For [hidden]'s sake"
+    expected = f"Claude's file: chmod 600 {path}, then rm {path}. For [redacted]'s sake"
     assert clean_advice(text) == expected
 
 
 def test_addresses_in_other_quotes_are_hidden():
-    assert clean_advice("Not 'someone@secret.example'") == "Not '[hidden]'"
+    assert clean_advice("Not 'someone@secret.example'") == "Not '[redacted]'"

@@ -9,7 +9,6 @@ from fakes import codex_meta, codex_user, write_records
 from cerberus.adapters.base import BRIEF_MARKER
 from cerberus.brief import BUDGET, Brief, basic_brief
 from cerberus.conversation import (
-    MAX_TITLE,
     MAX_USER_TEXT,
     Call,
     Conversation,
@@ -68,7 +67,7 @@ def talk(*turns, tool=Tool.CLAUDE, cwd="/home/invented/code/app", **others):
     """A conversation of turns that the user and the assistant take in order."""
     roles = ("user", "assistant") * len(turns)
     made = tuple(Turn(role, text, None) for role, text in zip(roles, turns))
-    values = {"title": "", "summary": None, "calls": (), "hidden": 0} | others
+    values = {"summary": None, "calls": (), "hidden": 0} | others
     cwd = cwd and Path(cwd)
     return Conversation(
         tool=tool, session_id="s1", cwd=cwd, turns=made, shortened=False, **values
@@ -227,11 +226,24 @@ def test_every_section_in_order():
 
 def test_the_goal_is_the_first_user_turn():
     turns = (Turn("assistant", "hello", None), Turn("user", "goal", None))
-    conversation = Conversation(Tool.CLAUDE, "s1", None, "", None, turns, (), False, 0)
+    conversation = Conversation(Tool.CLAUDE, "s1", None, None, turns, (), False, 0)
     text = text_of(conversation)
 
     assert section(text, "Goal") == "> goal\n"
     assert section(text, "Recent conversation") == "**Assistant:**\n> hello\n"
+
+
+def test_a_session_that_started_from_a_brief():
+    line = "The session itself started from a handoff brief, which is not quoted here."
+    typed = talk("Go on", "I will", "Now the tests", from_brief=True)
+
+    text = text_of(typed)
+
+    assert f"{NOTICE}\n{line}\n\n## Goal\n> Go on\n" in text
+    assert text.count("handoff brief") == 1
+    assert line not in text_of(talk("Go on"))
+    nothing = text_of(talk(from_brief=True))
+    assert line in nothing and "no message from you" in section(nothing, "Goal")
 
 
 def test_files_are_unique_and_most_recent_first():
@@ -644,7 +656,7 @@ def _everywhere(text):
     repo = RepoState(text, text, 1, 1, (f"M {text}",), 0, (f"abc1234 {text}",))
     cwd = "/x/" + text.replace("/", "")
     turns = (text, text, text)
-    return talk(*turns, summary=text, title=text, calls=calls, cwd=cwd), repo
+    return talk(*turns, summary=text, calls=calls, cwd=cwd), repo
 
 
 @pytest.mark.parametrize("text", FORGED)
@@ -735,20 +747,15 @@ def test_the_same_input_gives_the_same_text():
 
 
 @pytest.mark.parametrize("depth", [1, 2, 6, 12, 5_000])
-@pytest.mark.parametrize("at", [0, MAX_TITLE - 20, MAX_USER_TEXT - 20])
+@pytest.mark.parametrize("at", [0, 60, MAX_USER_TEXT - 20])
 @pytest.mark.parametrize("escape", ["\x1b", "\\e"])
-@pytest.mark.parametrize("titled", [False, True])
-def test_codes_within_codes_show_no_part_of_a_token(
-    tmp_path, depth, at, escape, titled
-):
+def test_codes_within_codes_show_no_part_of_a_token(tmp_path, depth, at, escape):
     token = "ghp_" + "a1B2c3D4e5F6" * 3
     said = ("xy " * at)[:at] + token[:20] + escape * depth + "[31m" * depth
     said += token[20:] + " end" * 3000
     records = [{"type": "user", "cwd": "/invented/app", "message": {"content": said}}]
-    if titled:
-        records.append({"type": "ai-title", "aiTitle": said})
     path = write_records(tmp_path / "s1.jsonl", *records)
     found = read_conversation(Session("s1", Tool.CLAUDE, path, None, "", 0, 0))
 
-    for text in (found.title, found.turns[0].text, text_of(found)):
+    for text in (found.turns[0].text, text_of(found)):
         assert not any(token[n : n + 4] in text for n in range(len(token) - 3))

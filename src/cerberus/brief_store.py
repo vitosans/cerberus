@@ -14,7 +14,8 @@ import time
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from cerberus.brief import Brief, pieces, structure, unmarked
+from cerberus.brief import Brief, pieces, structure
+from cerberus.brief_marker import marker, unmarked
 from cerberus.models import Label, Session
 from cerberus.output import without_controls
 from cerberus.redact import redact
@@ -186,11 +187,6 @@ def replace_text(store: Store, stored: Stored, text: str) -> tuple[Stored, int]:
     return replace(stored, path=path, text=safe), hidden
 
 
-def marker(brief_id: str, label: Label) -> str:
-    """The first line of a prompt, by which its session is labelled."""
-    return f"<!-- cerberus-brief id={brief_id} label={label} -->"
-
-
 def is_blank(text: str) -> bool:
     """Whether nothing would be left to read of it. Raises NotSafe."""
     return not made_safe(text)[0].strip()
@@ -228,11 +224,6 @@ def fits(prompt: str) -> bool:
         return len(prompt.encode()) <= PROMPT_BYTES
     except UnicodeEncodeError:  # half of a character, which no argument can hold
         return False
-
-
-def issued(store: Store, brief_id: str) -> Label | None:
-    """The label recorded for an ID. None if it was never issued."""
-    return store.issued_label(brief_id)
 
 
 def look_at_kept(store: Store, now: float) -> Kept:

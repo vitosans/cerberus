@@ -5,7 +5,6 @@ Adapters never start a session themselves.
 
 import json
 import os
-import re
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -14,12 +13,10 @@ from pathlib import Path
 from typing import Protocol
 
 from cerberus.adapters.query import USAGE_TIMEOUT, UsageError, run_tool
+from cerberus.brief_marker import BRIEF_MARKER
 from cerberus.models import Account, BriefMarker, Label, Session, Tool, Usage
 from cerberus.output import HIDDEN
 
-BRIEF_MARKER = re.compile(
-    r"<!-- cerberus-brief id=([^\s>]+) label=(work|personal|unknown) -->"
-)
 _SIGNED_IN_TIMEOUT = 10
 _TITLE_LENGTH = 80
 _LINES_LOOKED_AT = 200

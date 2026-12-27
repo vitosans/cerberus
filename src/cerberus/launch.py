@@ -11,7 +11,7 @@ from pathlib import Path
 from types import MappingProxyType
 
 from cerberus.adapters import adapter_for, build_env
-from cerberus.brief_store import marker
+from cerberus.brief_marker import marker
 from cerberus.confirm import confirm
 from cerberus.models import Account, Label, Session, Tool
 from cerberus.policy import (

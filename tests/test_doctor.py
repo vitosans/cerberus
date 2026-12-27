@@ -1395,7 +1395,7 @@ def test_every_printed_command_can_be_pasted(healthy, state, capsys):
     for line in lines:
         assert not re.search(r"[A-Za-z]\|[a-z]", line)
     for command in commands:
-        assert "[hidden]" not in command
+        assert "[redacted]" not in command
         lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
         lexer.whitespace_split = True
         parts = set(lexer)

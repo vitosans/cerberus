@@ -1371,6 +1371,24 @@ def test_the_new_session_of_the_same_label_is_not_asked_about(
         running.close()
 
 
+def test_a_second_handoff_does_not_quote_the_first_brief(
+    codex, personal, codex_work, folder, home, store, hand_off
+):
+    write(codex, folder, "c-1", "Paint the shed")
+    assert go(hand_off("claude-home", "--from", "codex-home")) == 0
+    prompt = sent(home, "claude")[-1]
+    (home / "claude.json").unlink()
+    write(personal, folder, "s-new", prompt, "Now the door", age=0)
+
+    assert go(hand_off("codex-home", "--from", "claude-home")) == 0
+
+    second = sent(home, "codex")[-1]
+    assert MARKER.match(second)[2] == "personal" and len(MARKER.findall(second)) == 1
+    assert "## Goal\n> Now the door\n" in second and "started from" in second
+    assert "Paint the shed" not in second
+    assert second.count("You are taking over") == 1
+
+
 # Help and hints
 
 

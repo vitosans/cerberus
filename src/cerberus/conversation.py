@@ -17,7 +17,6 @@ MAX_TURNS = 400  # and the first user turn, which states the goal
 MAX_CALLS = 400
 MAX_LINE = 8 * 1024 * 1024  # bytes
 MAX_SUMMARY = 8000
-MAX_TITLE = 80
 MAX_NAME = 100
 MAX_ID = 200
 MAX_CWD = 4000
@@ -46,12 +45,12 @@ class Conversation:
     tool: Tool
     session_id: str
     cwd: Path | None
-    title: str
     summary: str | None  # the latest compaction summary, if it was compacted
     turns: tuple[Turn, ...]  # in file order
     calls: tuple[Call, ...]  # in file order
     shortened: bool  # whether a limit above left something out
     hidden: int  # how many secrets and addresses were replaced in what is kept
+    from_brief: bool = False  # whether its first user turn, not kept, was a brief
 
 
 class NoConversation(Exception):

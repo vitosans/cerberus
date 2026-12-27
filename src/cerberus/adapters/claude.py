@@ -346,15 +346,10 @@ _INTERRUPTED = re.compile(r"\s*\[Request interrupted by user[^\]\n]*\]\s*")
 class _ClaudeConversation(ConversationReader):
     tool = Tool.CLAUDE
 
-    def __init__(self) -> None:
-        super().__init__()
-        self._has_own_title = False  # one the person gave
-
     def wants(self, line: bytes) -> bool:
         return (
             b'"user"' in line
             or b'"assistant"' in line
-            or b'-title"' in line
             or (self.cwd is None and b'"cwd"' in line)
         )
 
@@ -368,15 +363,6 @@ class _ClaudeConversation(ConversationReader):
             self._take_user(record)
         elif kind == "assistant":
             self._take_assistant(record)
-        elif kind == "custom-title":
-            self._take_title(record.get("customTitle"), own=True)
-        elif kind == "ai-title":
-            self._take_title(record.get("aiTitle"), own=False)
-
-    def _take_title(self, value: object, own: bool) -> None:
-        title = text_value(value)
-        if title and title.strip() and (own or not self._has_own_title):
-            self.title, self._has_own_title = title, own
 
     def _take_user(self, record: dict) -> None:
         content = _content(record)

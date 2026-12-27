@@ -68,7 +68,6 @@ def talk(turns, calls=(), summary=None, cwd="/srv/project"):
         tool=Tool.CLAUDE,
         session_id="s",
         cwd=Path(cwd),
-        title="",
         summary=summary,
         turns=turns,
         calls=calls,
