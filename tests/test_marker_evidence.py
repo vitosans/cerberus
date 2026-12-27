@@ -1,6 +1,8 @@
 """What a brief marker in a session says of whose content it is."""
 
 import json
+import os
+import time
 from itertools import product
 from pathlib import Path
 
@@ -16,7 +18,7 @@ from fakes import (
 
 from cerberus.adapters.base import BRIEF_MARKER
 from cerberus.brief import Brief
-from cerberus.brief_store import keep
+from cerberus.brief_store import clear_old, keep
 from cerberus.models import Account, Label, Session, Tool
 from cerberus.policy import content_label
 from cerberus.sessions import SessionIndex
@@ -75,9 +77,12 @@ class World:
         label = PERSONAL if record == UNREADABLE else record
         return keep(self.store, Brief("Brief", "basic", 0, False), label, source)[0].id
 
-    def forget(self, brief_id):
-        """As when the brief was deleted for its age."""
-        self.store.forget_briefs([brief_id])
+    def clear(self, brief_id, days):
+        """The brief, once it is so old."""
+        when = time.time() - days * 86_400
+        path = self.store.state_folder / "briefs" / f"{brief_id}.md"
+        os.utime(path, (when, when))
+        assert clear_old(self.store, time.time()) == 1 and not path.exists()
 
     def damage(self):
         (self.store.state_folder / "briefs.json").write_text("{")
@@ -203,15 +208,15 @@ def test_markers_come_back_from_the_cache(world, tool):
 
 
 @pytest.mark.parametrize("tool", [Tool.CLAUDE, Tool.CODEX])
-@pytest.mark.parametrize(
-    ("label", "after"),
-    [(Label.WORK, Label.WORK), (PERSONAL, UNKNOWN), (UNKNOWN, UNKNOWN)],
-)
-def test_without_its_record_a_brief_makes_nothing_personal(world, tool, label, after):
+@pytest.mark.parametrize("label", Label)
+def test_a_session_keeps_its_label_once_the_brief_is_cleared(world, tool, label):
     brief_id = world.issue(label)
     world.session(tool, f"{marker(brief_id, label)}\nGo on")
-    assert world.look(tool)[1] is label
+    before = world.look(tool)
+    assert before[1] is label
 
-    world.forget(brief_id)
+    world.clear(brief_id, days=31)
 
-    assert world.look(tool)[1] is after
+    assert world.look(tool) == before
+    record = json.loads((world.store.state_folder / "briefs.json").read_text())
+    assert record["briefs"] == {brief_id: {"label": str(label)}}

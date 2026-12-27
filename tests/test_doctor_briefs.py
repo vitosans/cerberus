@@ -104,14 +104,14 @@ def test_old_briefs_can_be_cleared_now(healthy, fix):
     code, text = fix("n")
     assert code == 0 and "Nothing was changed" in text
     assert snapshot(healthy.home) == before
-    assert "1 brief older than 30 days: deleted, with its record" in text
-    assert "1 folder left behind by an edit" in text and "counts as unknown" in text
+    assert "1 brief older than 30 days: deleted. Its label stays recorded" in text
+    assert "1 folder left behind by an edit" in text and "unknown" not in text
     assert "Private diary" not in text
 
     code, text = fix("y")
     assert code == 0 and "Repaired: briefs." in text
     assert not old.path.exists() and not left.exists() and young.path.exists()
-    assert healthy.store.brief_count() == 1
+    assert healthy.store.issued_label(old.path.stem) is Label.WORK
     assert not details(healthy, "note")
     _, text = fix()
     assert "nothing here that --fix can repair" in text

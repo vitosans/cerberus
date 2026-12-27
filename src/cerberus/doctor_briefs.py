@@ -18,7 +18,7 @@ _NAME = "briefs"
 
 
 def _records(store: Store) -> Check:
-    """Of the labels that the briefs were issued with, which go with them."""
+    """Of the labels that the briefs were issued with, which are kept for good."""
     try:
         count = store.brief_count()
     except StoreError:
@@ -35,21 +35,19 @@ def _clear(store: Store, now: float) -> None:
 
 
 def _what_goes(store: Store, kept: Kept) -> tuple[str, ...]:
-    """What _clear deletes, and what that means."""
+    """What _clear deletes."""
     folder = one_line(short(briefs_folder(store)))
     briefs = count_text(kept.old, "brief")
-    record = "its record" if kept.old == 1 else "their records"
-    lines = [f"{folder}: {briefs} older than {KEPT_DAYS} days: deleted, with {record}"]
+    labels = "Its label stays" if kept.old == 1 else "Their labels stay"
+    lines = [
+        f"{folder}: {briefs} older than {KEPT_DAYS} days: deleted. {labels} recorded"
+    ]
     if kept.old_folders:
         folders = count_text(kept.old_folders, "folder")
         lines.append(
             f"{folder}: {folders} left behind by an edit or an answer, as old: "
             "deleted, with what is in it"
         )
-    lines.append(
-        "A session that was started from a deleted personal brief then counts as "
-        "unknown, so Cerberus asks before it is resumed"
-    )
     return tuple(lines)
 
 

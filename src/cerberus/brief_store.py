@@ -1,7 +1,7 @@
 """Keeping briefs, and the prompt that another tool starts from.
 
-Store records the label of each brief. The brief itself is a file of its own. Both
-go after KEPT_DAYS.
+Store records the label of each brief for good. The brief itself is a file of its
+own. It goes after KEPT_DAYS, with all else that was recorded of it.
 """
 
 import os
@@ -278,8 +278,8 @@ def _delete_if_old(entry: os.DirEntry, limit: float) -> bool:
     return False
 
 
-def _forget_deleted(store: Store, present: Iterable[str], now: float) -> None:
-    """Drop the records of briefs that are not among the present names.
+def _reduce_records(store: Store, present: Iterable[str], now: float) -> None:
+    """Keep only the labels of briefs that are not among the present names.
 
     A record comes before its brief, so one that is young can be of a brief that
     another Cerberus is about to write.
@@ -288,17 +288,17 @@ def _forget_deleted(store: Store, present: Iterable[str], now: float) -> None:
     with suppress(StoreError, OSError):  # the clearing is not what has to say so
         made = store.briefs_made()
         limit = now - _SECONDS_PER_DAY
-        store.forget_briefs(
+        store.keep_only_labels(
             each for each, when in made.items() if each not in kept and when < limit
         )
 
 
 def clear_old(store: Store, now: float) -> int:
-    """Delete briefs with their records, and what is left of edits and answers, that
-    are older than KEPT_DAYS, and return how many.
+    """Delete briefs, and what is left of edits and answers, that are older than
+    KEPT_DAYS, and return how many.
 
-    Records of briefs that are gone already go too. What cannot be deleted is left
-    for next time.
+    Of a brief that is gone, now or before, only the label stays recorded. What
+    cannot be deleted is left for next time.
     """
     folder = briefs_folder(store)
     if folder.is_symlink():
@@ -320,8 +320,8 @@ def clear_old(store: Store, now: float) -> int:
             continue
     briefs = [os.path.splitext(name)[0] for name in deleted if name.endswith(".md")]
     with suppress(StoreError, OSError):
-        store.forget_briefs(briefs)
-    _forget_deleted(
+        store.keep_only_labels(briefs)
+    _reduce_records(
         store, (each.name for each in found if each.name not in deleted), now
     )
     return len(deleted)

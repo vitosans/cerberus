@@ -170,10 +170,9 @@ What to know before you use it:
   objects elsewhere, such as a clone made with `--shared`. Worktrees and submodules
   are fine.
 - **Briefs are kept for 30 days** in `~/.local/state/cerberus`, readable only by
-  you, with a record of each one's label. That is so even if you quit at the
-  review. Older ones are deleted on the next handoff, or by `cerberus doctor --fix`.
-  After that, Cerberus no longer takes a session that was started from a personal
-  brief for personal, and asks before it resumes it. One of work stays work.
+  you, with a record of each one. That is so even if you quit at the review. Older
+  ones are deleted on the next handoff, or by `cerberus doctor --fix`. Of the
+  record, only the brief's ID and label stay.
 - **Arguments after `--` go to the tool unchecked.** `cerberus handoff codex --
   resume --last`, for example, puts the brief into an old session, which keeps the
   label it had.

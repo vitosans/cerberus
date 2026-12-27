@@ -130,12 +130,16 @@ def _valid_consents(data: dict) -> bool:
 
 
 def _is_issued_brief(brief_id: str, raw: object) -> bool:
-    """Whether they make an issued brief, both on disk and before saving."""
-    return (
-        BRIEF_ID.fullmatch(brief_id) is not None
-        and isinstance(raw, dict)
-        and raw.get("label") in [label.value for label in Label]
-        and raw.get("kind") in _BRIEF_KINDS
+    """Whether they make an issued brief, both on disk and before saving. Of one
+    that is deleted only the label is left."""
+    if (
+        BRIEF_ID.fullmatch(brief_id) is None
+        or not isinstance(raw, dict)
+        or raw.get("label") not in [label.value for label in Label]
+    ):
+        return False
+    return raw.keys() == {"label"} or (
+        raw.get("kind") in _BRIEF_KINDS
         and type(raw.get("made")) is int
         and raw.get("tool") in [tool.value for tool in Tool]
         and isinstance(raw.get("session"), str)
@@ -684,14 +688,13 @@ class Store:
         return Label(issued["label"]) if issued else None
 
     def brief_count(self) -> int:
-        """How many are recorded. Raises StoreError if that cannot be told."""
+        """How many were ever issued. Raises StoreError if that cannot be told."""
         return len(self._read_briefs()["briefs"])
 
     def record_brief(
         self, brief_id: str, label: Label, kind: str, source: Session
     ) -> None:
-        """Until the brief is deleted. Without it, a session that was started from
-        the brief no longer counts as personal: only its marker says so then.
+        """The label for good, as the sessions started from it keep its marker.
 
         Raises BriefIdTaken if the ID was issued before.
         """
@@ -713,19 +716,23 @@ class Store:
             self._cached_briefs = None
 
     def briefs_made(self) -> dict[str, float]:
-        """When each recorded brief was made, in epoch seconds. Raises StoreError."""
+        """When each brief was made, in epoch seconds, but for those of which only
+        the label is left. Raises StoreError."""
         briefs = self._read_briefs()["briefs"]
-        return {brief_id: raw["made"] / 1000 for brief_id, raw in briefs.items()}
+        return {k: raw["made"] / 1000 for k, raw in briefs.items() if "made" in raw}
 
-    def forget_briefs(self, brief_ids: Iterable[str]) -> None:
-        """Drop the records of briefs that are deleted."""
+    def keep_only_labels(self, brief_ids: Iterable[str]) -> None:
+        """Of briefs that are deleted. The sessions started from them still need it."""
         gone = set(brief_ids)
         if not gone:
             return
         with self._locked():
             data = self._read_briefs()
-            briefs = {k: raw for k, raw in data["briefs"].items() if k not in gone}
-            if len(briefs) < len(data["briefs"]):
+            briefs = {
+                brief_id: {"label": raw["label"]} if brief_id in gone else raw
+                for brief_id, raw in data["briefs"].items()
+            }
+            if briefs != data["briefs"]:
                 write_private(self._briefs_file, {**data, "briefs": briefs})
                 self._cached_briefs = None
 

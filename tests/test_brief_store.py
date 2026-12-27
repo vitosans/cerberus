@@ -452,6 +452,7 @@ GOOD = {
                 {"0" * 16: 3},
                 *({"0" * 16: {**GOOD, key: "other"}} for key in GOOD if key[0] != "s"),
                 {"0" * 16: {**GOOD, "session": 3}},
+                *({"0" * 16: raw} for raw in ({}, {"label": "x"}, {"kind": "basic"})),
                 {"0" * 16: {**GOOD, "made": True}},
                 *(
                     {"0" * 16: {k: v for k, v in GOOD.items() if k != key}}
@@ -585,12 +586,16 @@ def test_only_old_briefs_are_cleared(store, folder, record):
     assert not old.path.exists() and new.path.exists()
     assert all(path.exists() for path in others)
     assert (folder / f"{'0' * 16}.md").is_dir()
-    assert recorded(record) == {new.id}
+    assert reduced(record) == {old.id: {"label": "work"}}
+    assert store.issued_label(old.id) is store.issued_label(new.id) is Label.WORK
+    assert store.brief_count() == 2 and store.problems() == []
     assert mode(record) == 0o600
 
 
-def recorded(record):
-    return set(json.loads(record.read_text())["briefs"])
+def reduced(record):
+    """The records of which only a part is left."""
+    briefs = json.loads(record.read_text())["briefs"]
+    return {name: raw for name, raw in briefs.items() if set(raw) != set(GOOD)}
 
 
 def made_before(record, days, *ids):
@@ -601,10 +606,10 @@ def made_before(record, days, *ids):
 
 
 @pytest.mark.parametrize("folder_too", [False, True])
-def test_the_record_of_a_brief_that_is_gone_is_dropped(
+def test_of_a_brief_that_is_gone_only_the_label_stays(
     store, folder, record, folder_too
 ):
-    kept, gone, young = (put(store) for _ in range(3))
+    kept, gone, young = (put(store, label=Label.PERSONAL) for _ in range(3))
     made_before(record, 2, kept.id, gone.id)
     gone.path.unlink(), young.path.unlink()
     if folder_too:
@@ -614,7 +619,11 @@ def test_the_record_of_a_brief_that_is_gone_is_dropped(
     clear_old(store, time.time())
 
     # Another Cerberus can be about to write a brief that it has just recorded.
-    assert recorded(record) == {young.id} | (set() if folder_too else {kept.id})
+    ids = {gone.id} | ({kept.id} if folder_too else set())
+    assert reduced(record) == {each: {"label": "personal"} for each in ids}
+    before = record.stat().st_ino
+    clear_old(store, time.time())
+    assert record.stat().st_ino == before  # there is nothing more to write
 
 
 def test_a_record_is_kept_where_the_briefs_cannot_be_seen(store, home, folder, record):
@@ -624,7 +633,7 @@ def test_a_record_is_kept_where_the_briefs_cannot_be_seen(store, home, folder, r
     folder.symlink_to(home / "moved")
 
     assert clear_old(store, time.time()) == 0
-    assert recorded(record) == {stored.id}
+    assert reduced(record) == {}
 
 
 def test_a_brief_that_cannot_be_deleted_keeps_its_record(
@@ -639,7 +648,18 @@ def test_a_brief_that_cannot_be_deleted_keeps_its_record(
 
     monkeypatch.setattr("cerberus.brief_store.os.unlink", failing)
     assert clear_old(store, now) == 0
-    assert recorded(record) == {stored.id}
+    assert reduced(record) == {}
+
+
+def test_an_id_stays_taken_once_its_brief_is_cleared(store, stored, monkeypatch):
+    now = time.time()
+    aged(stored.path, KEPT_DAYS + 1, now)
+    clear_old(store, now)
+    monkeypatch.setattr("cerberus.brief_store.secrets.token_hex", lambda _: stored.id)
+
+    with pytest.raises(StoreError, match="already"):
+        put(store, "second", Label.PERSONAL)
+    assert store.issued_label(stored.id) is Label.WORK
 
 
 def test_a_damaged_record_does_not_stop_the_clearing(store, stored, record):
