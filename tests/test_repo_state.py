@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 from fakes import assert_stops, fake_tool, read_pids
 
+from cerberus import repo_state as repo_state_module
 from cerberus.redact import ADDRESS, HIDDEN
 from cerberus.repo_state import RepoState, Unreadable, repo_state
 
@@ -369,6 +370,191 @@ def test_a_link_to_the_file_of_a_worktree_or_a_submodule(
     assert repo_state(unpacked) == ELSEWHERE
 
 
+BORROWS = Unreadable("it uses another repository's objects")
+
+
+def copied(source, target):
+    """The folder with a .git of its own, that is a copy."""
+    shutil.copytree(source / ".git", target / ".git", symlinks=True)
+
+
+@pytest.mark.parametrize(
+    "name", ["objects", "refs", "HEAD", "index", "logs", "config", "packed-refs"]
+)
+def test_a_part_of_the_repository_that_is_a_link_out_of_it(private, unpacked, name):
+    git(private, "pack-refs", "--all")
+    copied(private, unpacked)
+    assert isinstance(repo_state(unpacked), RepoState)
+    part = unpacked / ".git" / name
+    shutil.rmtree(part) if part.is_dir() else part.unlink()
+    part.symlink_to(private / ".git" / name)
+
+    assert repo_state(unpacked) == ELSEWHERE
+
+
+@pytest.mark.parametrize("folder", ["objects", "refs"])
+def test_a_link_right_under_the_objects_or_refs(private, unpacked, folder):
+    copied(private, unpacked)
+    part = next(each for each in (unpacked / ".git" / folder).iterdir())
+    shutil.rmtree(part)
+    part.symlink_to(private / ".git" / folder / part.name)
+
+    assert repo_state(unpacked) == ELSEWHERE
+
+
+def test_links_within_the_repository_are_no_reason(repo):
+    commit(repo, "first")
+    (repo / ".git/objects").rename(repo / ".git/kept")
+    (repo / ".git/objects").symlink_to("kept")
+
+    assert repo_state(repo).branch == "main"
+
+
+@pytest.mark.parametrize("name", ["objects", "refs"])
+def test_a_worktree_of_a_repository_with_a_link_out_of_it(private, repo, home, name):
+    commit(repo, "first")
+    git(repo, "worktree", "add", "-b", "other", home / "linked")
+    part = repo / ".git" / name
+    shutil.rmtree(part)
+    part.symlink_to(private / ".git" / name)
+
+    assert repo_state(home / "linked") == ELSEWHERE
+
+
+def test_a_worktree_with_an_index_elsewhere(private, repo, home):
+    commit(repo, "first")
+    git(repo, "worktree", "add", "-b", "other", home / "linked")
+    index = repo / ".git/worktrees/linked/index"
+    index.unlink(missing_ok=True)
+    index.symlink_to(private / ".git/index")
+
+    assert repo_state(home / "linked") == ELSEWHERE
+
+
+def lend(folder, *lines):
+    """Let the repository look for objects in these folders too."""
+    file = folder / ".git/objects/info/alternates"
+    file.parent.mkdir(exist_ok=True)
+    file.write_text("".join(f"{line}\n" for line in lines))
+    return file
+
+
+@pytest.mark.parametrize("form", ["{}", "../../../{}", '"{}"'])
+def test_objects_of_another_repository(private, unpacked, home, form):
+    git(unpacked, "init", "-b", "main")
+    commit(private, "last")
+    made = (private / ".git/refs/heads/main").read_text()
+    (unpacked / ".git/refs/heads/main").write_text(made)
+    where = private / ".git/objects"
+    where = where.relative_to(home) if form.startswith("..") else where
+    lend(unpacked, "# a note", form.format(where))
+
+    assert repo_state(unpacked) == BORROWS
+
+
+def test_a_worktree_of_a_repository_that_borrows(private, repo, home):
+    commit(repo, "first")
+    git(repo, "worktree", "add", "-b", "other", home / "linked")
+    lend(repo, private / ".git/objects")
+
+    assert repo_state(home / "linked") == repo_state(repo) == BORROWS
+
+
+def test_objects_that_are_borrowed_from_within(private, repo):
+    commit(repo, "first")
+    inner, third = repo / "inner", repo / "third"
+    for each in (inner, third):
+        each.mkdir()
+        git(each, "init")
+    lend(repo, "", "# none", "../../inner/.git/objects")
+    assert repo_state(repo).branch == "main"
+
+    lend(inner, third / ".git/objects")
+    assert repo_state(repo).branch == "main"
+
+    lend(third, inner / ".git/objects")  # too deep to follow
+    assert repo_state(repo) == BORROWS
+
+    (third / ".git/objects/info/alternates").unlink()
+    lend(inner, private / ".git/objects")
+    assert repo_state(repo) == BORROWS
+
+
+@pytest.mark.parametrize("odd", ["large", "pipe", "nul"])
+def test_a_list_of_borrowed_objects_that_cannot_be_read(repo, odd):
+    commit(repo, "first")
+    file = lend(repo)
+    file.unlink()
+    if odd == "pipe":
+        os.mkfifo(file)
+    else:
+        file.write_text("# x\n" * 50_000 if odd == "large" else "a\0b\n")
+
+    assert repo_state(repo) == BORROWS
+
+
+@pytest.mark.parametrize("value", ["reftable:///x", "/x", "files://../x", "a/b"])
+def test_references_that_are_kept_elsewhere(repo, value):
+    commit(repo, "first")
+    git(repo, "config", "core.repositoryformatversion", "1")
+    git(repo, "config", "extensions.refStorage", value)
+
+    assert repo_state(repo) == ELSEWHERE
+
+
+def test_references_in_a_table(home):
+    folder = home / "table"
+    folder.mkdir()
+    try:
+        git(folder, "init", "-b", "main", "--ref-format=reftable")
+    except subprocess.CalledProcessError:
+        pytest.skip("this git has no tables")
+    commit(folder, "first")
+    assert repo_state(folder).branch == "main"
+
+    kept = home / "kept"
+    (folder / ".git/reftable").rename(kept)
+    (folder / ".git/reftable").symlink_to(kept)
+    assert repo_state(folder) == ELSEWHERE
+
+
+def test_git_has_to_use_the_repository_that_was_checked(repo, private, monkeypatch):
+    """As when the .git is replaced in between."""
+    commit(repo, "first")
+    real = repo_state_module.check_repository
+
+    def replaced(root, *others):
+        found = real(root, *others)
+        (repo / ".git").rename(repo / "before")
+        (repo / ".git").write_text(f"gitdir: {private}/.git\n")
+        return found
+
+    monkeypatch.setattr(repo_state_module, "check_repository", replaced)
+    assert repo_state(repo) == ELSEWHERE
+
+
+def test_a_bare_repository_in_a_folder_is_not_used(home, repo, unpacked):
+    git(unpacked, "init", "--bare", "kept")
+    inside = unpacked / "kept"
+    git(inside, "config", "core.bare", "false")
+    git(inside, "config", "core.worktree", str(unpacked))
+
+    assert repo_state(inside) is None
+
+    commit(repo, "first")
+    (repo / "inner").mkdir()
+    inside.rename(repo / "inner" / "kept")
+    assert isinstance(repo_state(repo / "inner" / "kept"), Unreadable)
+
+
+def test_a_worktree_of_a_bare_repository(home, repo):
+    commit(repo, "first")
+    git(home, "clone", "--bare", repo, home / "bare")
+    git(home / "bare", "worktree", "add", home / "linked", "main")
+
+    assert repo_state(home / "linked").branch == "main"
+
+
 def test_nothing_is_written_in_another_repository(private, unpacked):
     """Git itself would note the folder there as a moved worktree after a day."""
     back = private / ".git/worktrees/side/gitdir"
@@ -608,7 +794,9 @@ def test_very_many_changes_are_counted(home, repo, monkeypatch, system):
     name = " word" * 48
     script = (
         "if 'rev-parse' in sys.argv:\n"
-        f"    print({str(repo)!r})\n"
+        f"    print({str(repo)!r} + '/.git' * ('--absolute-git-dir' in sys.argv))\n"
+        "if 'config' in sys.argv and '--file' in sys.argv:\n"
+        "    sys.exit(1)\n"
         "if 'log' in sys.argv:\n"
         "    print('abc1234\\tfirst', end='')\n"
         "if 'status' in sys.argv:\n"
@@ -626,7 +814,11 @@ def test_very_many_changes_are_counted(home, repo, monkeypatch, system):
 
 
 def test_far_too_much_output_is_not_held(home, repo, monkeypatch, system):
-    script = f"print({str(repo)!r}, flush=True)\nwhile 'rev-parse' not in sys.argv: print('x' * 99999)"
+    script = (
+        "if '--file' in sys.argv: sys.exit(1)\n"
+        f"print({str(repo)!r} + '/.git' * ('--absolute-git-dir' in sys.argv), flush=True)\n"
+        "while 'rev-parse' not in sys.argv: print('x' * 99999)"
+    )
     fake_tool(home, "git", script)
     monkeypatch.setenv("PATH", f"{home / 'bin'}:{system}")
     start = time.monotonic()

@@ -7,7 +7,6 @@ a program, and nothing that uses the network.
 import os
 import secrets
 import shutil
-import stat
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -17,6 +16,7 @@ from pathlib import Path
 from cerberus.adapters.query import UsageError, run_tool
 from cerberus.output import one_line
 from cerberus.redact import read_length, shorten
+from cerberus.repo_place import ELSEWHERE, NotItsOwn, check_repository
 
 _MAX_CHANGED = 25
 _MAX_COMMITS = 8
@@ -25,19 +25,20 @@ _MAX_PATH = 200
 _MAX_SUBJECT = 120
 _MAX_OUTPUT = 8 * 1024 * 1024  # bytes of one command
 _MAX_STATUS = 64 * 1024 * 1024  # which has a line for each change
-_MAX_POINTER = 64 * 1024  # bytes of a file that only names a folder
 _MAX_HEADERS = 10  # of the status, which has at most five
 
 _NOT_INSTALLED = "git is not installed"
 _TOO_SLOW = "git did not answer in time"
 _REFUSED = "git refused the folder"
-_ELSEWHERE = "the repository's files are elsewhere"
 _FAILED = "git could not read the repository"
 
+_NO_SETTING = "git exited with status 1"  # as run_tool says what git config means
 _READ_ONLY = (
     "--no-optional-locks",
     *("-c", "core.fsmonitor=false"),
     *("-c", "core.hooksPath=/dev/null"),
+    # A folder can hold the files of one without a .git that shows it.
+    *("-c", "safe.bareRepository=explicit"),
 )
 # The options override settings that would hide something or run a program:
 # git runs in a submodule to see its changes, and gpg to show a signature.
@@ -83,7 +84,7 @@ class RepoState:
 class Unreadable:
     """There may be a repository, but it could not be read."""
 
-    reason: str  # one of the fixed texts above
+    reason: str  # one of the fixed texts above or in repo_place
 
 
 def repo_state(cwd: Path, timeout: float = 5.0) -> RepoState | Unreadable | None:
@@ -102,20 +103,25 @@ def repo_state(cwd: Path, timeout: float = 5.0) -> RepoState | Unreadable | None
 def _read(folder: str, deadline: float) -> RepoState | Unreadable | None:
     git = partial(_run_git, folder, deadline)
     root = _repository_folder(folder)
-    # Before git runs in it, as that can itself write in the repository it finds.
-    if root and not _is_own_repository(root, partial(_run_git, root, deadline)):
-        return Unreadable(_ELSEWHERE)
     try:
+        files = root and check_repository(root, partial(_settings, git))
+        used = git(_environment(), "rev-parse", "--absolute-git-dir")
         found = git(_environment(), "rev-parse", "--show-toplevel")
+    except NotItsOwn as error:
+        return Unreadable(str(error))
     except UsageError:
         if time.monotonic() >= deadline:
             raise
         return Unreadable(_REFUSED) if root else None
     # A setting can name any folder, whose files git would then list.
-    if root != os.path.realpath(os.fsdecode(found.removesuffix(b"\n"))):
-        return Unreadable(_ELSEWHERE)
+    if (files, root) != (_real(used), _real(found)):
+        return Unreadable(ELSEWHERE)
     filters = _without_filters(git(_environment(), "config", "--list", "-z"))
     return _read_state(partial(git, _environment() | filters))
+
+
+def _real(printed: bytes) -> str:
+    return os.path.realpath(os.fsdecode(printed.removesuffix(b"\n")))
 
 
 def _repository_folder(folder: str) -> str | None:
@@ -126,62 +132,18 @@ def _repository_folder(folder: str) -> str | None:
     return None
 
 
-def _named_folder(file: str, base: str, start: bytes = b"") -> str | None:
-    """The folder that one of git's files names, from the base, as git reads it. None
-    if it does not begin with the start. Raises OSError or ValueError."""
-    if not stat.S_ISREG(os.stat(file).st_mode):
-        raise ValueError("not a file")
-    with open(file, "rb") as opened:
-        content = opened.read(_MAX_POINTER + 1)
-    if not content.startswith(start):
-        return None
-    name = content.removeprefix(start).rstrip(b"\r\n")
-    if not name or b"\0" in name or len(content) > _MAX_POINTER:
-        raise ValueError("no path")
-    return os.path.realpath(os.path.join(base, os.fsdecode(name)))
-
-
-def _is_own_repository(root: str, git: _Git) -> bool:
-    """Whether the .git in the folder is a repository of its own, or belongs to one
-    elsewhere that says so itself: as a worktree or a submodule of it.
-
-    Anyone can write a .git that names another repository, whose files and history
-    git would then show as those of this folder.
-    """
-    dot_git = os.path.join(root, ".git")
+def _settings(git: _Git, files: str, name: str, setting: str) -> list[str]:
+    """The values in one file, without those that it includes. Raises UsageError."""
+    # In no repository, so that git takes nothing from one that is not checked yet.
+    env = _environment() | {"GIT_DIR": os.devnull}
+    file = os.path.join(files, name)
     try:
-        files = dot_git
-        if not os.path.isdir(dot_git):
-            files = _named_folder(dot_git, root, b"gitdir: ")
-            if files is None:
-                return True  # git does not take it either
-        files = os.path.realpath(files)
-        shared = files
-        if os.path.lexists(common := os.path.join(files, "commondir")):
-            shared = _named_folder(common, files)
-        if all(Path(each).is_relative_to(root) for each in (files, shared)):
-            return True
-        if os.path.dirname(files) == os.path.join(shared, "worktrees"):
-            # Not what a link leads to, which would be the worktree's own .git.
-            return _named_folder(os.path.join(files, "gitdir"), files) == dot_git
-        return files == shared and _is_submodule(files, root, git)
-    except (OSError, ValueError):
-        return False
-
-
-def _is_submodule(files: str, root: str, git: _Git) -> bool:
-    """Whether the settings among these files name the folder as theirs."""
-    # Named here, so that git does not look for it by the .git in the folder.
-    env = _environment() | {"GIT_DIR": files}
-    for name in ("config", "config.worktree"):
-        settings = os.path.join(files, name)
-        try:
-            found = git(env, "config", "--file", settings, "-z", "core.worktree")
-        except UsageError:  # there is none
-            continue
-        place = os.fsdecode(found.removesuffix(b"\0"))
-        return os.path.realpath(os.path.join(files, place)) == root
-    return False
+        found = git(env, "config", "--file", file, "-z", "--get-all", setting)
+    except UsageError as error:
+        if str(error) != _NO_SETTING:
+            raise
+        return []
+    return [os.fsdecode(each) for each in found.split(b"\0")[:-1]]
 
 
 def _environment() -> dict[str, str]:
