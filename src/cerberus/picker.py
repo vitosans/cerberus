@@ -59,6 +59,7 @@ class Row:
     pinned: bool
     default: bool
     inherited: bool = False  # the pin is a parent folder's
+    implied: bool = False  # what a command takes here if it names no account
 
 
 @dataclass(frozen=True)
@@ -219,7 +220,8 @@ def _with_hints(
     """After all else, where there is room left."""
     accounts = [replace(row.account, label=row.label) for row in rows]
     names = [account.name for account in accounts]
-    found = hints(accounts, dict(zip(names, usages, strict=True)))
+    implied = next((row.account.name for row in rows if row.implied), None)
+    found = hints(accounts, dict(zip(names, usages, strict=True)), implied)
     return [
         with_hint(line, found.get(name, ()), width)
         for name, line in zip(names, lines, strict=True)

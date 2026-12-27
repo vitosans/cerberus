@@ -269,6 +269,14 @@ def shows_bars(out: TextIO | None, width: int) -> bool:
     return True
 
 
+def _implied(store: Store) -> str | None:
+    """The account that a command takes here if it names none, if there is one."""
+    try:
+        return resolve_account(store, None, _here())[0].name
+    except (CommandError, StoreError):
+        return None  # the limits can be shown without it
+
+
 def _usage(args: argparse.Namespace, store: Store) -> int:
     accounts = store.accounts()
     if not accounts and not args.json:
@@ -285,7 +293,8 @@ def _usage(args: argparse.Namespace, store: Store) -> int:
         if hasattr(sys.stdout, "reconfigure"):
             sys.stdout.reconfigure(errors="replace")
         width = shutil.get_terminal_size().columns
-        found = hints(accounts.values(), usages)
+        is_seen = sys.stdout is not None and sys.stdout.isatty()
+        found = hints(accounts.values(), usages, _implied(store)) if is_seen else {}
         if shows_bars(sys.stdout, width):
             look = look_for(sys.stdout)
             print(bars(accounts.values(), usages, now, width, look, found))

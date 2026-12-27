@@ -40,15 +40,31 @@ def _most_room(
     return min(found, key=lambda each: each[0])[1] if found else None
 
 
-def hints(accounts: Iterable[Account], usages: Mapping[str, Usage | None]) -> Hints:
+def _command(source: Account, other: Account, implied: str | None) -> str:
+    """Names the source too, unless it is the one that `handoff` takes anyway."""
+    command = f"cerberus handoff {other.name}"
+    return command if source.name == implied else f"{command} --from {source.name}"
+
+
+def hints(
+    accounts: Iterable[Account],
+    usages: Mapping[str, Usage | None],
+    implied: str | None,
+) -> Hints:
     """By account name, only for those that are nearly out. The accounts must have
-    the labels of who is signed in to them now."""
+    the labels of who is signed in to them now.
+
+    implied is the account that a command takes here if it names none.
+    """
     accounts = list(accounts)
     found = {}
     for account in accounts:
         if not is_nearly_out(usages.get(account.name)):
             continue
         other = _most_room(account, accounts, usages)
-        command = other and f"{_SHORT} — hand off with: cerberus handoff {other.name}"
-        found[account.name] = (command, _SHORT) if command else (_SHORT,)
+        if other is None:
+            found[account.name] = (_SHORT,)
+            continue
+        command = _command(account, other, implied)
+        found[account.name] = (f"{_SHORT} — hand off with: {command}", _SHORT)
     return found

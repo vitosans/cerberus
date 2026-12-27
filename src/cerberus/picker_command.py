@@ -29,6 +29,7 @@ def _mark(rows: Sequence[Row], store: Store, cwd: Path) -> tuple[Row, ...]:
     here = cwd.resolve()
     folder, pinned = store.pin_for(here) or (None, None)
     accounts, default = store.accounts_and_default()
+    implied = default if pinned is None else pinned
     return tuple(
         replace(
             row,
@@ -36,6 +37,7 @@ def _mark(rows: Sequence[Row], store: Store, cwd: Path) -> tuple[Row, ...]:
             pinned=row.account.name == pinned,
             inherited=row.account.name == pinned and folder != here,
             default=row.account.name == default,
+            implied=row.account.name == implied,
         )
         for row in rows
     )
