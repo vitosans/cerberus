@@ -1086,13 +1086,110 @@ def agy(home, store, folder):
     return account
 
 
-def test_agy_cannot_be_the_destination_yet(session, agy, home, store, hand_off):
-    assert "not supported yet" in refused(hand_off("agy"), home, store)
+def test_agy_of_the_same_label_starts_without_a_question(
+    agy, codex, folder, home, store, hand_off
+):
+    write(codex, folder, "c-1", "Paint the shed", "--help", "-p x")
+    running = hand_off("agy", "--from", "codex-home")
+    assert "codex-home (personal)  →  ✦ agy (personal)" in running.until(KEYS)
+    assert go(running) == 0, running.screen.everything
+    assert "[N]o" not in running.screen.everything
+    (option, prompt) = sent(home, "agy")
+    assert option == "-i"
+    assert MARKER.match(prompt).groups() == (briefs(store)[0].stem, "personal")
+    assert "Paint the shed" in prompt
+    assert crossings(store) == []
+
+
+@pytest.mark.parametrize("answer", ["", "n"])
+def test_work_to_a_personal_agy_starts_nothing_by_default(
+    session, agy, home, store, hand_off, answer
+):
+    running = hand_off("agy")
+    assert go(running, answer=answer) == 1
+    assert "work → personal: claude-work ▸ agy" in running.screen.everything
+    assert_nothing_started(home, store)
+
+
+def test_a_yes_to_agy_is_logged(session, agy, home, store, hand_off):
+    assert go(hand_off("agy"), answer="y") == 0
+    assert MARKER.match(sent(home, "agy")[1])[2] == "work"
+    (line,) = crossings(store)
+    assert (line["source"], line["destination"]) == ("work", "personal")
+    assert (line["account"], line["tool"], line["kind"]) == ("agy", "agy", "handoff")
+
+
+def test_an_unlabelled_agy_is_refused(session, agy, home, store, hand_off):
+    store.save_account(replace(agy, label=Label.UNKNOWN))
+    line = refused(hand_off("agy"), home, store)
+    assert "cannot tell whether agy is work or personal" in line
+
+
+def test_agy_relabelled_during_the_review_is_refused(
+    session, agy, home, store, hand_off
+):
+    running = hand_off("agy")
+    running.until(KEYS)
+    store.save_account(replace(agy, label=Label.WORK))
+    assert go(running, answer="y") == 1
+    assert "changed since the review" in running.screen.text.splitlines()[-1]
+    assert_nothing_started(home, store)
+
+
+def test_the_pin_is_asked_about_for_agy_too(
+    agy, codex, work, folder, home, store, hand_off
+):
+    write(codex, folder, "c-1")
+    store.pin(folder, work.name)
+    running = hand_off("agy", "--from", "codex-home")
+    assert go(running, answer="n") == 1
+    assert "is pinned to claude-work (work)" in running.screen.everything
+    assert_nothing_started(home, store)
+
+
+def test_arguments_for_agy_go_before_the_prompt(session, agy, home, hand_off):
+    assert go(hand_off("agy", "--", "--model", "x y"), answer="y") == 0
+    args = sent(home, "agy")
+    assert args[:3] == ["--model", "x y", "-i"] and len(args) == 4
+
+
+@pytest.mark.parametrize(
+    ("extra", "args"),
+    [
+        ((), ("--x", "--")),
+        (("--",), ()),
+        ((), ("--", "do this")),
+        ((), ("-i", "do this")),
+    ],
+)
+def test_nothing_may_take_the_place_of_the_prompt_for_agy(
+    session, agy, home, store, hand_off, extra, args
+):
+    """After a -- its -i would be no option."""
+    store.save_account(replace(agy, extra_args=extra))
+    running = hand_off("agy", "--", *args)
+    assert running.ends() == 2
+    assert "only prompt" in running.screen.text.splitlines()[-1]
+    assert briefs(store) == []
+    assert_nothing_started(home, store)
 
 
 def test_agy_cannot_be_the_source_yet(agy, codex, home, store, hand_off):
     line = refused(hand_off("codex-home", "--from", "agy"), home, store)
-    assert "agy" in line and "cannot be read yet" in line
+    assert line == "agy sessions cannot be read for a brief yet."
+
+
+def test_a_new_agy_session_of_work_content_is_work(
+    session, agy, folder, home, store, hand_off
+):
+    assert go(hand_off("agy"), answer="y") == 0
+    row = ("g2", "new", "2026-12-26 23:03:43+00:00", f'["file://{folder}"]')
+    agy_database(agy.home, row)
+    said = f"<USER_REQUEST>\n{sent(home, 'agy')[1]}\n</USER_REQUEST>"
+    agy_transcript(agy.home, "g2", said)
+    index = SessionIndex(store)
+    labels = {each.id: index.label(each, agy) for each in index.list(agy, folder)}
+    assert labels == {"g1": Label.PERSONAL, "g2": Label.WORK}
 
 
 def test_the_source_and_the_destination_must_differ(session, home, store, hand_off):

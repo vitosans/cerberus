@@ -88,6 +88,17 @@ def test_options_are_ended_only_once(tool):
     assert args == ("hello",)
 
 
-def test_agy_takes_no_first_prompt_yet():
-    with pytest.raises(NotImplementedError):
-        adapter_for(Tool.AGY).prompt_args("hello", ())
+def test_the_first_prompt_of_agy_is_the_one_value_of_its_option():
+    prompt = "<!-- a -->\n-p --help  c"
+    for before in ((), ("--model", "x")):
+        assert adapter_for(Tool.AGY).prompt_args(prompt, before) == ("-i", prompt)
+
+
+def test_agy_takes_no_first_prompt_after_the_options_have_ended():
+    with pytest.raises(ValueError, match="--"):
+        adapter_for(Tool.AGY).prompt_args("hello", ("--",))
+
+
+def test_agy_takes_no_first_prompt_that_looks_like_an_option():
+    with pytest.raises(ValueError, match="option"):
+        adapter_for(Tool.AGY).prompt_args("--help", ())

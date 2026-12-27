@@ -304,7 +304,12 @@ class AgyAdapter:
         return ("--conversation", check_session_id(session_id))
 
     def prompt_args(self, prompt: str, before: Sequence[str]) -> tuple[str, ...]:
-        raise NotImplementedError("agy cannot be started with a prompt yet")
+        """One argument after -i. Raises ValueError if either could be misread."""
+        if "--" in before:
+            raise ValueError("agy would not read -i as an option after a --")
+        if prompt.startswith("-"):
+            raise ValueError("the prompt could be read as an option")
+        return ("-i", prompt)
 
     def write_args(self) -> None:
         return None

@@ -23,7 +23,6 @@ from cerberus.account_commands import (
 from cerberus.adapters import NoAdapter
 from cerberus.confirm import confirm
 from cerberus.doctor import doctor
-from cerberus.handoff import can_hand_off
 from cerberus.handoff_command import review_handoff
 from cerberus.labels import label_now
 from cerberus.launch import Seen, ToolMissing, login_key, start
@@ -33,6 +32,7 @@ from cerberus.models import Account, Label, Session, Tool, Usage
 from cerberus.output import age_text, clean, say, warn
 from cerberus.picker_command import can_draw, choose
 from cerberus.pins import pin_question, unpin_question
+from cerberus.policy import can_hand_off
 from cerberus.sessions import SessionIndex
 from cerberus.sessions_command import cannot_list, choose_session
 from cerberus.store import Store, StoreError
@@ -184,8 +184,18 @@ def _sessions(args: argparse.Namespace, store: Store) -> int:
 
 def _check_only_prompt(account: Account, rest: Sequence[str]) -> None:
     """Raises CommandError if the tool could take a word of the user's as a prompt:
-    after a -- it is not an option, and not the value of one."""
+    after a -- it is not an option, and not the value of one.
+
+    agy takes the brief as the value of -i, so there may be no other -i, and no --
+    at all, after which it would not be an option.
+    """
     given = (*account.extra_args, *rest)
+    if account.tool is Tool.AGY and {"--", "-i"} & set(given):
+        raise CommandError(
+            "The brief has to be the only prompt, and agy is given it with -i, so "
+            "what it is given cannot have a -- or an -i of its own.",
+            _WRONG_USAGE,
+        )
     if "--" in given[:-1]:
         raise CommandError(
             f"The brief has to be the only prompt, so what {account.tool} is given "

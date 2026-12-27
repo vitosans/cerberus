@@ -23,13 +23,12 @@ from cerberus.conversation import NoConversation, read_conversation
 from cerberus.labels import label_advice, sign_in_command
 from cerberus.launch import as_signed_in, find_program, login_key, read_login
 from cerberus.models import Account, Label, Session, Tool
-from cerberus.policy import Decision, decide_handoff, decide_resume
+from cerberus.policy import SOURCES, Decision, decide_handoff, decide_resume
 from cerberus.repo_state import repo_state
 from cerberus.sessions import SessionIndex
 from cerberus.sessions_command import cannot_list
 from cerberus.store import Store, StoreError
 
-_SUPPORTED = (Tool.CLAUDE, Tool.CODEX)
 _LEAST_BUDGET = 2_000  # characters
 _LEAST_START = 8  # characters of a session's ID
 _SEE_DOCTOR = "To see what is wrong: cerberus doctor"
@@ -69,28 +68,25 @@ class Draft:
         return fits(self.prompt)
 
 
-def can_hand_off(source: Account, destination: Account) -> bool:
-    tools = (source.tool, destination.tool)
-    return source.name != destination.name and all(t in _SUPPORTED for t in tools)
+def no_source(tool: Tool) -> str:
+    return f"{tool} sessions cannot be read for a brief yet."
 
 
 def _check_route(source: Account, destination: Account) -> None:
-    if destination.tool not in _SUPPORTED:
-        raise CommandError(f"A handoff to {destination.tool} is not supported yet.")
     if source.name == destination.name:
         raise CommandError(
             f"The session would come from {source.name} too. To name another "
             f"account: cerberus handoff {destination.name} --from SOURCE"
         )
-    if source.tool not in _SUPPORTED:
-        raise CommandError(f"{source.tool}'s sessions cannot be read yet.")
+    if source.tool not in SOURCES:
+        raise CommandError(no_source(source.tool))
 
 
 def _signed_in(account: Account, store: Store) -> tuple[Account, bool]:
     """The account as signed in, and whether that is the recorded login."""
     recorded, seen = recognise(account, store, needed=True)
     current = as_signed_in(recorded, store, seen)
-    if current.identity is None:
+    if current.identity is None and adapter_for(account.tool).has_identity:
         raise CommandError(
             f"{account.name} is not signed in. To sign in: {sign_in_command(account)}"
         )
