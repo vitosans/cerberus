@@ -18,6 +18,7 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass, replace
 from functools import partial
 
+from cerberus import doctor_briefs
 from cerberus import doctor_checks as checks
 from cerberus import doctor_claude as claude
 from cerberus import doctor_files as files
@@ -161,6 +162,7 @@ def _own_steps(accounts: Sequence[Account], store: Store) -> list[_Step]:
         _Step(own, "records", lambda: files.records(store)),
         _Step(own, "private files", lambda: files.private_files(store)),
         _Step(own, "caches", lambda: files.caches(store)),
+        _Step(own, "briefs", lambda: doctor_briefs.briefs(store)),
         _Step(leftovers, "claude-accounts.sh", files.old_script),
         _Step(leftovers, "shell functions", lambda: files.old_functions(accounts)),
         _Step(leftovers, "leftover files", lambda: files.leftover_files(homes)),

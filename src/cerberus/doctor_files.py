@@ -14,6 +14,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from cerberus.account_commands import HOW_TO_ADD
+from cerberus.brief_store import briefs_folder
 from cerberus.doctor_checks import OTHERS, Check, reason
 from cerberus.migrate_files import short
 from cerberus.migrate_state import archive_folder, some
@@ -35,8 +36,14 @@ def records(store: Store) -> Check:
     return Check("records", "ok", "accounts, pins and labels can be read")
 
 
-def _own_paths(store: Store) -> tuple[list[tuple[Path, Path]], list[OSError]]:
+_Found = tuple[Sequence[tuple[Path, Path]], Sequence[OSError]]
+
+
+def own_paths(
+    store: Store, *, only: Path | None = None, without: Path | None = None
+) -> _Found:
     """Cerberus's folders and files as (root, relative). Links are left out.
+    Either all, or only one folder with what is in it, or all without that.
 
     Symlinked roots are skipped so doctor --fix never touches files outside
     Cerberus's own folders. So is what is inside the archive, whose folder is
@@ -52,7 +59,9 @@ def _own_paths(store: Store) -> tuple[list[tuple[Path, Path]], list[OSError]]:
         waiting = [Path(".")]
         while waiting:
             relative = waiting.pop()
-            folder = root if relative == Path(".") else root / relative
+            folder = root / relative
+            if folder == without:
+                continue
             found.append((root, relative))
             if Path(os.path.realpath(folder)) == archive:
                 continue
@@ -70,7 +79,14 @@ def _own_paths(store: Store) -> tuple[list[tuple[Path, Path]], list[OSError]]:
                             found.append((root, child))
             except OSError as error:
                 errors.append(error)
-    return found, errors
+    if only is None:
+        return found, errors
+    inside = [
+        (r, relative) for r, relative in found if (r / relative).is_relative_to(only)
+    ]
+    # Of a folder that could not be listed, which is the file of its error.
+    failed = [e for e in errors if e.filename and Path(e.filename).is_relative_to(only)]
+    return inside, failed
 
 
 def _private_mode(path: Path) -> tuple[int, int]:
@@ -124,9 +140,14 @@ def _make_private(items: Sequence[tuple[Path, Path]]) -> None:
         raise errors[0]
 
 
-def private_files(store: Store) -> Check:
+def private_check(
+    name: str,
+    paths: Sequence[tuple[Path, Path]],
+    unread: Sequence[OSError],
+) -> Check:
+    """Whether only the user can read what own_paths found, and the fix if not."""
     found: dict[tuple[Path, Path], str] = {}
-    paths, errors = _own_paths(store)
+    errors = list(unread)
     for root, relative in paths:
         path = root if relative == Path(".") else root / relative
         try:
@@ -138,28 +159,35 @@ def private_files(store: Store) -> Check:
             found[(root, relative)] = (
                 f"{one_line(short(path))}: mode {now:o} becomes {private:o}"
             )
-    linked = [
-        root for root in (store.config_folder, store.state_folder) if root.is_symlink()
-    ]
-    if not found and linked and not errors:
-        detail = f"{one_line(short(linked[0]))} is a link, so it was not checked"
-        return Check("private files", "warn", detail)
     if not found and errors:
         detail = f"cannot look at all of them: {reason(errors[0])}"
-        return Check("private files", "warn", detail)
+        return Check(name, "warn", detail)
     if not found:
-        return Check("private files", "ok", "only you can read them")
+        return Check(name, "ok", "only you can read them")
     names = some(
         [short(root if rel == Path(".") else root / rel) for root, rel in found]
     )
     extra = f" (some could not be read: {reason(errors[0])})" if errors else ""
     return Check(
-        "private files",
+        name,
         "warn",
         f"others may read {names}{extra}. Make them private: cerberus doctor --fix",
         fix=lambda: _make_private(tuple(found)),
         change=tuple(found.values()),
     )
+
+
+def private_files(store: Store) -> Check:
+    """Of all but the briefs, which have a check of their own."""
+    paths, errors = own_paths(store, without=briefs_folder(store))
+    check = private_check("private files", paths, errors)
+    linked = [
+        root for root in (store.config_folder, store.state_folder) if root.is_symlink()
+    ]
+    if check.status == "ok" and linked:
+        detail = f"{one_line(short(linked[0]))} is a link, so it was not checked"
+        return replace(check, status="warn", detail=detail)
+    return check
 
 
 def _is_damaged(path: Path) -> bool:

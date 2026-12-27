@@ -57,13 +57,23 @@ class Stored:
     text: str  # as it was written, which is what to show and to send
 
 
-def _folder(store: Store) -> Path:
+@dataclass(frozen=True)
+class Kept:
+    """What is in the folder of the briefs."""
+
+    count: int
+    size: int  # bytes, of the briefs
+    old: int  # briefs that clear_old would delete
+    edits: tuple[Path, ...]  # folders of edits that nothing deleted within a day
+
+
+def briefs_folder(store: Store) -> Path:
     return store.state_folder / "briefs"
 
 
 def _checked_folder(store: Store) -> Path:
     """Raises StoreError if it is not in the state folder."""
-    folder = _folder(store)
+    folder = briefs_folder(store)
     if folder.is_symlink():
         raise StoreError(f"cannot write a brief: {folder} is a link")
     return folder
@@ -215,17 +225,48 @@ def issued(store: Store, brief_id: str) -> Label | None:
     return store.issued_label(brief_id)
 
 
+def look_at_kept(store: Store, now: float) -> Kept:
+    """Changes nothing, and opens no brief. Raises OSError."""
+    count = size = old = 0
+    edits = []
+    with os.scandir(briefs_folder(store)) as entries:
+        for entry in entries:
+            try:
+                info = entry.stat(follow_symlinks=False)
+            except FileNotFoundError:
+                continue  # it went meanwhile
+            days = (now - info.st_mtime) / _SECONDS_PER_DAY
+            if _is_brief(entry.name, info):
+                count, size, old = (
+                    count + 1,
+                    size + info.st_size,
+                    old + (days > KEPT_DAYS),
+                )
+            elif _is_own_folder(entry.name, info) and entry.name.startswith("edit-"):
+                edits += [Path(entry.path)] if days > 1 else []
+    return Kept(count, size, old, tuple(sorted(edits)))
+
+
+def _is_brief(name: str, info: os.stat_result) -> bool:
+    stem, extension = os.path.splitext(name)
+    named = extension == ".md" and BRIEF_ID.fullmatch(stem) is not None
+    return named and stat.S_ISREG(info.st_mode)
+
+
+def _is_own_folder(name: str, info: os.stat_result) -> bool:
+    return stat.S_ISDIR(info.st_mode) and _OWN_FOLDER.fullmatch(name) is not None
+
+
 def _delete_if_old(entry: os.DirEntry, limit: float) -> bool:
     """Whether it was a brief, or the folder of an edit or answer, and is now
     deleted."""
     info = entry.stat(follow_symlinks=False)
     if info.st_mtime >= limit:
         return False
-    name, extension = os.path.splitext(entry.name)
-    if stat.S_ISREG(info.st_mode) and extension == ".md" and BRIEF_ID.fullmatch(name):
+    if _is_brief(entry.name, info):
         os.unlink(entry.path)
         return True
-    if stat.S_ISDIR(info.st_mode) and _OWN_FOLDER.fullmatch(entry.name):
+    if _is_own_folder(entry.name, info):
         shutil.rmtree(entry.path)
         return True
     return False
@@ -237,7 +278,7 @@ def clear_old(store: Store, now: float) -> int:
 
     The records of briefs stay. What cannot be deleted is left for next time.
     """
-    folder = _folder(store)
+    folder = briefs_folder(store)
     if folder.is_symlink():
         return 0
     limit = now - KEPT_DAYS * _SECONDS_PER_DAY

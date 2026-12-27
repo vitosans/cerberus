@@ -683,6 +683,10 @@ class Store:
         issued = self._read_briefs()["briefs"].get(brief_id)
         return Label(issued["label"]) if issued else None
 
+    def brief_count(self) -> int:
+        """How many were ever issued. Raises StoreError if that cannot be told."""
+        return len(self._read_briefs()["briefs"])
+
     def record_brief(
         self, brief_id: str, label: Label, kind: str, source: Session
     ) -> None:
