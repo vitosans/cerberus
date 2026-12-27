@@ -20,6 +20,7 @@ from cerberus.brief import BUDGET, Brief, basic_brief
 from cerberus.brief_store import Stored, fits, keep, made_safe, prompt, replace_text
 from cerberus.brief_writer import NotWritten, write_brief
 from cerberus.conversation import NoConversation, read_conversation
+from cerberus.destinations import no_source
 from cerberus.labels import label_advice, sign_in_command
 from cerberus.launch import as_signed_in, find_program, login_key, read_login
 from cerberus.models import Account, Label, Session, Tool
@@ -66,10 +67,6 @@ class Draft:
     @property
     def fits(self) -> bool:
         return fits(self.prompt)
-
-
-def no_source(tool: Tool) -> str:
-    return f"{tool} sessions cannot be read for a brief yet."
 
 
 def _check_route(source: Account, destination: Account) -> None:

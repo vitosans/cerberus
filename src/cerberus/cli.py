@@ -33,6 +33,7 @@ from cerberus.output import age_text, clean, say, warn
 from cerberus.picker_command import can_draw, choose
 from cerberus.pins import pin_question, unpin_question
 from cerberus.policy import can_hand_off
+from cerberus.session_list import HandOff
 from cerberus.sessions import SessionIndex
 from cerberus.sessions_command import cannot_list, choose_session
 from cerberus.store import Store, StoreError
@@ -172,12 +173,21 @@ def _continue(args: argparse.Namespace, store: Store) -> int:
     return _resume(chosen, args, cwd, store)
 
 
+def _hand_off_chosen(wanted: HandOff, source: Account, store: Store) -> int:
+    """What `handoff` does with that session."""
+    chosen = ("--from", source.name, f"--session={wanted.session.id}")
+    args = _parse(("handoff", wanted.destination, *chosen))
+    return args.handler(args, store)
+
+
 def _sessions(args: argparse.Namespace, store: Store) -> int:
     cwd = _here()
     account, _ = resolve_account(store, args.account, cwd)
     wanted = choose_session(account, args.json, store, cwd)
     if wanted is None:
         return 0
+    if isinstance(wanted, HandOff):
+        return _hand_off_chosen(wanted, account, store)
     # The account can have changed while the list was open.
     return _resume(find_account(store, account.name), args, cwd, store, wanted)
 
@@ -427,7 +437,7 @@ def _add_doctor_command(commands: argparse._SubParsersAction) -> None:
 
 
 def _add_sessions_command(commands: argparse._SubParsersAction) -> None:
-    about = "list this folder's sessions, to pick one to resume"
+    about = "list this folder's sessions, to pick one to resume or hand off"
     sessions = commands.add_parser(
         "sessions",
         help=about,

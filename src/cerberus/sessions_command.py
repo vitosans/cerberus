@@ -10,13 +10,21 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from cerberus.account_commands import CommandError
+from cerberus.destinations import choice_for
 from cerberus.labels import label_now
 from cerberus.marks import look_for
 from cerberus.models import Account, Session
 from cerberus.output import clean, one_line, say
 from cerberus.picker import folder_text
 from cerberus.picker_command import can_draw
-from cerberus.session_list import Row, State, pick_session, session_age, title_text
+from cerberus.session_list import (
+    HandOff,
+    Row,
+    State,
+    pick_session,
+    session_age,
+    title_text,
+)
 from cerberus.sessions import SessionIndex
 from cerberus.store import Store
 from cerberus.terminal import Terminal
@@ -93,10 +101,10 @@ def _print(text: str) -> None:
 
 def choose_session(
     account: Account, as_json: bool, store: Store, cwd: Path
-) -> Session | None:
+) -> Session | HandOff | None:
     """Let a session be chosen, or print them all if there is nobody to choose.
 
-    None if nothing was chosen.
+    A HandOff if it is not to be resumed but handed off. None if nothing was chosen.
     """
     if sys.stdout is None:
         raise CommandError("cannot list the sessions: standard output is closed")
@@ -117,5 +125,6 @@ def choose_session(
     return pick_session(
         State(rows, account, label_now(account, store), folder_text(cwd, Path.home())),
         Terminal(sys.stdin.fileno(), sys.stdout.fileno(), sys.stdout.encoding),
+        lambda session: choice_for(account, title_text(session), store),
         look=look_for(sys.stdout),
     )

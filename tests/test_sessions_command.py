@@ -292,7 +292,7 @@ def test_render_at_80_columns():
         "   2h  unknown   ! title 120",
         "",
         " ! work/personal differs or is unknown",
-        " ↑↓ choose  ⏎ resume  q quit",
+        " ↑↓ choose  ⏎ resume  h hand off  q quit",
     ]
 
 

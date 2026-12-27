@@ -209,7 +209,7 @@ def _with_marks(
     return marked, less_bars, True
 
 
-def _paint(line: str, painted: Sequence[tuple[str, str]], selected: bool) -> str:
+def paint_line(line: str, painted: Sequence[tuple[str, str]], selected: bool) -> str:
     """The parts that have a color of their own in it, and the rest highlighted if
     selected. painted has these parts in order, each without and with its color."""
     done = []
@@ -226,7 +226,7 @@ def _paint(line: str, painted: Sequence[tuple[str, str]], selected: bool) -> str
 def _own_colors(
     row: Row, usage: Usage | None, has_marks: bool, has_bars: bool, color: Color
 ) -> list[tuple[str, str]]:
-    """The parts of a row's line that keep their own color, for _paint."""
+    """The parts of a row's line that keep their own color, for paint_line."""
     parts = []
     if has_marks:
         parts.append((mark_cell(row.account.tool), mark_cell(row.account.tool, color)))
@@ -297,7 +297,7 @@ def render(
         if look.color:
             row = state.rows[index]
             parts = _own_colors(row, usages[index], has_marks, has_bars, look.color)
-            line = _paint(line, parts, selected)
+            line = paint_line(line, parts, selected)
         lines.append(line)
     return [
         *(cut(line, width) for line in above),

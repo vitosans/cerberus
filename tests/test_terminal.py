@@ -152,3 +152,7 @@ def test_any_other_failed_restore_is_reported_after_the_cursor_is_back(
     with pytest.raises(termios.error), Terminal(slave, slave).opened():
         pass
     assert os.read(master, 1024).endswith(b"\x1b[?25h")
+
+
+def test_left_and_right_are_keys_too():
+    assert keys(b"\x1b[C\x1b[D\x1bOC\x1bOD") == ["right", "left", "right", "left"]

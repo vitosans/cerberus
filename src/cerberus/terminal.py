@@ -22,6 +22,10 @@ _SEQUENCES = {
     b"\x1bOA": "up",
     b"\x1b[B": "down",
     b"\x1bOB": "down",
+    b"\x1b[C": "right",
+    b"\x1bOC": "right",
+    b"\x1b[D": "left",
+    b"\x1bOD": "left",
 }
 # Commands to a terminal (CSI, SS3), text for one (OSC and such) or Alt and a key.
 _WHOLE = re.compile(

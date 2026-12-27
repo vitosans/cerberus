@@ -5,10 +5,11 @@ it was.
 """
 
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 
 from cerberus.adapters import adapter_for
+from cerberus.destinations import Choice, choose
 from cerberus.marks import NO_LOOK, PLAIN, Look, tool_mark
 from cerberus.models import Account, Label, Session
 from cerberus.output import age_text, clean, one_line
@@ -25,7 +26,8 @@ from cerberus.policy import Decision, decide_resume
 from cerberus.terminal import Terminal, TerminalGone
 from cerberus.usage_table import cut, pad, text_width
 
-_HELP = " ↑↓ choose  ⏎ resume  q quit"
+_HELP = " ↑↓ choose  ⏎ resume  h hand off  q quit"
+_SHORT_HELP = " ⏎ resume  h hand off  q quit"  # where that is too wide
 _ASKS, _NO_ASKS = "! ", "  "
 _WHAT_ASKS_MEANS = " ! work/personal differs or is unknown"
 _GAP = "  "
@@ -46,6 +48,14 @@ class State:
     label: Label  # of whoever is signed in to the account now
     folder: str
     selected: int = 0
+
+
+@dataclass(frozen=True)
+class HandOff:
+    """That the session is to be handed off, and to which account."""
+
+    session: Session
+    destination: str
 
 
 def on_key(state: State, key: str) -> State:
@@ -86,13 +96,16 @@ def _paint_header(line: str, state: State, look: Look) -> str:
     return f"{_BEFORE_NAME}{mark}{line.removeprefix(before)}"
 
 
-def _around(state: State, height: int, marks: bool) -> tuple[list[str], list[str]]:
+def _around(
+    state: State, width: int, height: int, marks: bool
+) -> tuple[list[str], list[str]]:
     """What goes above and below the rows, leaving things out if it is low."""
     header = _header(state, marks)
     why = (
         [_WHAT_ASKS_MEANS] if any(_asks(row, state.label) for row in state.rows) else []
     )
-    choices = (([header, ""], ["", *why, _HELP]), ([header], [*why, _HELP]), ([], why))
+    keys = _HELP if text_width(_HELP) <= width else _SHORT_HELP
+    choices = (([header, ""], ["", *why, keys]), ([header], [*why, keys]), ([], why))
     return what_fits(choices, len(state.rows), height) or ([], [])
 
 
@@ -106,7 +119,7 @@ def render(
     state: State, width: int, height: int, *, now: float, look: Look = NO_LOOK
 ) -> list[str]:
     """The lines to show, scrolled to the selected row if height is too low."""
-    above, below = _around(state, height, look.marks)
+    above, below = _around(state, width, height, look.marks)
     room = max(0, height - len(above) - len(below))
     first = first_shown(state.selected, len(state.rows), room)
     ages = [session_age(row.session, now) for row in state.rows]
@@ -124,21 +137,28 @@ def render(
     ]
 
 
-def _handle(state: State, keys: Sequence[str]) -> tuple[State, bool, Session | None]:
-    """The new state, whether the list is done, and the session chosen."""
+def _handle(state: State, keys: Sequence[str]) -> tuple[State, str | None]:
+    """The new state, and which of enter, h and q was pressed, if any. The keys
+    after that one are dropped."""
     for key in keys:
         if key == "ctrl-c":
             raise KeyboardInterrupt
         if key in ("q", "escape"):
-            return state, True, None
-        if key == "enter":
-            return state, True, state.rows[state.selected].session
+            return state, "q"
+        if key in ("enter", "h"):
+            return state, key
         state = on_key(state, key)
-    return state, False, None
+    return state, None
 
 
-def pick_session(state: State, tty: Terminal, *, look: Look) -> Session | None:
-    """The session chosen, or None to quit. Ctrl-C raises KeyboardInterrupt."""
+def pick_session(
+    state: State, tty: Terminal, offer: Callable[[Session], Choice], *, look: Look
+) -> Session | HandOff | None:
+    """The session to resume or to hand off, or None to quit.
+
+    offer gives the accounts to choose from after h. Ctrl-C raises
+    KeyboardInterrupt.
+    """
     try:
         with tty.opened():
             while not tty.ended:
@@ -146,9 +166,17 @@ def pick_session(state: State, tty: Terminal, *, look: Look) -> Session | None:
                 # The last column stays empty, as writing there can wrap.
                 width = max(1, width - 1)
                 tty.draw(render(state, width, height, now=time.time(), look=look))
-                state, done, chosen = _handle(state, tty.keys(REDRAW_EVERY))
-                if done:
-                    return chosen
+                state, key = _handle(state, tty.keys(REDRAW_EVERY))
+                session = state.rows[state.selected].session
+                if key == "q":
+                    return None
+                if key == "enter":
+                    return session
+                if key == "h":
+                    choice = offer(session)
+                    tty.discard_input()  # typed before the choice was shown
+                    if name := choose(choice, tty, look=look):
+                        return HandOff(session, name)
     except TerminalGone:
         pass
     return None
