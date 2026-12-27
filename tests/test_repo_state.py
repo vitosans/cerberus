@@ -556,7 +556,11 @@ def test_looking_at_the_entries_ends_in_time(repo, monkeypatch):
         time.sleep(0.2)
         return real(path)
 
+    def unexpected(*_, **__):
+        pytest.fail("git was run after the time was up")
+
     monkeypatch.setattr(repo_place.os, "scandir", slow)
+    monkeypatch.setattr(repo_state_module, "_run_git", unexpected)
     assert repo_state(repo, 0.3) == Unreadable("git did not answer in time")
 
 
