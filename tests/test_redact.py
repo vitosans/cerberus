@@ -3,6 +3,7 @@ import time
 
 import pytest
 
+from cerberus import secret_patterns
 from cerberus.redact import ADDRESS, HIDDEN, cut, read_length, redact, shorten
 
 # Invented, and put together here so that no scanner takes them for real ones.
@@ -182,6 +183,60 @@ def test_values_in_context(text, expected):
     assert redact(text) == (expected, 1)
 
 
+BODY = "MIIE" + RANDOM * 2
+BEGIN, END = "-----BEGIN RSA PRIVATE KEY-----", "-----END RSA PRIVATE KEY-----"
+WRAPPINGS = [
+    *("\n", "\r\n", "\\n", "\\\\\\\\n", '",\n  "', "' +\n '", "\\u000a", "\\\\u000D"),
+    *("%0A", "%0d%0a", "<br>", "<br />\n", "&#10;", " ", "", "\n> ", "\n     2\t"),
+]
+
+
+@pytest.mark.parametrize("wrapping", WRAPPINGS)
+def test_a_wrapped_private_key(wrapping):
+    whole = wrapping.join([BEGIN, BODY, BODY, END])
+    unfinished = wrapping.join([BEGIN, BODY, BODY])
+
+    assert redact(f"a {whole} b") == (f"a {HIDDEN} b", 1)
+    assert redact(f"a {unfinished}") == (f"a {HIDDEN}", 1)
+
+
+@pytest.mark.parametrize(
+    "text", [f"{BEGIN}::odd::{BODY}{END}", f"{BEGIN}\nProc-Type: 4,ENCRYPTED\n\n{BODY}"]
+)
+def test_a_private_key_after_something_else(text):
+    assert redact(text) == (HIDDEN, 1)
+
+
+def test_talk_of_a_key_before_a_key_stays():
+    text = f"A {BEGIN} line starts it:\n"
+
+    assert redact(f"{text}{BEGIN}\n{BODY}\n{END}") == (text + HIDDEN, 1)
+
+
+@pytest.mark.parametrize(
+    ("before", "value"),
+    [
+        *(
+            ("password=", value)
+            for value in (
+                "hunt(er2x",
+                "abc[def9",
+                "hunt(er)2x",
+                "hunt[er]2x",
+                "ab(cd]ef",
+            )
+        ),
+        *(("password = ", value) for value in ("hunt(er2x", "a.b(c)d", "a(b[c)")),
+        *(("PASSWORD=", value) for value in ("abc[def9", "abc(def)", "abc[def]")),
+        *(("export DB_TOKEN_2=", value) for value in ("abc(def)", "string;")),
+        *(("--password ", value) for value in ("abc(def)", "abc[def]", "string")),
+        ("Authorization: ", "abc(def"),
+    ],
+)
+def test_a_value_that_only_looks_like_code(before, value):
+    assert redact(before + value) == (before + HIDDEN, 1)
+
+
 @pytest.mark.parametrize(
     "text",
     [
@@ -259,6 +314,11 @@ def test_assigned_names(name, form):
         "token = secrets.token_hex(16)",
         "password = os.environ['API_KEY']",
         "password = request.form['password']",
+        "password = get(a, b[0], c()); token = Token::new(x), 1",
+        "f(password=read(path), token=tokens[i])",
+        "PASSWORD = os.environ['API_KEY']",
+        f"{BEGIN}\nis how such a file starts",
+        f"Look for '{BEGIN}', and then stop.",
         "password: string; secret: boolean, token: object",
         "sk-toggleable__content-label-arrow",
         "Basic AuthenticationMiddleware token RefreshTokenProvider",
@@ -454,18 +514,66 @@ HOSTILE = [
     "password=a.",
     "password=\\",
 ]
+HOSTILE += [
+    "token|=|a(b|",
+    "token|=|a((",
+    "token|=|a([b",
+    "token|=|a[(b)",
+    "password=a(b)",
+]
+HOSTILE += [
+    BEGIN + after for after in ("\n", "\\\\n", "MII", "|1\t", "-", "\n-----END|")
+]
 HOSTILE = [unit.strip().replace("|", " ") for unit in HOSTILE if unit.strip()]
 
 
-@pytest.mark.parametrize("unit", [*HOSTILE, f"{AWS_ID},", f"{AWS_SECRET},"])
-def test_time_grows_linearly(unit):
-    text = unit * (2_000_000 // len(unit))
+# For each pattern, text that is nearly a match again and again.
+WORST = {
+    secret_patterns.INVISIBLE: "\x1b[1",
+    secret_patterns.PRIVATE_KEY: "-----BEGIN PRIVATE KEY-----",
+    secret_patterns.ASSIGNED: "password",
+    secret_patterns.DOCKER_AUTH: '"auth":"a',
+    secret_patterns.OPTION: "--password",
+    secret_patterns.USER_OPTION: " -u a:",
+    secret_patterns.STATEMENT: "IDENTIFIED WITH a ",
+    secret_patterns.NETRC: "machine a login ",
+    secret_patterns.URL_PASSWORD: "://a:",
+    secret_patterns.AUTHORIZATION: 'Authorization:a="',
+    secret_patterns.COOKIE: 'Cookie: a="b ',
+    secret_patterns.SCHEME: "basic a ",
+    secret_patterns.URL_PARAMETER: "?a-",
+    secret_patterns.WEBHOOK: "hooks.slack.com/services/",
+    secret_patterns.AWS_SECRET: f"{AWS_SECRET},",
+    secret_patterns.JWT: "eyJa.",
+    secret_patterns.DISTINCT_TOKEN: "ghs_a.",
+    secret_patterns.TOKEN: "SG.a",
+    secret_patterns.EMAIL: "a@a.",
+}
 
+
+def _seconds(unit, size):
+    text = unit * (size // len(unit))
     start = time.perf_counter()
     redact(text + " token password secret Bearer eyJ @ :// PRIVATE KEY -u cookie")
-    cut(text, 1_999_000)
+    cut(text, len(text) - 1000)
+    return time.perf_counter() - start
 
-    assert time.perf_counter() - start < 15
+
+def test_every_pattern_has_a_worst_text():
+    patterns = {pattern for _, pattern, _ in secret_patterns.RULES}
+
+    assert patterns <= set(WORST)
+
+
+@pytest.mark.parametrize("unit", WORST.values())
+def test_two_megabytes_take_seconds(unit):
+    assert _seconds(unit, 2_000_000) < 15
+
+
+@pytest.mark.parametrize("unit", [*HOSTILE, f"{AWS_ID},"])
+def test_hostile_text_takes_no_time(unit):
+    """Smaller, but growth with the square of the size would still take far longer."""
+    assert _seconds(unit, 50_000) < 2
 
 
 def test_cut_leaves_short_text_whole():
@@ -543,22 +651,42 @@ PARTS = {
 SHRINKING = "password=" + "x" * 500 + " "
 
 
+def _places(limit, length, filler):
+    """Where a secret starts, and what follows it.
+
+    Every place in which it crosses the final limit, and, if the end of what is
+    read can be kept at all, that end and the start of what is dropped there.
+    Around those and in between, only some.
+    """
+    most = read_length(limit)
+    crossed = (limit,) if filler != SHRINKING else (limit, most - 2000, most)
+    every = {n for at in crossed for n in range(at - length - 3, at + 3)}
+    near = {
+        n
+        for at in (limit, most - 2000, most)
+        for n in range(max(1, at - 300), at + 300, 41)
+    }
+    some = set(range(1, most + 300, 503))
+    for offset in sorted(every | near | some):
+        # Longer than what is read only where that matters.
+        yield offset, " end" * 100 if offset < limit + 3 else "\nend" * 1500
+    for offset in range(1, most, 997):
+        yield offset, " end"
+
+
 @pytest.mark.parametrize("kind", SECRETS)
 @pytest.mark.parametrize("filler", ["ab ", "ab cd\n", "令", 'x="y" ', SHRINKING])
-@pytest.mark.parametrize("limit", [300, 1500])
+@pytest.mark.parametrize("limit", [300, 1100])
 def test_no_part_of_a_secret_is_left_at_a_cut(kind, filler, limit):
     secret, parts = SECRETS[kind], PARTS[kind]
-    points = {limit, read_length(limit), read_length(limit) - 2000}
-    offsets = {n for at in points for n in range(at - len(secret) - 3, at + 3)}
-    for offset in offsets:
+    for offset, after in _places(limit, len(secret), filler):
         before = (filler * (offset // len(filler) + 1))[: offset - 1]
-        for after in (" end", "\nend" * 2000):
-            text = f"{before} {secret}{after}"
-            for one_line in (False, True):
-                found = shorten(text, limit, one_line=one_line)
+        text = f"{before} {secret}{after}"
+        for one_line in (False, True):
+            found = shorten(text, limit, one_line=one_line)
 
-                assert len(found.text) <= limit
-                assert not any(part in found.text for part in parts), offset
+            assert len(found.text) <= limit
+            assert not any(part in found.text for part in parts), offset
 
 
 def test_shorten_tells_what_it_did():

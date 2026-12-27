@@ -28,11 +28,21 @@ _QUOTE = r"\\{0,3}[\"'`]"  # with backslashes in JSON within JSON
 _BACKSLASH = rf"\\(?!\\{{0,2}}[nrt\"'`]){_NEW}"
 _GAP = r"[ \t]{0,20}+"
 
+_KEY_LABEL = r"[A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?"
+# What can stand between the lines of a key: quotes, breaks as JSON, URLs and
+# HTML write them, and what numbers or quotes a line.
+_KEY_WRAPPING = (
+    r"(?:[\s\"'`,+>|#*]|\\++(?:[nrt]|u000[adAD])?|%0[adAD]|<br ?/?>|&#1[03];"
+    r"|\d{1,6}(?:[\t:]|\u2192))*+"
+)
+_KEY_TEXT = r"(?:MII|[A-Za-z0-9+/]{16}|Proc-Type:|DEK-Info:|Version:|Comment:)"
 PRIVATE_KEY = re.compile(
-    r"-----BEGIN ([A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?)-----"
-    # Then a key, and not only talk of one.
-    r"(?=[ \t]{0,9}(?:[\r\n]|\\{1,3}[nr]|[A-Za-z0-9+/]{40}))"
-    r".*?(?:-----END \1-----|\Z)",
+    rf"-----BEGIN {_KEY_LABEL}-----(?:"
+    # To its end, if that comes before another start.
+    rf"[^-]*+(?:-(?!----(?:BEGIN |END {_KEY_LABEL}-----))[^-]*+)*+"
+    rf"-----END {_KEY_LABEL}-----"
+    # Without an end only if a key follows, and not just talk of one.
+    rf"|(?={_KEY_WRAPPING}{_KEY_TEXT}).*)",
     re.DOTALL,
 )
 
@@ -51,16 +61,20 @@ _TYPES = (
     r"|final|list|dict)"
 )
 _NOT_A_TYPE = rf"(?!{_TYPES}(?:[;,)\]}}?|=\s]|\Z))"
-# A call or a subscript. With several digits it is more likely a secret.
+# A whole call or subscript, with at most one more level of brackets in it.
+_INNER = r"(?>[^()\[\]\n]|\([^()\[\]\n]{0,200}+\)|\[[^()\[\]\n]{0,200}+\]){0,200}+"
 _CODE = (
-    r"(?!(?:[a-z_.:]{0,100}+\d){4})[a-z_][\w.:]{0,100}+[(\[](?!redacted\]|address\])"
+    rf"[a-z_][\w.:]{{0,100}}+(?:\({_INNER}\)|\[(?!redacted\]|address\]){_INNER}\])"
+    r"(?=[\s;,)]|\Z)"
 )
 # A type of any name, before a value that is hidden already.
 _TYPE_BEFORE_HIDDEN = rf"[a-z_][\w.]{{0,60}}+{_GAP}={_GAP}{_QUOTE}\[redacted\]"
 _NOT_CODE = rf"{_NOT_A_TYPE}(?!{_CODE}|{_TYPE_BEFORE_HIDDEN})"
+# Not looked for after NAME=, as in a shell or a file of settings.
+_NOT_CODE_UNLESS_SETTING = rf"(?:(?-i:(?<=[A-Z0-9_]=))|{_NOT_CODE})"
 # A quote within a word does not end it.
 _BARE = (
-    rf"{_NEW}{_NOT_CODE}()"
+    rf"{_NEW}()"
     rf"(?:[^\s\"'`\\]|{_BACKSLASH}|(?<=\w)[\"'`](?=\w)){{6,}}+"
 )
 
@@ -97,7 +111,7 @@ ASSIGNED = re.compile(
     rf"(?>=>|:=|[!=]?==?|[?+]=|::?|{_VALUE_KEY}){_AFTER_OPERATOR}"
     rf"(?:{_quoted(6)}|\[(?=\s{{0,20}}{_QUOTE})()[^\]]{{6,}}+)"
     # A path or a comparison looks the same as an assignment without quotes.
-    rf"|(?>=>|:=|[?+]?=(?!=)|:(?!:)|{_VALUE_KEY}){_AFTER_OPERATOR}{_BARE})",
+    rf"|(?>=>|:=|[?+]?=(?!=)|:(?!:)|{_VALUE_KEY}){_AFTER_OPERATOR}{_NOT_CODE_UNLESS_SETTING}{_BARE})",
     re.IGNORECASE,
 )
 DOCKER_AUTH = re.compile(
