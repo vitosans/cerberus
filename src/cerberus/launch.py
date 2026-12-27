@@ -251,6 +251,11 @@ def _review(
     return _Review(current, pin, tuple(lines), crossing, refused)
 
 
+def _pinned_to(pin: _Pin | None) -> tuple[Path, str] | None:
+    """What a pin says itself, whoever is signed in to its account."""
+    return pin and (pin.folder, pin.name)
+
+
 def _is_unchanged(
     review: _Review,
     folder: Path,
@@ -273,7 +278,9 @@ def _is_unchanged(
     now = _look(account, folder, store, {}, quiet=True)
     if now != (review.account, review.pin):
         when = "since the review" if handoff else "while the question was open"
-        _report(f"Refused: the login changed {when}.")
+        same_pin = _pinned_to(now[1]) == _pinned_to(review.pin)
+        what = "the login" if same_pin else "the folder's pin"
+        _report(f"Refused: {what} changed {when}.")
         return False
     if handoff and not handoff.is_content_current():
         _report(stale)

@@ -377,6 +377,77 @@ def test_keys_typed_before_the_question_do_not_answer_it(
     assert_nothing_started(home, store)
 
 
+# At a terminal that cannot be drawn on
+
+ASKS = "A key, then Enter: "
+
+
+@pytest.fixture
+def plain(session, codex, hand_off):
+    """What is typed is sent only once it is asked for."""
+
+    def plain(*answers, **options):
+        running = hand_off("codex-home", TERM="dumb", **options)
+        for number, answer in enumerate(answers, 1):
+            running.until(
+                lambda screen, n=number: screen.everything.count(ASKS.strip()) == n
+            )
+            running.type(answer)
+        return running
+
+    return plain
+
+
+def assert_no_codes(running):
+    assert b"\x1b" not in running.output
+    running.assert_restored()
+
+
+def test_a_dumb_terminal_is_asked_on_a_line(plain, home, store):
+    running = plain("g\n")
+    text = running.until("[N]o")
+    assert f"{KEYS}\n{ASKS}g\n" in text and "Hand this off?" in text
+    running.type("y\n")
+    assert running.ends() == 0
+    assert MARKER.match(sent(home, "codex")[-1])
+    assert_no_codes(running)
+
+
+@pytest.mark.parametrize("answer", ["q\n", " Q \n", "\x04"])
+def test_a_dumb_terminal_can_be_left(plain, home, store, answer):
+    running = plain(answer)
+    assert running.ends() == 1
+    assert running.screen.text.endswith("Not started.")
+    assert_nothing_started(home, store)
+    assert_no_codes(running)
+
+
+def test_ctrl_c_at_a_dumb_terminal_ends_it(plain, home, store):
+    running = plain("\x03")
+    assert running.ends() == 130
+    assert_nothing_started(home, store)
+
+
+def test_what_is_no_key_is_asked_again_at_a_dumb_terminal(plain, home, store):
+    running = plain("\n", "x\n", "go\n", "v\n", "q\n", lines=200)
+    assert running.ends() == 1
+    text = running.screen.everything
+    # The screen is shown again only after v.
+    assert text.count(KEYS) == 2 and "You are taking over" in text
+    assert_nothing_started(home, store)
+    assert_no_codes(running)
+
+
+def test_an_edit_at_a_dumb_terminal(plain, home, store):
+    script = editor(home, "open(path, 'w').write('Mine')")
+    running = plain("e\n", "g\n", EDITOR=script)
+    running.until("[N]o")
+    running.type("y\n")
+    assert running.ends() == 0
+    assert sent(home, "codex")[-1].endswith("\n\nMine")
+    assert_no_codes(running)
+
+
 def viewed(running):
     running.until(KEYS)
     running.type("v")
@@ -1036,6 +1107,22 @@ def test_a_source_relabelled_during_the_pin_question_is_refused(
     )
     assert code == 1
     assert_changed(running, home, store)
+
+
+@pytest.mark.parametrize("change", ["another account", "no account"])
+def test_a_pin_that_changed_during_the_pin_question_is_named(
+    pinned, personal, folder, home, store, hand_off, change
+):
+    def changed():
+        store.unpin(folder)
+        if change == "another account":
+            store.pin(folder, personal.name)
+
+    running = hand_off("codex-home", "--from", "claude-home")
+    assert answered(running, "Start anyway?", changed) == 1
+    line = running.screen.text.splitlines()[-1]
+    assert "the folder's pin changed since the review" in line and "login" not in line
+    assert_nothing_started(home, store)
 
 
 def test_a_destination_relabelled_during_the_pin_question_is_refused(

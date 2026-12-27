@@ -33,6 +33,7 @@ from cerberus.launch import Handoff
 from cerberus.marks import Look, look_for, tool_mark
 from cerberus.models import Account, Label
 from cerberus.output import clean, one_line, safe_print, say
+from cerberus.picker_command import can_draw
 from cerberus.session_list import session_age, title_text
 from cerberus.store import Store, StoreError
 from cerberus.terminal import Terminal, TerminalGone
@@ -40,6 +41,7 @@ from cerberus.terminal import Terminal, TerminalGone
 _KEYS = "[v]iew  [e]dit  {}[g]o  [q]uit"
 # What b does, by the kind of brief that is shown, if there is another.
 _OTHER = {"written": "[b]asic  ", "basic": "[b]ack to written  "}
+_ASK_FOR_KEY = "A key, then Enter: "  # where keys cannot be read one by one
 _WAIT = 60.0  # seconds at a time for a key
 _NO_EDITOR = "No usable editor is set. To set one: export EDITOR=nano"
 _TOO_LONG = "The brief is too long to start a tool with. Edit it to make it shorter."
@@ -115,6 +117,8 @@ def _key(terminal: Terminal, screen: str, usable: str) -> str:
 
     Ctrl-C raises KeyboardInterrupt. What was typed before it is shown is dropped.
     """
+    if not can_draw():
+        return _key_on_a_line(terminal, screen, usable)
     try:
         with terminal.opened():
             _show(screen)  # not before, or a key could be dropped that answers it
@@ -129,6 +133,25 @@ def _key(terminal: Terminal, screen: str, usable: str) -> str:
     except TerminalGone:
         pass
     return "q"
+
+
+def _key_on_a_line(terminal: Terminal, screen: str, usable: str) -> str:
+    """The same for a terminal that takes no codes, such as TERM=dumb. The end of
+    the input is q."""
+    _show(screen)
+    while True:
+        terminal.discard_input()
+        print(_ASK_FOR_KEY, end="", flush=True)
+        try:
+            line = sys.stdin.readline()
+        except (OSError, UnicodeDecodeError):
+            line = ""
+        if not line:
+            _show("")
+            return "q"
+        key = line.strip().lower()
+        if key in tuple(usable):
+            return key
 
 
 # The user's own programs
