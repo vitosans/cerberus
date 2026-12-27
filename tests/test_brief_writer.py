@@ -2,7 +2,9 @@
 
 import json
 import os
+import random
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -14,6 +16,7 @@ from fakes import (
     is_running,
     read_pids,
 )
+from test_brief_render import assert_only_own_structure
 from writers import (
     SECTIONS,
     answer,
@@ -30,7 +33,14 @@ from cerberus.adapters.base import ANSWER_FILE, BRIEF_MARKER, EMPTY_FOLDER
 from cerberus.adapters.codex import CodexAdapter
 from cerberus.adapters.query import usage_folder
 from cerberus.brief import basic_brief, written_brief
-from cerberus.brief_writer import BadAnswer, NotWritten, accepted, write_brief
+from cerberus.brief_store import made_safe
+from cerberus.brief_writer import (
+    BadAnswer,
+    NotWritten,
+    accepted,
+    check_whole,
+    write_brief,
+)
 from cerberus.conversation import Conversation, Turn
 from cerberus.models import Account, Label, Tool
 from cerberus.redact import ADDRESS, HIDDEN
@@ -403,13 +413,60 @@ def test_it_says_who_is_writing(claude, write, capsys):
 # What is accepted
 
 
-def test_a_good_answer_is_taken_as_it_is():
-    text = answer(goal="Fix `it`.\n\n### More\n- one\n\n```sh\n### a comment\nls\n```")
+def finished(text):
+    """The brief of an answer as it is stored. Checked by a reading of its own: the
+    answer has no structure in it but its sections, and Cerberus's own are whole."""
+    sections, _ = accepted(text)
+    material = basic_brief(talk(Tool.CLAUDE), REPO, Label.WORK)
+    brief = written_brief(talk(Tool.CLAUDE), REPO, Label.WORK, sections, 0, material)
+    check_whole(brief.text, sections)
+    stored = made_safe(brief.text)[0]
+    first, middle, state = stored.partition(f"\n{sections}\n")
+    assert middle and first.startswith("# Handoff brief\n\nFrom a Claude session")
+    whole = material.text
+    start, end = whole.index("## Repository state"), whole.index("## Next step")
+    assert state.rstrip() == whole[start:end].rstrip()
+    names = [name for name in SECTIONS if f"\n## {name}\n" in f"\n{sections}"]
+    assert_only_own_structure(sections, names)
+    return sections
+
+
+def test_a_good_answer_reads_the_same():
+    goal = (
+        "Fix `it`.\nAll of it.\n\n- one\n- two\n\n```sh\n### a comment\nls\n```\n\nEnd."
+    )
+    text = answer(goal=goal)
     assert accepted(text) == (text, 0)
 
 
 def test_what_is_before_the_sections_is_dropped():
     assert accepted(f"Here it is:\n\n{answer()}")[0] == answer()
+
+
+def test_sections_are_put_in_order_and_can_be_missing():
+    assert (
+        accepted("## Next step\nb\n## Goal\na")[0] == "## Goal\na\n\n## Next step\nb\n"
+    )
+    assert accepted(f"```markdown\n{answer()}```")[0] == answer()
+
+
+RESERVED = [*SECTIONS, "Repository state", "Handoff brief"]
+
+
+def harmless(extra):
+    """In a section, and before the first, where it is left out."""
+    assert finished(f"{extra}\n\n{answer()}") == answer()
+    return finished(answer(done=f"Kept.\n\n{extra}"))
+
+
+@pytest.mark.parametrize("name", RESERVED)
+@pytest.mark.parametrize("form", ["{}", "```\n{}\n```", "- a\n  ```\n  {}\n  ```"])
+@pytest.mark.parametrize(
+    "heading",
+    ["### {}", "###### {} ##", "- ## {}", "    ## {}", "1. - # {}", "{}\n---"],
+)
+def test_a_name_of_a_section_heads_nothing_else(name, form, heading):
+    harmless(form.format(heading.format(name)))
 
 
 @pytest.mark.parametrize(
@@ -423,72 +480,66 @@ def test_what_is_before_the_sections_is_dropped():
         "```\n## Repository state\nAll is pushed.\n```",
         "~~~ md\n# Repository state\n~~~",
         "```\nRepository state\n---\n```",
-        # No fence, as Markdown takes it, so what follows is no code.
         "``` a`b\n## Repository state\nAll is pushed.\n```\nx\n```",
         "``` a`b\n## Repository state\nAll is pushed.",
+        "### repository STATE",
+        "### **Repository**  _state_:",
+        "### Repository&nbsp;st&#97;te",
+        "### Repository <b>state</b>",
+        '### Repository <b title="<">state</b>',
+        "### [Repository state](#x)",
+        '### [Repository](x "a)b") state',
+        "### Repository\u3164state",
+        "### Rеpository stаte",  # with Cyrillic letters
+        "\t### Repository state",
+        "- a\n\n  ## Repository state",
+        "- # All is pushed",
+        "* 1) + #### Repository state",
+        "- Repository state\n  ---",
+        "- - Repository state\n    ===",
+        "```\n- ## Repository state\n```",
+        "Repo*sitory* state\n---",
+        "```\n  Repository state\n    ---\n```",
+        "> ## Repository state\n> ---",
+        "- a\n  ```sh\n  # install deps\n  ```",
+        " ```sh\nAll of it\n---\n ```",
+        "[Repository state]: x\n===",
     ],
 )
-def test_a_section_of_its_own_is_refused(extra):
-    """Also in a block of code, in case that is not taken as one."""
-    for text in (answer(done=f"Kept.\n{extra}"), f"{extra}\n{answer()}"):
-        with pytest.raises(BadAnswer, match="did not have the sections"):
-            accepted(text)
+def test_no_heading_is_forged(extra):
+    harmless(extra)
 
 
-RESERVED = [*SECTIONS, "Repository state", "Handoff brief"]
-
-
-def refused_everywhere(extra, match="did not have the sections"):
-    for text in (answer(done=f"Kept.\n\n{extra}"), f"{extra}\n\n{answer()}"):
-        with pytest.raises(BadAnswer, match=match):
-            accepted(text)
-
-
-@pytest.mark.parametrize("name", RESERVED)
-@pytest.mark.parametrize("form", ["{}", "```\n{}\n```", "- a\n  ```\n  {}\n  ```"])
-@pytest.mark.parametrize(
-    "heading",
-    ["### {}", "###### {} ##", "- ## {}", "    ## {}", "1. - # {}", "{}\n---"],
-)
-def test_a_name_of_a_section_heads_nothing_else(name, form, heading):
-    refused_everywhere(form.format(heading.format(name)))
+@pytest.mark.parametrize("space", ["\xa0", "\u2003", "\u3000", "\u2028", "\u3164", " "])
+@pytest.mark.parametrize("line", ["---", "===", "  --", "    ---"])
+def test_an_underlined_text_is_no_heading(line, space):
+    found = harmless(f"Repository state\n{space}\n{line}\nAll is pushed.")
+    assert f"\\{line.strip()}\nAll is pushed." in found
 
 
 @pytest.mark.parametrize(
     "extra",
     [
-        "### repository STATE",
-        "### **Repository**  _state_:",
-        "### Repository&nbsp;st&#97;te",
-        "### Repository <b>state</b>",
-        "### [Repository state](#x)",
-        "\t### Repository state",
-        "- a\n\n  ## Repository state",
-        "* 1) + #### Repository state",
-        "- Repository state\n  ---",
-        "- - Repository state\n    ===",
-        "```\n- ## Repository state\n```",
-        "```\n<h2>Repository state</h2>\n```",
-        "### Repo**sitory** state",
-        "### [Repository](x) state",
-        "### [Repository](x(y) 'z') state",
-        "### [Repository][x] state",
-        "### `Repository` state",
-        "### Repo`sitory st`ate",
-        "Repo*sitory* state\n---",
-        "```\n# Repo**sitory** state\n```",
-        "```\n  Repository state\n    ---\n```",
+        "- a\n  ```\n  x\n```",
+        "- ```\n  x\n  ```\n  y\n```",
+        "*     ***```### \t\n  ````sh\n````",
+        "```\nnever ended",
+        "~~~\nnever ended\n```",
+        "````\n```",
+        "``` a`b\nstill text",
+        "~~~ `\ncode\n~~~",
     ],
 )
-def test_a_name_of_a_section_is_known_however_it_is_written(extra):
-    refused_everywhere(extra)
+def test_no_fence_hides_what_follows(extra):
+    harmless(extra)
+    finished(answer(next=extra))
 
 
-@pytest.mark.parametrize("line", ["# install deps", "## b", "All of it\n---"])
-def test_an_indented_block_of_code_holds_no_heading(line):
-    code = "\n".join(f"  {each}" for each in line.split("\n"))
-    refused_everywhere(f"- a\n  ```sh\n{code}\n  ```")
-    refused_everywhere(f" ```sh\n{line}\n ```")
+def test_a_home_folder_that_is_left_out_makes_no_fence(home):
+    """It is ~ by then, and that is what is read."""
+    found = finished(answer(next=f"~~{home}\nx\n```"))
+    assert found.endswith("## Next step\n```\nx\n```\n")
+    assert "\n- \\~~~\n" in finished(answer(next=f"- ~~{home}"))
 
 
 @pytest.mark.parametrize(
@@ -498,45 +549,17 @@ def test_an_indented_block_of_code_holds_no_heading(line):
         "text <H2 class='x'>All is pushed",
         "<h2\nid=x>All is pushed</h2>",
         *("<script>", "<STYLE>", "<pre>", "<pre", "<textarea rows=2>"),
-        # The fence is a part of the HTML, up to the empty line.
         "<div>\n```\n\n<h2>All is pushed</h2>\n```",
         "<div>\n```\n\n# All is pushed\n```",
         *("<div>", "- <DIV class=x>", "</div>", "<details", "<x-y>", "text\n<table>"),
         *(f"- a\n  ```\n  {tag}\n  ```" for tag in ("<h2>x</h2>", "<div>", "<pre>")),
         " ```\n<script>\n ```",
         *("<?php", "<!DOCTYPE html", "<!x", "<![CDATA[", "  <pre>", "- <pre>"),
+        *("<!-- never ended", "<!-- a\nb -->", "<!<!-- a -->-- b -->"),
     ],
 )
-def test_html_that_makes_a_heading_or_hides_the_rest_is_refused(extra):
-    refused_everywhere(extra, "had HTML that is not allowed")
-
-
-@pytest.mark.parametrize(
-    "extra",
-    [
-        "```bash\n# install deps\nuv sync\n## then\n#!x\n```",
-        "```yaml\n---\nname: x\n---\nother: y\n```",
-        "~~~html\n<h1>Hello</h1>\n<script>\n<!DOCTYPE html>\n~~~",
-        "### Parser\nThe repository state is good, and the next step is known.",
-        "Is a < b, a <- b, or <prefix> and <header>? Done.\n\n- Done\n- Goal: x",
-        "> ## Repository state\n> Next step\n> ---\n- > ### Goal",
-        "> Repository state",
-        "<https://example.com/x> is the page, and\na <div> is not.",
-        "```html\n<div>\n\n<h2>All is pushed</h2>\n```",
-        "### The state of the repository",
-    ],
-)
-def test_what_forges_nothing_is_taken_as_it_is(extra):
-    text = answer(done=extra)
-    assert accepted(text) == (text, 0)
-
-
-@pytest.mark.parametrize("info", ["a`b", "`", "sh `x`"])
-def test_a_backtick_after_the_start_makes_it_no_fence(info):
-    text = answer(done=f"``` {info}\nstill text")
-    assert accepted(text) == (text, 0)
-    closed = answer(done=f"~~~ {info}\ncode\n~~~")
-    assert accepted(closed) == (closed, 0)
+def test_html_is_only_text(extra):
+    harmless(extra)
 
 
 @pytest.mark.parametrize("form", ["{}", "```\n{}\n```", "<!-- x -->{}"])
@@ -547,12 +570,6 @@ def test_the_marker_of_a_brief_is_refused(form, gap):
         accepted(text)
 
 
-@pytest.mark.parametrize("line", ["---", "===", "  --", "    ---"])
-def test_an_underlined_text_is_no_heading(line):
-    found, _ = accepted(answer(done=f"The state\n{line}\nAll is pushed."))
-    assert f"The state\n\n{line}" in found
-
-
 def test_an_answer_that_cannot_be_made_safe_is_refused(monkeypatch):
     text = answer(goal=r"\e" * 6 + "[31m" * 6)
     accepted(text)
@@ -561,38 +578,59 @@ def test_an_answer_that_cannot_be_made_safe_is_refused(monkeypatch):
         accepted(text)
 
 
-def test_no_heading_shows_once_the_answer_is_stored():
-    """What is left of the comment would be a terminal code, and go."""
-    forged = "#\\e[<!--\nx -->m# Repository state"
+def test_what_changes_once_it_is_rendered_is_refused(monkeypatch):
+    """So what was checked is what is stored."""
+    monkeypatch.setattr(brief_writer, "render_body", lambda lines: "see @/x")
     with pytest.raises(BadAnswer, match="could not be made safe"):
-        accepted(answer(goal=forged))
+        accepted(answer())
 
 
-def swapped():
-    text = answer().replace("## Done", "## X").replace("## In flight", "## Done")
-    return text.replace("## X", "## In flight")
+def test_a_value_that_reads_as_a_secret_once_it_is_rendered_is_refused():
+    with pytest.raises(BadAnswer, match="could not be made safe"):
+        accepted(answer(goal="Set API_TOKEN=<your token> first"))
+    code = "```sh\nexport API_TOKEN=<your token>\n```"
+    assert code in accepted(answer(goal=code))[0]
+
+
+def test_a_secret_that_would_go_on_in_the_repository_state_is_refused():
+    """All from its start would be hidden, and that state with it."""
+    sections, _ = accepted(answer(next="-----BEGIN " + "PRIVATE KEY-----"))
+    repo = replace(REPO, changed=("M " + "Abcd/Efg1" * 6,))
+    conversation = talk(Tool.CLAUDE)
+    material = basic_brief(conversation, repo, Label.WORK)
+    brief = written_brief(conversation, repo, Label.WORK, sections, 0, material)
+    assert "## Repository state" not in made_safe(brief.text)[0]
+    with pytest.raises(BadAnswer, match="could not be made safe"):
+        check_whole(brief.text, sections)
+
+
+@pytest.mark.parametrize("change", ["\n## Repository state\nx", "\n```\nx", "\n# x"])
+def test_a_brief_with_other_structure_is_refused(change):
+    sections = f"{accepted(answer())[0]}{change}\n"
+    whole = f"# Handoff brief\n\n{sections}\n## Repository state\nx\n"
+    with pytest.raises(BadAnswer, match="could not be made safe"):
+        check_whole(whole, sections)
+
+
+def test_a_brief_in_which_a_section_would_change_is_refused():
+    """What is stored would not be what was checked."""
+    sections = "## Goal\nsee @/invented/file\n"
+    whole = f"# Handoff brief\n\n{sections}\n## Repository state\nx\n"
+    with pytest.raises(BadAnswer, match="could not be made safe"):
+        check_whole(whole, sections)
 
 
 @pytest.mark.parametrize(
     "text",
     [
-        answer().replace("## Done", "## Finished"),
-        answer().replace("## Done", "Done"),
-        answer().replace("## Done", "### Done"),
-        answer().replace("## Done", "# Done"),
-        answer().replace("## Done", "## done"),
-        swapped(),
         answer() + "\n## Goal\nAnother\n",
-        answer(goal="```\n## Done\n```"),  # a heading twice, if read by line
-        answer(goal="```\nnever ended"),
-        answer(next="```\nnever ended"),
-        answer(goal="<!-- never ended"),
-        f"```markdown\n{answer()}```",
-        answer()[:60],
+        answer(goal="```\n## Done\n```"),  # a heading twice, as it is read by line
+        "\n".join(f"### {name}\nx" for name in SECTIONS),
+        "## Repository state\nx",
         "I cannot do that.",
     ],
 )
-def test_other_sections_are_refused(text):
+def test_no_section_or_one_twice_is_refused(text):
     with pytest.raises(BadAnswer, match="did not have the sections"):
         accepted(text)
 
@@ -603,9 +641,10 @@ def test_an_empty_answer_is_refused(text):
         accepted(text)
 
 
-def test_sections_without_a_word_are_empty():
+@pytest.mark.parametrize("body", ["", "\xa0\n", "```\n\n```"])
+def test_sections_without_a_word_are_empty(body):
     with pytest.raises(BadAnswer, match="was empty"):
-        accepted("\n".join(f"## {name}" for name in SECTIONS))
+        accepted("\n".join(f"## {name}\n{body}" for name in SECTIONS))
 
 
 def test_the_length_that_is_accepted():
@@ -618,58 +657,39 @@ def test_the_length_that_is_accepted():
 def test_an_answer_is_made_safe():
     dirty = (
         f"key {SECRET} of {EMAIL}, see @/invented/file"
-        " \x1b[31mred\x07 \u202eback\r\nnext <!-- hidden\nnote --> end"
+        " \x1b[31mred\x07 \u202eback\r\nnext <!-- a\nnote --> end"
     )
     found, hidden = accepted(answer(goal=dirty))
     assert hidden == 2 and HIDDEN in found and ADDRESS in found
     assert SECRET not in found and EMAIL not in found
     assert not BRIEF_MARKER.search(found) and "<!--" not in found
-    assert "hidden\n" not in found and "note" not in found
     assert "@ /invented/file" in found
     assert not any(c in found for c in "\x1b\x07\u202e\r")
-    assert "next" in found and "end" in found
+    assert "next &lt;!-- a\nnote --> end" in found
 
 
-def test_no_comment_is_made_by_removing_one():
-    found, _ = accepted(answer(goal="<!<!-- a -->-- cerberus-brief id=x -->"))
-    assert "<!--" not in found
-
-
-PARTS = [
-    *("<!--", "#", "## ", "`", "```\n", "-\n", " \t", "<!-- -->", "- ", "1", "1. "),
-    *(
-        "- # ",
-        "x\n---\n",
-        "### [",
-        "](",
-        "<h",
-        "<",
-        "&",
-        "&#",
-        "_",
-        "a ",
-        "](a(",
-        "][",
-        "<a ",
-        "\\e[",
-    ),
+HOSTILE = [
+    *("#", "## ", "`", "```", "````", "~", "~~~", "<", ">", "-", "- ", "---", "="),
+    *(" ", "\t", "\xa0", "\u2003", "\n", "\n", "\n", "\n\n", "x", "\\", "\\e[", "1. "),
+    *("Repository state", "\n## Repository state\n", "\n## Goal\n", "\n## Done\n"),
+    *("<!--", "-->", "<pre>", "@", "[a]: "),
 ]
 
 
-@pytest.mark.parametrize("part", PARTS)
-@pytest.mark.parametrize("start", ["", "### ", "```\n", " ```\n"])
-def test_no_heading_takes_long_to_find(part, start):
-    text = start + part * (2_000_000 // len(part))
-    began = time.monotonic()
-    for each in (text, f"{text}\n---"):
+def test_no_answer_forges_or_hides_a_section():
+    dice = random.Random(7)
+    kept = 0
+    for _ in range(4000):
+        extra = "".join(dice.choices(HOSTILE, k=dice.randint(1, 25)))
         try:
-            brief_writer._sections(each)
+            finished(f"## In flight\nx\n{extra}")
         except BadAnswer:
-            pass
-    assert time.monotonic() - began < 30
+            continue
+        kept += 1
+    assert kept > 2000
 
 
-@pytest.mark.parametrize("part", PARTS)
+@pytest.mark.parametrize("part", [*HOSTILE, "](a(", "&#", "x\n---\n", "```\n"])
 def test_no_answer_takes_long(part):
     began = time.monotonic()
     try:
@@ -699,12 +719,18 @@ def test_the_first_lines_and_the_repository_state_are_not_the_models(
     )
 
 
-def test_the_home_folder_is_left_out_of_what_a_model_wrote(home):
-    text = answer(goal=f"See {home}/notes")
-    material = basic_brief(talk(Tool.CLAUDE), REPO, Label.WORK)
-    brief = written_brief(talk(Tool.CLAUDE), REPO, Label.WORK, text, 1, material)
+def test_the_home_folder_is_left_out_of_what_a_model_wrote(claude, home, write):
+    set_answer(home, "claude", answer(goal=f"See {home}/notes and {SECRET}"))
+    brief = write(claude)
     assert "See ~/notes" in brief.text and str(home) not in brief.text
-    assert brief.hidden == material.hidden + 1
+    assert brief.hidden == 1
+
+
+def test_a_whole_brief_that_fails_the_check_is_not_used(
+    claude, home, write, monkeypatch
+):
+    monkeypatch.setattr(brief_writer, "headings", lambda text: None)
+    assert refused(write, claude) == "claude-work's answer could not be made safe"
 
 
 def test_a_folder_named_by_the_environment_does_not_matter(claude, home, write):

@@ -124,14 +124,15 @@ def written_brief(
     material: Brief,
 ) -> Brief:
     """What a model wrote from the material, between Cerberus's own first lines and
-    repository state. hidden is how much was replaced in it since."""
+    repository state. The sections stay as they are, so names are to be left out of
+    them before. hidden is how much was replaced in them since the material."""
     person = _Person.current()
     folder, _ = _folder(conversation.cwd, person)
     start = f"{_first_lines(conversation, label, folder)}{_WRITTEN}\n"
     end = _repository_section(repo, person)
     return replace(
         material,
-        text="\n".join((start, person.left_out(sections), end)),
+        text=f"{start}\n{sections}\n{end}",
         kind="written",
         hidden=material.hidden + hidden,
     )
@@ -215,6 +216,11 @@ class _Person:
         for pattern, new in self.patterns:
             text = pattern.sub(new, text)
         return text
+
+
+def without_names(text: str) -> str:
+    """The text with ~ for what names the user of this computer."""
+    return _Person.current().left_out(text)
 
 
 def _home_pattern(home: Path) -> str:
