@@ -13,6 +13,7 @@ from datetime import UTC, datetime
 import pytest
 from fakes import (
     CODEX_LIMITS,
+    SLEEPS_WITH_A_CHILD,
     assert_stops,
     codex_server,
     codex_sign_in,
@@ -1070,3 +1071,48 @@ def test_table_never_exceeds_a_narrow_width(home, width):
     line = table([_row(home, "a" * 20)], {"a" * 20: usage}, 7200, width)
 
     assert _width(line) <= width
+
+
+def _print_and_wait(home, amount):
+    """A program that prints so much, and a child of it that stays."""
+    script = SLEEPS_WITH_A_CHILD.format(
+        part=str(home / "part"), pids=str(home / "pids")
+    )
+    script = script.replace("time.sleep(20)", f"print('x' * {amount}, flush=True)")
+    fake_tool(home, "talker", f"{script}\ntime.sleep(20)")
+
+
+def test_run_tool_stops_a_program_that_prints_too_much(home, path):
+    _print_and_wait(home, 5_000_000)
+    start = time.monotonic()
+
+    with pytest.raises(UsageError, match="printed too much"):
+        run_tool(("talker",), dict(os.environ), 10, most_output=1_000_000)
+
+    assert time.monotonic() - start < 3
+    assert_stops(*read_pids(home / "pids"))
+
+
+def test_run_tool_with_a_limit_still_times_out(home, path):
+    _print_and_wait(home, 5)
+
+    with pytest.raises(UsageError, match="timed out"):
+        run_tool(("talker",), dict(os.environ), 0.5, most_output=1_000_000)
+
+    assert_stops(*read_pids(home / "pids"))
+
+
+@pytest.mark.parametrize("limit", [None, 300_000])
+def test_run_tool_gives_all_that_is_within_the_limit(home, path, limit):
+    fake_tool(home, "talker", "print('x' * 299_999)")
+
+    output = run_tool(("talker",), dict(os.environ), 10, most_output=limit)
+
+    assert output == b"x" * 299_999 + b"\n"
+
+
+def test_run_tool_with_a_limit_reports_a_failure(home, path):
+    fake_tool(home, "talker", "sys.exit(3)")
+
+    with pytest.raises(UsageError, match="exited with status 3"):
+        run_tool(("talker",), dict(os.environ), 10, most_output=10)

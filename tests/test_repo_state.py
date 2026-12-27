@@ -1,15 +1,17 @@
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import time
+import tracemalloc
 from pathlib import Path
 
 import pytest
 from fakes import assert_stops, fake_tool, read_pids
 
 from cerberus.redact import ADDRESS, HIDDEN
-from cerberus.repo_state import RepoState, repo_state
+from cerberus.repo_state import RepoState, Unreadable, repo_state
 
 # Invented, and put together here so that no scanner takes it for a real one.
 SECRET = "ghp_" + "a1B2c3D4e5F6" * 3
@@ -239,7 +241,46 @@ def test_a_bare_repository_has_no_state(home):
 def test_no_git(repo, monkeypatch):
     monkeypatch.setenv("PATH", str(repo))
 
-    assert repo_state(repo) is None
+    assert repo_state(repo) == Unreadable("git is not installed")
+
+
+@pytest.mark.parametrize("folder", ["repo", "repo/sub"])
+def test_a_folder_that_git_refuses(repo, folder):
+    (repo / "sub").mkdir()
+    (repo / ".git" / "config").write_text("[broken")
+
+    assert repo_state(repo.parent / folder) == Unreadable("git refused the folder")
+
+
+def test_a_repository_that_git_cannot_read(repo):
+    commit(repo, "first")
+    (repo / ".git" / "index").write_text("broken")
+
+    state = repo_state(repo)
+
+    assert state == Unreadable("git could not read the repository")
+
+
+@pytest.mark.parametrize("where", ["home/private", "home"])
+def test_files_elsewhere_are_not_named(home, where):
+    """Not even those around the repository, which it could claim too."""
+    folder = home / "home" / "repo"
+    folder.mkdir(parents=True)
+    (home / "home" / "private").mkdir()
+    (home / where / "secret-plan").touch()
+    git(folder, "init")
+    git(folder, "config", "core.worktree", str(home / where))
+
+    assert repo_state(folder) == Unreadable("the repository's files are elsewhere")
+
+
+def test_a_linked_worktree_and_a_link_to_a_folder(home, repo):
+    commit(repo, "first")
+    git(repo, "worktree", "add", "-b", "side", home / "linked")
+    (home / "link").symlink_to(home / "linked")
+
+    assert repo_state(home / "linked").branch == "side"
+    assert repo_state(home / "link").branch == "side"
 
 
 def test_a_folder_that_no_longer_exists_as_the_current_one(home, monkeypatch):
@@ -270,29 +311,29 @@ def test_a_git_that_hangs_is_killed(home, repo, monkeypatch):
     monkeypatch.setenv("PATH", f"{home / 'bin'}:/usr/bin:/bin")
     start = time.monotonic()
 
-    assert repo_state(repo, timeout=0.5) is None
+    assert repo_state(repo, timeout=0.5) == Unreadable("git did not answer in time")
 
     assert time.monotonic() - start < 3
     assert_stops(*read_pids(home / "pids"))
 
 
 def test_the_time_is_for_all_commands_together(home, repo, monkeypatch):
-    fake_tool(home, "git", "import time; time.sleep(0.4)")
+    fake_tool(home, "git", f"import time; time.sleep(0.4); print({str(repo)!r})")
     monkeypatch.setenv("PATH", f"{home / 'bin'}:/usr/bin:/bin")
     start = time.monotonic()
 
-    assert repo_state(repo, timeout=0.6) is None
+    assert repo_state(repo, timeout=0.6) == Unreadable("git did not answer in time")
 
     assert time.monotonic() - start < 1
 
 
 def test_how_git_is_run(home, repo, monkeypatch):
-    fake_tool(home, "git", "sys.exit(0 if sys.stdin.read() == '' else 1)")
+    fake_tool(home, "git", f"sys.stdin.read() or print({str(repo)!r})")
     monkeypatch.setenv("PATH", f"{home / 'bin'}:/usr/bin:/bin")
     monkeypatch.setenv("GIT_DIR", "/invented")
     monkeypatch.setenv("GIT_TRACE", "/invented")
 
-    assert repo_state(repo) is None  # as it says nothing
+    assert isinstance(repo_state(repo), Unreadable)  # as it says too little
 
     record = json.loads((home / "git.json").read_text())
     args, env = record["args"], record["env"]
@@ -372,6 +413,72 @@ def test_a_repository_inside_cannot_make_git_run_anything(home, repo):
 
     assert repo_state(repo).changed == ()
     assert not mark.exists()
+
+
+def test_an_older_git_cannot_be_made_to_fetch(home, repo, monkeypatch):
+    """One that does not know the variable against fetching what is missing."""
+    (repo / "file").touch()
+    git(repo, "add", ".")
+    commit(repo, "first")
+    tree = subprocess.check_output(
+        ("git", "-C", repo, "rev-parse", "HEAD^{tree}"), text=True
+    ).strip()
+    (repo / ".git" / "objects" / tree[:2] / tree[2:]).unlink()
+    mark = home / "mark"
+    for name, value in {
+        "core.repositoryFormatVersion": "1",
+        "extensions.partialClone": "origin",
+        "remote.origin.promisor": "true",
+        "remote.origin.url": "ssh://host.invalid/x",
+        "core.sshCommand": _runs(repo, mark),
+    }.items():
+        git(repo, "config", name, value)
+    older = home / "bin" / "git"
+    older.parent.mkdir()
+    real = shlex.quote(shutil.which("git"))
+    older.write_text(f'#!/bin/sh\nunset GIT_NO_LAZY_FETCH\nexec {real} "$@"\n')
+    older.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{home / 'bin'}:/usr/bin:/bin")
+
+    assert isinstance(repo_state(repo), Unreadable)
+    assert not mark.exists()
+
+
+def test_a_huge_subject_is_not_held(home, repo):
+    message = home / "message"
+    message.write_text("word " * 4_000_000)
+    git(repo, "commit", "--allow-empty", "-F", message)
+    commit(repo, "short")
+
+    tracemalloc.start()
+    commits = repo_state(repo).commits
+    peak = tracemalloc.get_traced_memory()[1]
+    tracemalloc.stop()
+
+    assert [len(line) <= 128 for line in commits] == [True, True]
+    assert commits[0].endswith(" short")
+    assert commits[1].endswith("word…")
+    assert peak < 2_000_000
+
+
+def test_far_too_much_output_is_not_held(home, repo, monkeypatch):
+    script = f"print({str(repo)!r}, flush=True)\nwhile 'rev-parse' not in sys.argv: print('x' * 99999)"
+    fake_tool(home, "git", script)
+    monkeypatch.setenv("PATH", f"{home / 'bin'}:/usr/bin:/bin")
+    start = time.monotonic()
+
+    assert repo_state(repo) == Unreadable("git could not read the repository")
+
+    assert time.monotonic() - start < 3
+
+
+def test_short_names_of_commits(repo):
+    commit(repo, "first")
+    git(repo, "config", "core.abbrev", "40")
+
+    (line,) = repo_state(repo).commits
+
+    assert len(line.split()[0]) == 7
 
 
 def test_configuration_does_not_change_what_is_read(repo):

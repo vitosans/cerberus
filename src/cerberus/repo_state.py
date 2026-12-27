@@ -5,6 +5,7 @@ a program, and nothing that uses the network.
 """
 
 import os
+import shutil
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -13,13 +14,20 @@ from pathlib import Path
 
 from cerberus.adapters.query import UsageError, run_tool
 from cerberus.output import one_line
-from cerberus.redact import shorten
+from cerberus.redact import read_length, shorten
 
 _MAX_CHANGED = 25
 _MAX_COMMITS = 8
 _MAX_NAME = 200  # of a branch
 _MAX_PATH = 200
 _MAX_SUBJECT = 120
+_MAX_OUTPUT = 8 * 1024 * 1024  # bytes of one command
+
+_NOT_INSTALLED = "git is not installed"
+_TOO_SLOW = "git did not answer in time"
+_REFUSED = "git refused the folder"
+_ELSEWHERE = "the repository's files are elsewhere"
+_FAILED = "git could not read the repository"
 
 _READ_ONLY = (
     "--no-optional-locks",
@@ -32,8 +40,10 @@ _STATUS = (
     *("status", "--porcelain=v2", "--branch", "-z", "--no-renames"),
     *("--untracked-files=normal", "--ignore-submodules=dirty"),
 )
+# Git cuts a subject to more than is read of it, and fills up a shorter one.
 _LOG = (
-    *("log", f"-{_MAX_COMMITS}", "-z", "--format=%h%x09%s"),
+    *("log", f"-{_MAX_COMMITS}", "-z", "--abbrev=7"),
+    f"--format=%h%x09%<({read_length(_MAX_SUBJECT) + 100},trunc)%s",
     *("--no-show-signature", "--encoding=UTF-8"),
 )
 # Other GIT_ variables can point to another repository or write a trace.
@@ -64,15 +74,48 @@ class RepoState:
     commits: tuple[str, ...]  # "abc1234 subject", the last 8
 
 
-def repo_state(cwd: Path, timeout: float = 5.0) -> RepoState | None:
-    """None if cwd is in no git repository with files, git is missing or it does
-    not answer in time. Never raises."""
-    try:
-        git = partial(_run_git, os.path.abspath(cwd), time.monotonic() + timeout)
-        filters = _without_filters(git(_environment(), "config", "--list", "-z"))
-        return _read_state(partial(git, _environment() | filters))
-    except (UsageError, OSError, ValueError, LookupError, RuntimeError):
+@dataclass(frozen=True)
+class Unreadable:
+    """There may be a repository, but it could not be read."""
+
+    reason: str  # one of the fixed texts above
+
+
+def repo_state(cwd: Path, timeout: float = 5.0) -> RepoState | Unreadable | None:
+    """None if cwd is in no git repository with files. Never raises."""
+    if not os.path.isdir(cwd):
         return None
+    if shutil.which("git") is None:
+        return Unreadable(_NOT_INSTALLED)
+    deadline = time.monotonic() + timeout
+    try:
+        return _read(os.path.realpath(cwd), deadline)
+    except (UsageError, OSError, ValueError, LookupError, RuntimeError):
+        return Unreadable(_TOO_SLOW if time.monotonic() >= deadline else _FAILED)
+
+
+def _read(folder: str, deadline: float) -> RepoState | Unreadable | None:
+    git = partial(_run_git, folder, deadline)
+    root = _repository_folder(folder)
+    try:
+        found = git(_environment(), "rev-parse", "--show-toplevel")
+    except UsageError:
+        if time.monotonic() >= deadline:
+            raise
+        return Unreadable(_REFUSED) if root else None
+    # A setting can name any folder, whose files git would then list.
+    if root != os.path.realpath(os.fsdecode(found.removesuffix(b"\n"))):
+        return Unreadable(_ELSEWHERE)
+    filters = _without_filters(git(_environment(), "config", "--list", "-z"))
+    return _read_state(partial(git, _environment() | filters))
+
+
+def _repository_folder(folder: str) -> str | None:
+    """The nearest folder, from this one up, that holds a .git."""
+    for candidate in (Path(folder), *Path(folder).parents):
+        if os.path.lexists(candidate / ".git"):
+            return str(candidate)
+    return None
 
 
 def _environment() -> dict[str, str]:
@@ -84,7 +127,10 @@ def _environment() -> dict[str, str]:
     return kept | {
         "GIT_TERMINAL_PROMPT": "0",
         "GIT_PAGER": "cat",
-        "GIT_NO_LAZY_FETCH": "1",  # what a partial clone lacks stays missing
+        # What a partial clone lacks stays missing. A git before 2.44 does not
+        # know the first, but may then use no protocol to fetch it.
+        "GIT_NO_LAZY_FETCH": "1",
+        "GIT_ALLOW_PROTOCOL": "",
         "LC_ALL": "C",
     }
 
@@ -93,7 +139,7 @@ def _run_git(folder: str, deadline: float, env: dict[str, str], *args: str) -> b
     left = deadline - time.monotonic()
     if left <= 0:
         raise UsageError("timed out")
-    return run_tool(("git", *_READ_ONLY, "-C", folder, *args), env, left)
+    return run_tool(("git", *_READ_ONLY, "-C", folder, *args), env, left, _MAX_OUTPUT)
 
 
 def _without_filters(config: bytes) -> dict[str, str]:
@@ -158,7 +204,7 @@ def _change(entry: bytes) -> str:
 def _commits(log: bytes) -> tuple[str, ...]:
     commits = (entry.partition(b"\t") for entry in log.split(b"\0") if entry)
     return tuple(
-        f"{name.decode()} {_safe(subject, _MAX_SUBJECT)}".rstrip()
+        f"{name.decode()} {_safe(subject.rstrip(), _MAX_SUBJECT)}".rstrip()
         for name, _, subject in commits
     )
 

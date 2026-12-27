@@ -6,9 +6,11 @@ never passed on, as it could hold anything.
 
 import math
 import os
+import selectors
 import signal
 import subprocess
 import threading
+import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from datetime import datetime
@@ -16,6 +18,7 @@ from pathlib import Path
 
 USAGE_TIMEOUT = 30.0
 _DRAIN_WAIT = 1.0
+_CHUNK = 65536
 
 
 class UsageError(Exception):
@@ -177,12 +180,46 @@ def started(
             process.__exit__(None, None, None)
 
 
-def run_tool(argv: Sequence[str], env: Mapping[str, str], timeout: float) -> bytes:
-    """What the program printed, if it exited with 0 in time."""
+def _read_at_most(process: subprocess.Popen, most: int, timeout: float) -> bytes:
+    """What the program printed by the time it ended.
+
+    Raises TimeoutExpired if that takes too long, UsageError if it is too much.
+    """
+    deadline = time.monotonic() + timeout
+    output = bytearray()
+    with selectors.DefaultSelector() as selector:
+        selector.register(process.stdout, selectors.EVENT_READ)
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0 or not selector.select(left):
+                raise subprocess.TimeoutExpired(process.args, timeout)
+            chunk = os.read(process.stdout.fileno(), _CHUNK)
+            if not chunk:
+                break
+            output += chunk
+            if len(output) > most:
+                raise UsageError(f"{process.args[0]} printed too much")
+    process.wait(max(0, deadline - time.monotonic()))
+    return bytes(output)
+
+
+def run_tool(
+    argv: Sequence[str],
+    env: Mapping[str, str],
+    timeout: float,
+    most_output: int | None = None,
+) -> bytes:
+    """What the program printed, if it exited with 0 in time.
+
+    It is killed once it has printed more than most_output bytes, if given.
+    """
     pipes = {"stdin": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
     with started(argv, env, **pipes) as process:
         try:
-            output, _ = process.communicate(timeout=timeout)
+            if most_output is None:
+                output, _ = process.communicate(timeout=timeout)
+            else:
+                output = _read_at_most(process, most_output, timeout)
         except subprocess.TimeoutExpired:
             _kill_group(process)
             raise UsageError("timed out") from None
