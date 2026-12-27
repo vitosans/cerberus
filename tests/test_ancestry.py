@@ -124,6 +124,18 @@ def test_a_brief_marker_in_a_parent_counts(index, personal):
     assert label(index, personal) is Label.WORK
 
 
+def test_a_personal_marker_that_was_not_issued_makes_a_parent_unknown(index, personal):
+    marker = "<!-- cerberus-brief id=b1 label=personal -->"
+    put(personal, "child", "acct-p", parents=["parent"])
+    write_records(
+        personal.home / "projects" / PROJECT / "parent.jsonl",
+        {"type": "user", "message": {"content": marker}},
+        {"type": "session-owner", "accountUuid": "acct-p"},
+    )
+
+    assert label(index, personal) is Label.UNKNOWN
+
+
 def test_a_work_grandparent_counts(index, personal):
     put(personal, "child", "acct-p", parents=["parent"])
     put(personal, "parent", "acct-p", parents=["grandparent"])

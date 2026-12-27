@@ -86,6 +86,7 @@ def test_reads_a_session(adapter, account):
     assert session.updated == SECONDS
     assert session.size == path.stat().st_size
     assert (session.owners, session.marker) == ((), None)
+    assert session.marker_id is None
 
 
 @pytest.mark.parametrize("title", [None, "", "  ", 5, b"\xff"])
@@ -116,6 +117,14 @@ def test_empty_title_falls_back_to_the_session_id(adapter, account):
     path = agy_transcript(account.home, "a1", WORK)
 
     assert adapter.read_session(path).title == "a1"
+
+
+def test_a_marker_gives_the_id_of_its_brief(adapter, account):
+    path = agy_transcript(account.home, "a1", WORK)
+
+    session = adapter.read_session(path)
+
+    assert (session.marker, session.marker_id) == (Label.WORK, "b1")
 
 
 @pytest.mark.parametrize(

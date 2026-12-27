@@ -157,7 +157,7 @@ def test_brief_marker_is_typed_text(adapter, codex, kinds):
     message = codex_user(f"{PERSONAL}\nGo on", kinds=kinds)
     session = adapter.read_session(_session(codex, "s", codex_meta(), message))
 
-    assert session.marker is Label.PERSONAL
+    assert (session.marker, session.marker_id) == (Label.PERSONAL, "b2")
     assert session.title == "Go on"
 
 

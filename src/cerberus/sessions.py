@@ -6,7 +6,7 @@ import math
 import os
 import time
 from collections.abc import Collection, Iterable, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -24,7 +24,7 @@ from cerberus.past_use import PastUse, labels_in
 from cerberus.policy import content_label
 from cerberus.store import Store, StoreError, write_private
 
-_CACHE_VERSION = 5
+_CACHE_VERSION = 6
 _MOST_LOOKED_AT = 25  # files, by try_newest
 
 
@@ -63,6 +63,7 @@ def _entry_to_json(entry: _Entry) -> dict:
             "size": session.size,
             "owners": list(session.owners),
             "marker": session.marker and session.marker.value,
+            "marker_id": session.marker_id,
             "parents": list(session.parents),
         },
     }
@@ -94,6 +95,7 @@ def _valid_session(raw: dict) -> bool:
         and _is_int(raw["size"])
         and _are_texts(raw["owners"])
         and _are_texts(raw["parents"])
+        and isinstance(raw["marker_id"], str | None)
     )
 
 
@@ -111,6 +113,7 @@ def _session_from_json(path: str, raw: dict) -> Session:
         owners=tuple(raw["owners"]),
         marker=None if raw["marker"] is None else Label(raw["marker"]),
         parents=tuple(raw["parents"]),
+        marker_id=raw["marker_id"],
     )
 
 
@@ -415,6 +418,23 @@ class SessionIndex:
         past = bool(self._uses_for(session.id))
         return (Label.UNKNOWN,) if past and not session.owners else ()
 
+    def _marker_evidence(self, session: Session) -> tuple[Label, ...]:
+        """The label recorded for the brief that the session was started from.
+
+        Anyone can write a marker, so one that Cerberus did not issue, or of
+        which that cannot be told, never counts as personal.
+        """
+        if session.marker is None:
+            return ()
+        recorded = None
+        if session.marker_id is not None:
+            # Doctor reports a record that cannot be read.
+            with suppress(StoreError):
+                recorded = self._store.issued_label(session.marker_id)
+        if recorded is not None:
+            return (recorded,)
+        return (Label.WORK if session.marker is Label.WORK else Label.UNKNOWN,)
+
     def _transcript_evidence(self, session: Session) -> tuple[Label, ...]:
         """What the file itself says: its owners and its marker."""
         owners = tuple(
@@ -422,7 +442,7 @@ class SessionIndex:
             self._store.identity_label(session.tool, owner) if owner else Label.UNKNOWN
             for owner in session.owners
         )
-        return (*owners, session.marker) if session.marker else owners
+        return (*owners, *self._marker_evidence(session))
 
     def _claude_evidence(self, session: Session) -> tuple[Label, ...]:
         histories = self._history_labels(session.id)

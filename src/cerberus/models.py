@@ -37,8 +37,9 @@ class Session:
     updated: float
     size: int
     owners: tuple[str, ...] = ()
-    marker: Label | None = None
+    marker: Label | None = None  # as written in it, which proves nothing
     parents: tuple[str, ...] = ()  # sessions its content came from. Claude only
+    marker_id: str | None = None  # of the brief, if its markers name just one
 
 
 @dataclass(frozen=True)

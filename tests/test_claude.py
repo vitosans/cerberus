@@ -350,7 +350,7 @@ def test_injected_block_does_not_hide_the_prompt(adapter, tmp_path):
 def test_marked_message_is_a_user_message(adapter):
     session = adapter.read_session(DATA / "marked.jsonl")
 
-    assert session.marker is Label.WORK
+    assert (session.marker, session.marker_id) == (Label.WORK, "b1")
     assert session.title == "Continue the refactor of the store"
 
 

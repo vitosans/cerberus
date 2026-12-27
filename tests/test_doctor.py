@@ -348,10 +348,11 @@ def test_the_state_folder_is_not_left_behind(healthy):
     assert not healthy.state.exists()
 
 
-def test_other_damaged_records_are_a_failure(healthy):
-    (healthy.state / "pins.json").write_text("{")
+@pytest.mark.parametrize("name", ["pins.json", "briefs.json"])
+def test_other_damaged_records_are_a_failure(healthy, name):
+    (healthy.state / name).write_text("{")
     found = check(healthy, "records", "Cerberus")
-    assert found.status == "fail" and "pins.json" in found.detail
+    assert found.status == "fail" and name in found.detail
 
 
 # Tools and logins

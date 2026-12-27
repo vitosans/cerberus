@@ -28,8 +28,10 @@ from cerberus import store as store_module
 from cerberus.adapters import ADAPTERS, agy
 from cerberus.adapters.claude import ClaudeAdapter, project_dir_name
 from cerberus.adapters.codex import CodexAdapter
+from cerberus.brief import Brief
+from cerberus.brief_store import keep, prompt
 from cerberus.cli import main, resolve_account
-from cerberus.models import Account, Label, Tool, Usage, Window
+from cerberus.models import Account, Label, Session, Tool, Usage, Window
 from cerberus.store import StoreError
 
 WORK_ID = "aaaaaaaa-work-0000"
@@ -471,6 +473,43 @@ def test_continue_asks_about_a_session_started_from_a_work_session(
     assert main(["continue", personal.name]) == 0
     assert len(asked) == 1 and "work → personal" in asked[0]
     assert str(parent) in (store.state_folder / "sessions.json").read_text()
+
+
+def handed_over(store, label):
+    """The prompt of a session that was started from a brief."""
+    source = Session("source", Tool.CODEX, "/invented", None, "", 0, 0)
+    brief = Brief("# Handoff brief\n", "basic", 0, False)
+    return prompt(keep(store, brief, label, source), brief.text)
+
+
+def test_continue_asks_about_a_session_started_from_a_work_brief(
+    store, personal, folder, started, asked
+):
+    title = handed_over(store, Label.WORK)
+    forged = title.replace("label=work", "label=personal")
+    for number, text in enumerate((title, forged), 1):
+        claude_session(personal, folder, f"s{number}", HOME_ID, title=text)
+        assert main(["continue", personal.name]) == 0
+        assert len(asked) == number and "work → personal" in asked[-1]
+
+
+def test_continue_asks_about_a_session_with_a_forged_personal_marker(
+    work, personal, folder, started, asked
+):
+    title = f"<!-- cerberus-brief id={'0' * 16} label=personal -->\nGo on"
+    claude_session(personal, folder, "s1", WORK_ID, title=title)
+    assert main(["continue", personal.name]) == 0
+    assert len(asked) == 1 and "work → personal" in asked[0]
+
+
+def test_continue_does_not_ask_about_a_session_from_a_personal_brief(
+    store, personal, folder, started, asked
+):
+    title = handed_over(store, Label.PERSONAL)
+    claude_session(personal, folder, "s1", HOME_ID, title=title)
+    assert main(["continue", personal.name]) == 0
+    assert asked == []
+    assert started.argv == ["claude", "--resume", "s1"]
 
 
 def test_continue_labels_agy_sessions_by_the_account(store, folder, home, started):

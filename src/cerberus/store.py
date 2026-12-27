@@ -1,4 +1,4 @@
-"""Accounts, pins, identity labels, consents and the crossing log.
+"""Accounts, pins, identity labels, consents, issued briefs and the crossing log.
 
 Every change is made under one lock and written by atomic replace, so readers
 need no lock. A file that cannot be understood is reported and left alone.
@@ -17,11 +17,13 @@ from pathlib import Path
 
 from cerberus import past_use
 from cerberus.adapters.claude import History, prompt_history
-from cerberus.models import Account, Label, Tool
+from cerberus.models import Account, Label, Session, Tool
 from cerberus.past_use import PastUse
 
 _VERSION = 1
 _NAME = re.compile(r"[a-z0-9][a-z0-9-]*")
+_BRIEF_ID = re.compile("[0-9a-f]{16}")
+_BRIEF_KINDS = ("basic", "written")
 
 
 class StoreError(Exception):
@@ -123,6 +125,26 @@ def _valid_consents(data: dict) -> bool:
     return isinstance(consents, list) and all(map(_is_consent, consents))
 
 
+def _is_issued_brief(brief_id: str, raw: object) -> bool:
+    """Whether they make an issued brief, both on disk and before saving."""
+    return (
+        _BRIEF_ID.fullmatch(brief_id) is not None
+        and isinstance(raw, dict)
+        and raw.get("label") in [label.value for label in Label]
+        and raw.get("kind") in _BRIEF_KINDS
+        and type(raw.get("made")) is int
+        and raw.get("tool") in [tool.value for tool in Tool]
+        and isinstance(raw.get("session"), str)
+    )
+
+
+def _valid_briefs(data: dict) -> bool:
+    briefs = data["briefs"]
+    return isinstance(briefs, dict) and all(
+        _is_issued_brief(brief_id, raw) for brief_id, raw in briefs.items()
+    )
+
+
 def _read(path: Path, defaults: dict, is_valid: Callable[[dict], bool]) -> dict:
     """Return the file's content, with defaults for missing keys."""
     try:
@@ -148,15 +170,18 @@ def _read(path: Path, defaults: dict, is_valid: Callable[[dict], bool]) -> dict:
 
 def write_private(path: Path, data: dict, *, compact: bool = False) -> None:
     """Replace the file in one step, readable only by its owner."""
+    style = {"separators": (",", ":")} if compact else {"indent": 2}
+    write_private_text(path, json.dumps(data, **style))
+
+
+def write_private_text(path: Path, text: str) -> None:
+    """Replace the file in one step, readable only by its owner."""
     temporary = None
     try:
         _private_folder(path.parent)
         handle, temporary = tempfile.mkstemp(dir=path.parent, suffix=".tmp")
         with os.fdopen(handle, "w", encoding="utf-8") as file:
-            if compact:
-                json.dump(data, file, separators=(",", ":"))
-            else:
-                json.dump(data, file, indent=2)
+            file.write(text)
             file.flush()
             os.fsync(file.fileno())
         os.replace(temporary, path)
@@ -243,6 +268,8 @@ class Store:
         self._cached_accounts: tuple[tuple, dict] | None = None
         self._cached_identities: tuple[tuple, dict] | None = None
         self._parsed_uses: tuple[tuple, list[PastUse]] | None = None
+        self._briefs_file = self._state / "briefs.json"
+        self._cached_briefs: tuple[tuple, dict] | None = None
         self._consents_file = self._state / "consents.json"
         self._crossings_file = self._state / "crossings.jsonl"
 
@@ -263,6 +290,7 @@ class Store:
             self._read_identities,
             self._read_past_uses,
             self._read_consents,
+            self._read_briefs,
         ):
             try:
                 read()
@@ -626,6 +654,49 @@ class Store:
                 return
             consents = [*data["consents"], key]
             write_private(self._consents_file, {**data, "consents": consents})
+
+    def _read_briefs(self) -> dict:
+        version = self._file_version(self._briefs_file)
+        if (
+            version is not None
+            and self._cached_briefs is not None
+            and self._cached_briefs[0] == version
+        ):
+            return self._cached_briefs[1]
+        try:
+            data = _read(self._briefs_file, {"briefs": {}}, _valid_briefs)
+        except StoreError as error:
+            raise StoreError(
+                f"{error}. It says whether the sessions started from briefs are work "
+                "or personal. Do not delete it: their labels depend on it. Correct "
+                "it, or put it back from a backup"
+            ) from error
+        self._cached_briefs = None if version is None else (version, data)
+        return data
+
+    def issued_label(self, brief_id: str) -> Label | None:
+        """The label that a brief was issued with. None if it never was."""
+        issued = self._read_briefs()["briefs"].get(brief_id)
+        return Label(issued["label"]) if issued else None
+
+    def record_brief(
+        self, brief_id: str, label: Label, kind: str, source: Session
+    ) -> None:
+        """For good, as the sessions started from it keep its marker."""
+        entry = {
+            "label": str(label),
+            "kind": kind,
+            "made": past_use.now_ms(),
+            "tool": str(source.tool),
+            "session": source.id,
+        }
+        if not _is_issued_brief(brief_id, entry):
+            raise StoreError(f"invalid brief {brief_id!r}: nothing is saved")
+        with self._locked():
+            data = self._read_briefs()
+            briefs = {**data["briefs"], brief_id: entry}
+            write_private(self._briefs_file, {**data, "briefs": briefs})
+            self._cached_briefs = None
 
     def log_crossing(self, **fields: str) -> None:
         now = datetime.now(UTC).isoformat(timespec="seconds")
