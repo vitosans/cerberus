@@ -159,13 +159,19 @@ def check_label(source: Account, found: Found, store: Store, cwd: Path) -> None:
         raise CommandError("The session's label changed meanwhile: try again")
 
 
-def is_current(route: Route, found: Found, store: Store, cwd: Path) -> bool:
-    """Whether the source and the session's label are still as they were."""
+def is_source_current(route: Route, store: Store) -> bool:
+    """Whether the source and its login are still as they were."""
     try:
         account = find_account(store, route.source.name)
-        logins = {login_key(account): read_login(account, quiet=True)}
-        if as_signed_in(account, store, logins) != route.source:
-            return False
+    except CommandError:
+        return False
+    logins = {login_key(account): read_login(account, quiet=True)}
+    return as_signed_in(account, store, logins) == route.source
+
+
+def is_content_current(route: Route, found: Found, store: Store, cwd: Path) -> bool:
+    """Whether the session's label is still as it was."""
+    try:
         check_label(route.source, found, store, cwd)
     except CommandError:
         return False
@@ -253,7 +259,10 @@ def make_drafts(
             repo,
             content,
             store,
-            lambda: is_current(route, found, store, cwd),
+            lambda: (
+                is_source_current(route, store)
+                and is_content_current(route, found, store, cwd)
+            ),
         )
         if not _fits_as_prompt(written, content):
             raise NotWritten("the written one is too long to start a tool with")

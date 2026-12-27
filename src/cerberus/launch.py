@@ -53,8 +53,9 @@ class Handoff:
     content: Label  # of the session that it was made from
     source: Account  # this and the destination as whoever was signed in then
     destination: Account
-    # Whether the source and the label of the content are still those above.
-    is_current: Callable[[], bool]
+    # Whether the source, and the label of the content, are still those above.
+    is_source_current: Callable[[], bool]
+    is_content_current: Callable[[], bool]
     agreed: bool = False  # whether a yes was given to the crossing
 
 
@@ -107,9 +108,12 @@ def read_login(account: Account, *, quiet: bool = False) -> str | None:
 def _read_logins(
     account: Account, pinned: Account | None, seen: Seen, *, quiet: bool = False
 ) -> Seen:
-    """Both accounts' logins, each read once and not at all if already seen."""
+    """Both accounts' logins, each read once and not at all if already seen.
+
+    The account's last, as another one can take long enough for it to change.
+    """
     found = dict(seen)
-    for each in filter(None, (account, pinned)):
+    for each in filter(None, (pinned, account)):
         if login_key(each) not in found:
             found[login_key(each)] = read_login(each, quiet=quiet)
     return found
@@ -247,6 +251,36 @@ def _review(
     return _Review(current, pin, tuple(lines), crossing, refused)
 
 
+def _is_unchanged(
+    review: _Review,
+    folder: Path,
+    store: Store,
+    account: Account,
+    handoff: Handoff | None,
+) -> bool:
+    """Whether all is still as it was reviewed, or else says what is not.
+
+    For a handoff the content's label is looked at last, after every login.
+    """
+    stale = "Refused: the session's label or its account changed: try again"
+    if handoff:
+        if not handoff.is_source_current():
+            _report(stale)
+            return False
+        if recorded := store.accounts().get(account.name):  # it can be relabelled
+            account = replace(account, label=recorded.label, identity=recorded.identity)
+    # A yes covers the logins it was asked about, and no others.
+    now = _look(account, folder, store, {}, quiet=True)
+    if now != (review.account, review.pin):
+        when = "since the review" if handoff else "while the question was open"
+        _report(f"Refused: the login changed {when}.")
+        return False
+    if handoff and not handoff.is_content_current():
+        _report(stale)
+        return False
+    return True
+
+
 def _approved(
     account: Account,
     folder: Path,
@@ -273,19 +307,14 @@ def _approved(
     if review.refused:
         _report("Refused: these labels may not be mixed.")
         return False
-    if review.lines:
-        if not ask([*review.lines, "Start anyway?"]):
-            _report("Not started.")
-            if resume and review.crossing is not None:
-                declined(review.account.label)
-            return False
-        # The yes covers the logins it was asked about, and no others.
-        now = _look(account, folder, store, {}, quiet=True)
-        if now != (review.account, review.pin):
-            _report("Refused: the login changed while the question was open.")
-            return False
-    if handoff and not handoff.is_current():
-        _report("Refused: the session's label or its account changed: try again")
+    if review.lines and not ask([*review.lines, "Start anyway?"]):
+        _report("Not started.")
+        if resume and review.crossing is not None:
+            declined(review.account.label)
+        return False
+    if (review.lines or handoff) and not _is_unchanged(
+        review, folder, store, account, handoff
+    ):
         return False
     if review.crossing is not None:
         _record_crossing(store, review.account, review.crossing, resume, handoff)
@@ -351,9 +380,10 @@ def start(
 
     A login in seen is not read again before the question, only after a yes.
     declined is called after a no to the session, with the account's label now.
-    With a handoff its brief is the first prompt. Then the logins are always read
-    again, must be those of its review, and a crossing that was agreed to there
-    is not asked about again. Last of all it must still be current.
+    With a handoff its brief is the first prompt. Then the logins must be those of
+    its review, and a crossing that was agreed to there is not asked about again.
+    After any question, or none, both logins are read again, the source's first,
+    and last of all the label of the content.
     Returns only if refused or the folder cannot be used (1), the program
     cannot be run (126) or it is missing (127). A stand-in exec_ that returns
     gives 0. Raises ValueError for a session of another tool, or with a handoff.

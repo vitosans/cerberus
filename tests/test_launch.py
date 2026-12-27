@@ -599,7 +599,8 @@ def brief(account, personal):
         Label.WORK,
         account,
         personal,
-        is_current=lambda: True,
+        is_source_current=lambda: True,
+        is_content_current=lambda: True,
         agreed=True,
     )
 
@@ -702,11 +703,12 @@ def test_only_the_pin_is_asked_about_after_the_crossing(
     assert code == 0 and len(ask.calls) == 1 and len(crossings(home)) == 1
 
 
+@pytest.mark.parametrize("which", ["is_source_current", "is_content_current"])
 @pytest.mark.parametrize("pinned", [False, True])
 def test_a_brief_that_is_no_longer_current_is_refused(
-    account, personal, store, folder, brief, home, capsys, pinned
+    account, personal, store, folder, brief, home, capsys, pinned, which
 ):
-    """Looked at last, after any question."""
+    """Looked at after any question."""
     if pinned:
         store.save_account(account)
         store.pin(folder, account.name)
@@ -717,13 +719,34 @@ def test_a_brief_that_is_no_longer_current_is_refused(
         return True
 
     looked = []
-    brief = replace(brief, is_current=lambda: looked.append(len(asked)))
+    brief = replace(brief, **{which: lambda: looked.append(len(asked))})
     exec_ = Exec()
     code = start(personal, [], folder, store, exec_=exec_, ask=ask, handoff=brief)
     assert code == 1 and exec_.calls == [] and crossings(home) == []
     assert looked == [int(pinned)]
     err = capsys.readouterr().err
     assert "try again" in err and err.count("\n") == 1
+
+
+@pytest.mark.parametrize("pinned", [False, True])
+def test_the_logins_are_read_last_but_for_the_content(
+    account, personal, store, folder, brief, adapter, pinned
+):
+    """The destination's after those that can take a while."""
+    if pinned:
+        store.save_account(account)
+        store.pin(folder, account.name)
+    looks = {
+        name: lambda name=name: adapter.reads.append(name) or True
+        for name in ("is_source_current", "is_content_current")
+    }
+    code, _, _ = run(
+        personal, store, folder, handoff=replace(brief, **looks), answer=True
+    )
+    assert code == 0
+    pin = [account.name] if pinned else []
+    last = ["is_source_current", *pin, personal.name, "is_content_current"]
+    assert adapter.reads[-len(last) :] == last
 
 
 def test_a_brief_is_no_yes_for_the_session(personal, store, folder, brief, session):

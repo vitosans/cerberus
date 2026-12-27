@@ -24,7 +24,8 @@ from cerberus.handoff import (
     crosses,
     find_route,
     find_session,
-    is_current,
+    is_content_current,
+    is_source_current,
     make_drafts,
     with_text,
 )
@@ -303,6 +304,7 @@ def review_handoff(
         content=found.content,
         source=route.source,
         destination=route.destination,
-        is_current=lambda: is_current(route, found, store, cwd),
+        is_source_current=lambda: is_source_current(route, store),
+        is_content_current=lambda: is_content_current(route, found, store, cwd),
         agreed=must_ask,
     )

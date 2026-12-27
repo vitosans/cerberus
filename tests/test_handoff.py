@@ -6,6 +6,7 @@ import re
 import subprocess
 import sys
 import time
+from dataclasses import replace
 
 import pytest
 from fakes import (
@@ -298,10 +299,31 @@ def test_arguments_go_before_the_prompt(session, codex, home, store, hand_off):
 
 
 def test_arguments_that_end_the_options_themselves(session, codex, home, hand_off):
-    assert go(hand_off("codex-home", "--", "a", "--", "b"), answer="y") == 0
+    assert go(hand_off("codex-home", "--", "--x", "--"), answer="y") == 0
     args = sent(home, "codex")
-    assert args[:3] == ["a", "--", "b"] and len(args) == 4
-    assert MARKER.match(args[3])
+    assert args[:2] == ["--x", "--"] and len(args) == 3
+    assert MARKER.match(args[2])
+
+
+@pytest.mark.parametrize(
+    ("extra", "args"),
+    [
+        ((), ("--x", "--", "do this")),
+        ((), ("--", "--x")),
+        ((), ("--", "")),
+        ((), ("--", "do this", "--")),
+        (("--y", "--"), ("do this",)),
+    ],
+)
+def test_the_brief_has_to_be_the_only_prompt(
+    session, codex, home, store, hand_off, extra, args
+):
+    store.save_account(replace(codex, extra_args=extra))
+    running = hand_off("codex-home", "--", *args)
+    assert running.ends() == 2
+    assert "only prompt" in running.screen.text.splitlines()[-1]
+    assert KEYS not in running.screen.everything and briefs(store) == []
+    assert_nothing_started(home, store)
 
 
 def test_nothing_of_the_session_reaches_the_destination_before_the_yes(
@@ -917,12 +939,71 @@ def test_a_source_relabelled_during_the_pin_question_is_refused(
     assert_changed(running, home, store)
 
 
+def test_a_destination_relabelled_during_the_pin_question_is_refused(
+    pinned, codex, home, store, hand_off
+):
+    running = hand_off("codex-home", "--from", "claude-home")
+    code = answered(
+        running,
+        "Start anyway?",
+        lambda: store.label_login(Tool.CODEX, codex.identity, Label.WORK),
+    )
+    assert code == 1
+    assert "changed since the review" in running.screen.text.splitlines()[-1]
+    assert_nothing_started(home, store)
+
+
 def test_a_session_that_went_during_the_pin_question_is_refused(
     pinned, home, store, hand_off
 ):
     running = hand_off("codex-home", "--from", "claude-home")
     assert answered(running, "Start anyway?", pinned.unlink) == 1
     assert_changed(running, home, store)
+
+
+def test_the_pin_is_not_asked_about_after_the_content_changed(
+    work, codex, folder, home, store, hand_off
+):
+    write(work, folder, "s-1", owner="id-nobody")
+    store.pin(folder, work.name)
+    running = hand_off("codex-home")
+    code = answered(
+        running,
+        "Hand this off?",
+        lambda: store.set_identity_label(Tool.CLAUDE, "id-nobody", Label.WORK),
+    )
+    assert code == 1
+    assert_changed(running, home, store)
+    assert "Start anyway?" not in running.screen.everything
+
+
+@pytest.mark.parametrize("is_pinned", [False, True])
+def test_a_destination_that_changes_while_the_source_is_read_is_refused(
+    codex, personal, work, folder, home, store, hand_off, is_pinned
+):
+    """Asking codex who is signed in takes a while."""
+    write(codex, folder, "c-1")
+    if is_pinned:
+        store.pin(folder, work.name)
+    login = json.dumps({"oauthAccount": {"accountUuid": work.identity}})
+    state = str(personal.home / ".claude.json")
+    script = (
+        f"open({state!r}, 'w').write({login!r})\n{codex_server(home)}    sys.exit()\n"
+    )
+    running = hand_off("claude-home", "--from", "codex-home")
+
+    def change():
+        fake_tool(home, "codex", script)
+
+    if is_pinned:
+        code = answered(running, "Start anyway?", change)
+    else:
+        running.until(KEYS)
+        change()
+        code = go(running)
+    assert code == 1
+    assert "changed since the review" in running.screen.text.splitlines()[-1]
+    assert_nothing_started(home, store)
 
 
 @pytest.fixture

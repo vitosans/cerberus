@@ -182,7 +182,20 @@ def _sessions(args: argparse.Namespace, store: Store) -> int:
     return _resume(find_account(store, account.name), args, cwd, store, wanted)
 
 
+def _check_only_prompt(account: Account, rest: Sequence[str]) -> None:
+    """Raises CommandError if the tool could take a word of the user's as a prompt:
+    after a -- it is not an option, and not the value of one."""
+    given = (*account.extra_args, *rest)
+    if "--" in given[:-1]:
+        raise CommandError(
+            f"The brief has to be the only prompt, so what {account.tool} is given "
+            "cannot have anything after a -- of its own.",
+            _WRONG_USAGE,
+        )
+
+
 def _handoff(args: argparse.Namespace, store: Store) -> int:
+    _check_only_prompt(find_account(store, args.account), args.rest)
     cwd = _here()
     agreed = review_handoff(
         args.account, args.source, args.session, store, cwd, only_basic=args.basic
