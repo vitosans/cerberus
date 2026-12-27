@@ -551,6 +551,36 @@ def test_ordinary_text_stays(text):
     assert redact(text) == (text, 0)
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        *("ENV VAULT_SECRET_ID {}", "set -gx VAULT_SECRET_ID {}", "vault_secret_id {}"),
+        *("define('SECRET_ID', '{}')", "npm config set vault_secret_id {}"),
+        *("ENV SECRET_KEY_ID {}", "aws configure set aws_secret_access_key_id '{}'"),
+        *("vault_secret_id '{}'", "ENV TOKEN_ID {}", "DB_PASS_ID={}"),
+    ],
+)
+def test_the_id_of_a_secret_is_one(text):
+    assert redact(text.format(RANDOM)) == (text.format(HIDDEN), 1)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        *("aws configure set aws_access_key_id {}", "ENV AWS_ACCESS_KEY_ID {}"),
+        *("set -gx SIGNING_KEY_ID {}", "define('ACCESS_KEY_ID', '{}')"),
+        "SSH_KEY_ID={}",
+    ],
+)
+def test_the_id_of_a_key_is_none(text):
+    assert redact(text.format(RANDOM)) == (text.format(RANDOM), 0)
+
+
+def test_talk_of_a_secret_id_stays():
+    text = "a secret_id parameter, and secret_id something-quite-long or secret_id 12"
+    assert redact(text) == (text, 0)
+
+
 def test_a_second_time_changes_nothing():
     pieces = [
         *TOKENS,
@@ -762,6 +792,7 @@ HOSTILE += [
     *("password\n13:", "password\na-1-", f"password\n{'1-' * 100}", "password a-"),
     *("password=import.meta.env.a", "password=import.meta.env.a ||", "--two-pass "),
     *("ENV TOKEN_FILE", "ENV TOKEN_FILE ", f"ENV TOKEN{'_FILE' * 8}a ", "&code=a-"),
+    *("ENV SECRET_ID ", "set -x secret_key_id", "secret_id ", "secret_id aaaaaaaa"),
 ]
 HOSTILE += [
     BEGIN + after for after in ("\n", "\\\\n", "MII", "|1\t", "-", "\n-----END|")
@@ -776,6 +807,7 @@ WORST = {
     secret_patterns.ASSIGNED: "password",
     secret_patterns.PUTTY_KEY: f"Private-Lines: 8 {'a' * 39} ",
     secret_patterns.NAMED_BEFORE: "set -x a_key",
+    secret_patterns.SECRET_ID: "secret_id aaaaaaaaaaaaaaaa ",
     secret_patterns.CURL_USER: "curl -su a ",
     secret_patterns.TELEGRAM: "/bot1234567:a",
     secret_patterns.DOCKER_AUTH: '"auth":"a',

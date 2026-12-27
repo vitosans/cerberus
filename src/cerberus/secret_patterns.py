@@ -122,10 +122,12 @@ _PLAIN_VALUE = (
 )
 # After _KEY or _PASS, what makes it a setting that is not the secret itself.
 _SETTING = (
-    r"LEN|SIZE|PREFIX|PATH|FILE|DIR|ID|NAME|TYPE|COUNT|URL|BITS|FORMAT"
+    r"LEN|SIZE|PREFIX|PATH|FILE|DIR|NAME|TYPE|COUNT|URL|BITS|FORMAT"
     r"|PATTERN|VAULT|THROUGH|RATE"
 )
-_NOT_A_SECRET = rf"(?!_(?:{_SETTING})(?:[^A-Z]|GTH|S\b|\Z))"
+# An ID is one only right after the name of a key: a secret's can be secret too.
+_KEY_ID = r"(?<=KEY)_ID"
+_NOT_A_SECRET = rf"(?!(?:_(?:{_SETTING})|{_KEY_ID})(?:[^A-Z]|GTH|S\b|\Z))"
 # "PASS:" before a plain word is the result of a test, as is any after dashes.
 _NOT_A_RESULT = (
     rf"(?<![\w-]PASS)(?<!--- PASS)(?!{_GAP}:{_GAP}[A-Za-z]{{1,60}}+[.,;)]?(?:\s|\Z))"
@@ -189,7 +191,9 @@ OPTION = re.compile(
     re.IGNORECASE,
 )
 # Any name that ends as that of a setting does.
-_NOT_A_SETTING = rf"(?![\w-]{{0,40}}?_(?:{_SETTING}|TTL)(?:GTH|S)?(?![\w-]))"
+_NOT_A_SETTING = (
+    rf"(?!(?:[\w-]{{0,40}}?_(?:{_SETTING}|TTL)(?:GTH|S)?|{_KEY_ID}S?)(?![\w-]))"
+)
 # A name with its value after a space or a comma: for aws, npm, fish, Docker, PHP.
 NAMED_BEFORE = re.compile(
     r"(?:\b(?:configure|config)[ \t]{1,9}set[ \t]{1,9}+(?:-[\w=-]{1,60}[ \t]{1,9}+){0,3}"
@@ -197,6 +201,12 @@ NAMED_BEFORE = re.compile(
     rf"|\bdefine\({_GAP}{_QUOTE}(?=[\w-]{{1,100}}{_QUOTE}{_GAP},{_GAP}{_QUOTE}))"
     rf"[^\s\"'`=,]{{0,100}}?{_NAME}{_NOT_A_SETTING}[\w-]{{0,40}}+"
     rf"(?:{_QUOTE}{_GAP},{_GAP}|[ \t]{{1,9}}+(?![=-]))(?:{_quoted(6)}|{_BARE})",
+    re.IGNORECASE,
+)
+# As Vault prints it, so only before what looks random.
+SECRET_ID = re.compile(
+    rf"secret_id[ \t]{{1,9}}+(?=(?:{_QUOTE})?[\w.~+=-]{{16}})(?=\S{{0,200}}\d)"
+    rf"(?:{_quoted(6)}|{_BARE})",
     re.IGNORECASE,
 )
 USER_OPTION = re.compile(
@@ -345,6 +355,7 @@ RULES = (
     (("curl",), CURL_USER, _keep_name),
     (("-u", "-user"), USER_OPTION, _keep_name),
     (("set", "env", "define"), NAMED_BEFORE, _keep_name),
+    (("secret_id",), SECRET_ID, _keep_name),
     (
         ("pass", "pwd", "secret", "credential", "key", "token", "_auth"),
         ASSIGNED,
