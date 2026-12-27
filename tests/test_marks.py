@@ -293,6 +293,18 @@ def test_picker_marks_never_widen_a_line_or_hide_the_tightest_limit(width):
     assert [bare(line).rstrip() for line in colored] == marked
 
 
+@pytest.mark.parametrize("width", range(20, 110))
+@pytest.mark.parametrize("error", [None, "timed out waiting"])
+def test_picker_marks_never_hide_an_accounts_only_number(width, error):
+    account = Account("codex-work", Tool.CODEX, Label.WORK, "/invented")
+    usage = Usage(credits=342.29, measured_at=time.time(), error=error)
+    state = State((Row(account, Label.WORK, usage, pinned=False, default=True),), 0)
+    now = time.time()
+    without = render(state, width, now=now)[2]
+    marked = render(state, width, now=now, look=PLAIN)[2]
+    assert ("342.29 credits" in without) <= ("342.29 credits" in marked)
+
+
 # cerberus sessions
 
 

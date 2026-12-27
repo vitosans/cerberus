@@ -68,9 +68,9 @@ def _color_of_terminal() -> Color:
     return Color.INDEXED
 
 
-def look_for(out: TextIO) -> Look:
-    """Neither marks nor colour where no person sees them."""
-    if not out.isatty():
+def look_for(out: TextIO | None) -> Look:
+    """Neither marks nor colour where no person sees them, or nothing is shown."""
+    if out is None or not out.isatty():
         return NO_LOOK
     return Look(_color_of_terminal(), _can_encode(out.encoding))
 

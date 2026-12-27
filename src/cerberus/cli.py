@@ -201,9 +201,9 @@ def _with_labels_now(accounts: dict[str, Account], store: Store) -> dict[str, Ac
     return {n: replace(a, label=label_now(a, store)) for n, a in accounts.items()}
 
 
-def shows_bars(out: TextIO, width: int) -> bool:
+def shows_bars(out: TextIO | None, width: int) -> bool:
     """Whether a person sees it there, with room and characters for bars."""
-    if not out.isatty() or width < LEAST_WIDTH:
+    if out is None or not out.isatty() or width < LEAST_WIDTH:
         return False
     try:
         (FULL + EMPTY + "·…").encode(out.encoding or "ascii")

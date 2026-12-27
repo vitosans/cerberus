@@ -26,7 +26,7 @@ _HELP = "↑↓ choose  ⏎ start  c continue  p pin  d default  q quit"
 POINTER, NO_POINTER = " ▸ ", "   "
 SELECTED = "\x1b[1;36m"
 _GAP = "  "
-_USED = "% used"  # in every line that shows a limit
+_NUMBERS = ("% used", " credits")  # one of them is in every line with a number
 _FEWEST_ROWS = 3  # to show before anything around them
 _MOST_AROUND = 5  # header, help, message and two empty lines
 # Columns that a row keeps beside its marker, or the marker is shortened, or
@@ -199,8 +199,10 @@ def _with_marks(
     if not marks or width <= MARK_COLUMN:
         return lines, has_bars, False
     less, less_bars = _row_lines(rows, now, width - MARK_COLUMN, allow_bars=allow_bars)
-    if any(_USED in a and _USED not in b for a, b in zip(lines, less, strict=True)):
-        return lines, has_bars, False
+    for number in _NUMBERS:
+        pairs = zip(lines, less, strict=True)
+        if any(number in before and number not in after for before, after in pairs):
+            return lines, has_bars, False
     marked = [
         mark_cell(row.account.tool) + line for row, line in zip(rows, less, strict=True)
     ]

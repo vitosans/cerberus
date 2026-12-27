@@ -701,3 +701,17 @@ def test_a_closed_output_is_one_line(mixed, folder, options):
     )
     assert done.returncode == 1
     assert done.stderr == "cannot list the sessions: standard output is closed\n"
+
+
+@pytest.mark.parametrize("command", ["account list", "doctor", "usage", "pin"])
+def test_other_commands_do_not_break_on_a_closed_output(mixed, folder, command):
+    code = "import sys; from cerberus.cli import main; sys.exit(main())"
+    done = subprocess.run(
+        ["/bin/sh", "-c", f'"$0" -c "$1" {command} >&-', sys.executable, code],
+        cwd=folder,
+        stdin=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=False,
+    )
+    assert "Traceback" not in done.stderr and "Error" not in done.stderr
