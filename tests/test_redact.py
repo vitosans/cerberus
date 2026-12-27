@@ -270,6 +270,11 @@ KUBERNETES = [
     "+- name: DB_PASSWORD\n+  value: {}",
     "-  - name: DB_PASSWORD\n-    value: {}",
     '+ "name": "DB_PASSWORD",\n+ "value": "{}"',
+    # As grep numbers lines
+    "12:  - name: DB_PASSWORD\n13:    value: {}",
+    "12:  - name: DB_PASSWORD\n13-    value: '{}'",
+    "a/b-1.yaml:12:- name: DB_PASSWORD\na/b-1.yaml:13:  value: {}",
+    "a/b-1.yaml:12:- name: DB_PASSWORD\na/b-1.yaml-13-  value: {}",
 ]
 
 
@@ -295,6 +300,7 @@ FORMS = [
     *("db_pass: {}", "signing_key={}", "encryption_key: {}", "encryptionKey: '{}'"),
     *('{{"pass": "{}"}}', "pass: '{}'", "ansible_become_pass: {}", "dbPass = '{}'"),
     *("DB_PASS_PROD={}", "ENC_KEY_V1={}", "PASS={}", "PGPASS={}", "PRIMARY_KEY={}"),
+    *("PASS: {}", "PGPASS: {}", "  PASS: '{}'", '{{"PASS": "{}"}}', "PASS : {} # x"),
     # The value after a space or a comma
     "aws configure set aws_secret_access_key {}",
     "aws configure set profile.x.aws_secret_access_key '{}' --profile x",
@@ -306,12 +312,19 @@ FORMS = [
     *("curl -ubob:{} https://x", "curl -sSu bob:{} https://x", "curl -U bob:{} x"),
     *("curl --proxy-user bob:{} x", "curl -s \\\n  -kubob:{} x", "tool -U bob:{} x"),
     "curl -sSu 'bob:{}' https://x",
+    *(
+        "curl.exe -ubob:{} https://x",
+        "curl.exe -sSu 'bob:{}' x",
+        "curl.exe -u bob:{} x",
+    ),
     # Beside code
     *('password = SecretStr("{}")', 'password: SecretStr = pydantic.SecretStr("{}")'),
     *('let token = String::from("{}");', 'password = os.getenv("X", "{}")'),
     *('secret = os.environ.get("X", "{}")', "const token = process.env.X || '{}';"),
     "password: process.env.DB_X ?? '{}',",
     "const token = process.env['X'] || '{}';",
+    "const token = import.meta.env.VITE_X || '{}';",
+    "password: import.meta.env['X'] ?? '{}',",
     # Quotes
     *('password = """{}"""', "password = '''{}'''", "PASSWORD=$'{}'"),
     "tool --password $'{}'",
@@ -323,6 +336,16 @@ FORMS = [
 @pytest.mark.parametrize("form", FORMS)
 def test_more_forms(form):
     assert redact(form.format("s3cr3tX9")) == (form.format(HIDDEN), 1)
+
+
+@pytest.mark.parametrize("name", ["key", "code"])
+@pytest.mark.parametrize(
+    "words", ["correct-horse-battery-staple", "documentation-page"]
+)
+def test_words_in_an_address_are_hidden_too(name, words):
+    text = f"https://x/?{name}={{}}&b=2"
+
+    assert redact(text.format(words)) == (text.format(HIDDEN), 1)
 
 
 @pytest.mark.parametrize("name", ["--password", "--db-token"])
@@ -485,7 +508,16 @@ def test_assigned_names(name, form):
         # Near what the newer patterns look for
         "Authorization: Bearer $TOKEN",
         "curl -H 'Authorization: token ${GITHUB_TOKEN}' https://x",
-        "https://x/?key=documentation-page",
+        "tool --two-pass encoding --first-pass results --second-pass results",
+        "tool --multi-pass analysis --single-pass output.o --no-pass somehost",
+        "ENV TOKEN_URL https://example.com/token",
+        "ENV API_KEY_FILE /run/secrets/key",
+        "ENV AWS_SECRET_ACCESS_KEY_FILE /run/secrets/key",
+        "npm config set token_ttl 3600000 and set -x TOKEN_LENGTH 1234567",
+        "define('SECRET_PATH', '/run/secrets')",
+        "token = import.meta.env.VITE_TOKEN;",
+        "12:- name: DB_HOST\n13:  value: example",
+        "    --- PASS: TestSomething/case_2 (0.00s)\nPASS: everything.",
         '<input name="password" placeholder="Enter it here">',
         "PRIMARY_KEY=customer CACHE_KEY: user-profile MAX_KEY = 1000000",
         "SORT_KEY='created' PARTITION_KEY=\"region\" FOREIGN_KEY=account_id",
@@ -724,6 +756,12 @@ HOSTILE += [
     ),
     *("/bot", "/bot1234567:", "/bot1234567:a", "?key=a-", "Authorization: Bearer $A"),
     *("dapi", "dapi0", "figd_", "rubygems_0", "ATATT3", "glsa_a"),
+]
+HOSTILE += [
+    *("curl.exe ", "curl.exe -", "curl.exe -ssssu ", "PASS: ", "PASS: a", "PGPASS:"),
+    *("password\n13:", "password\na-1-", f"password\n{'1-' * 100}", "password a-"),
+    *("password=import.meta.env.a", "password=import.meta.env.a ||", "--two-pass "),
+    *("ENV TOKEN_FILE", "ENV TOKEN_FILE ", f"ENV TOKEN{'_FILE' * 8}a ", "&code=a-"),
 ]
 HOSTILE += [
     BEGIN + after for after in ("\n", "\\\\n", "MII", "|1\t", "-", "\n-----END|")

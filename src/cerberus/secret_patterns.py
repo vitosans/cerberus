@@ -72,7 +72,10 @@ _TYPES = (
     r"|final|list|dict)"
 )
 _NOT_A_TYPE = rf"(?!{_TYPES}(?:[;,)\]}}?|=\s]|\Z))"
-_ENVIRONMENT = rf"process\.env(?:\.\w{{1,60}}+|\[{_QUOTE}\w{{1,60}}+{_QUOTE}\])"
+_ENVIRONMENT = (
+    r"(?:process|import\.meta)\.env"
+    rf"(?:\.\w{{1,60}}+|\[{_QUOTE}\w{{1,60}}+{_QUOTE}\])"
+)
 _INNER = r"(?>[^()\[\]\n]|\([^()\[\]\n]{0,200}+\)|\[[^()\[\]\n]{0,200}+\]){0,200}+"
 # A whole call or subscript, with at most one more level of brackets in it. Four
 # digits before the bracket make it random instead.
@@ -118,9 +121,14 @@ _PLAIN_VALUE = (
     r"(?:[A-Za-z][A-Za-z_-]{0,60}+|\d[\d_.]{0,30}+)(?=[\s\"'`,;)}\\]|\Z)"
 )
 # After _KEY or _PASS, what makes it a setting that is not the secret itself.
-_NOT_A_SECRET = (
-    r"(?!_(?:LEN|SIZE|PREFIX|PATH|FILE|DIR|ID|NAME|TYPE|COUNT|URL|BITS|FORMAT"
-    r"|PATTERN|VAULT|THROUGH|RATE)(?:[^A-Z]|GTH|S\b|\Z))"
+_SETTING = (
+    r"LEN|SIZE|PREFIX|PATH|FILE|DIR|ID|NAME|TYPE|COUNT|URL|BITS|FORMAT"
+    r"|PATTERN|VAULT|THROUGH|RATE"
+)
+_NOT_A_SECRET = rf"(?!_(?:{_SETTING})(?:[^A-Z]|GTH|S\b|\Z))"
+# "PASS:" before a plain word is the result of a test, as is any after dashes.
+_NOT_A_RESULT = (
+    rf"(?<![\w-]PASS)(?<!--- PASS)(?!{_GAP}:{_GAP}[A-Za-z]{{1,60}}+[.,;)]?(?:\s|\Z))"
 )
 # Looking first for the letters they start with doubles the speed. So a name that
 # depends on what is before it looks behind only after its own letters.
@@ -130,7 +138,8 @@ _NAME = (
     r"|(?:signing|encryption|decryption|master|hmac)[_-]?key"
     r"|_auth(?=[ \t]{0,20}=)|(?-i:_AUTH(?![A-Za-z0-9_])"
     rf"|_KEY(?![A-Za-z0-9]){_NOT_A_SECRET}(?!(?:{_PLAIN_KEY}){_PLAIN_VALUE})"
-    r"|(?:PASS(?<![A-Za-z]PASS)|PGPASS)(?=[ \t]{0,20}=)|Pass(?<=[a-z]Pass)(?![a-z])"
+    r"|(?:PASS(?<![A-Za-z]PASS)|PGPASS)(?=[ \t]{0,20}=)"
+    rf"|(?:PASS{_NOT_A_RESULT}|PGPASS)(?=(?:{_QUOTE})?{_GAP}:(?!:))|Pass(?<=[a-z]Pass)(?![a-z])"
     rf"|pass(?<![\w-]pass)(?=(?:{_QUOTE})?{_GAP}[:=]{_GAP}{_QUOTE}))"
     r"|_pass(?<!first_pass)(?<!second_pass)(?<!two_pass)(?<!render_pass)"
     rf"(?![a-z0-9]){_NOT_A_SECRET})"
@@ -139,9 +148,11 @@ _NAME = (
 _AFTER_NAME = (
     rf"[\w-]{{0,40}}+(?:{_QUOTE})?\]?\*{{0,2}}(?:[ \t]{_NEW}\[[^\]\n]{{0,40}}\])?{_GAP}"
 )
-# As in Kubernetes, also on one line or in a diff.
+# As grep starts a line: its number, with the file's name before it for several.
+_LINE_NUMBER = r"(?:[^\s:]{1,200}?[:-])?\d{1,6}+[:-]\s{0,40}+"
+# As in Kubernetes, also on one line, in a diff or as grep shows it.
 _VALUE_KEY = (
-    r"(?:,\s{0,40}+|\s{1,40}+|(?<=[ \t]))(?:[+-]\s{0,40}+)?"
+    rf"(?:,\s{{0,40}}+|\s{{1,40}}+|(?<=[ \t]))(?:{_LINE_NUMBER})?(?:[+-]\s{{0,40}}+)?"
     rf"(?:{_QUOTE})?value(?:{_QUOTE})?{_GAP}[:=]"
 )
 _AFTER_OPERATOR = rf"\*{{0,2}}+{_GAP}"
@@ -164,19 +175,27 @@ ASSIGNED = re.compile(
 DOCKER_AUTH = re.compile(
     rf"{_QUOTE}auth{_QUOTE}{_GAP}:{_GAP}{_QUOTE}()[A-Za-z0-9+/=]{{12,}}+"
 )
+# Options about passes over something, which no password follows.
+_NOT_A_PASS = "".join(
+    f"(?<!--{which}-pass)"
+    for which in ("two", "first", "second", "multi", "single", "no")
+)
 OPTION = re.compile(
     r"(?<![\w-])--[\w-]{0,30}?"
-    r"(?:passw(?:or)?d|(?<=-)pass|passphrase|token|(?:api|access|secret)[_-]?key"
+    rf"(?:passw(?:or)?d|(?<=-)pass{_NOT_A_PASS}|passphrase|token"
+    r"|(?:api|access|secret)[_-]?key"
     r"|secret)(?:[ \t]{1,20}+(?!-)|=)"
     rf"(?:{_quoted(6)}|{_BARE})",
     re.IGNORECASE,
 )
+# Any name that ends as that of a setting does.
+_NOT_A_SETTING = rf"(?![\w-]{{0,40}}?_(?:{_SETTING}|TTL)(?:GTH|S)?(?![\w-]))"
 # A name with its value after a space or a comma: for aws, npm, fish, Docker, PHP.
 NAMED_BEFORE = re.compile(
     r"(?:\b(?:configure|config)[ \t]{1,9}set[ \t]{1,9}+(?:-[\w=-]{1,60}[ \t]{1,9}+){0,3}"
     r"|\bset[ \t]{1,9}+(?:--?[a-z]{1,10}[ \t]{1,9}+){1,3}|(?-i:\bENV)[ \t]{1,9}+"
     rf"|\bdefine\({_GAP}{_QUOTE}(?=[\w-]{{1,100}}{_QUOTE}{_GAP},{_GAP}{_QUOTE}))"
-    rf"[^\s\"'`=,]{{0,100}}?{_NAME}[\w-]{{0,40}}+"
+    rf"[^\s\"'`=,]{{0,100}}?{_NAME}{_NOT_A_SETTING}[\w-]{{0,40}}+"
     rf"(?:{_QUOTE}{_GAP},{_GAP}|[ \t]{{1,9}}+(?![=-]))(?:{_quoted(6)}|{_BARE})",
     re.IGNORECASE,
 )
@@ -188,7 +207,7 @@ USER_OPTION = re.compile(
 )
 # For curl also right after the option, which can end several without a value.
 CURL_USER = re.compile(
-    r"(?<![\w:])curl(?=\s)(?:(?!curl\s)(?:[^\n]|(?<=\\)\n))*?"
+    r"(?<![\w:])curl(?:\.exe)?(?=\s)(?:(?!curl(?:\.exe)?\s)(?:[^\n]|(?<=\\)\n))*?"
     r"(?<=[\s\"'])-[a-zA-Z0-9#]{0,9}(?<![^\-0-9#aBfgGiIjJklLMnNOpqRsSvVZ])[uU]"
     r"[ \t]{0,9}+(?:"
     rf"(?P<quote>{_QUOTE})[^\s:\"'/\[]{{1,100}}:(){_NEW}(?:(?!(?P=quote))[^\n])++"
@@ -233,8 +252,6 @@ SCHEME = re.compile(
 URL_PASSWORD = re.compile(rf"://[^\s/:@\"'<>]*+:(){_NEW}[^\s/\"'<>]+(?=@)")
 URL_PARAMETER = re.compile(
     r"(?:[?&]|&amp;|\\u0026)(?:key|sig|code|[\w-]{0,40}signature)="
-    # Not words of a page's name.
-    r"(?!(?-i:[a-z]{1,30}+(?:-[a-z]{1,30}+){1,8}+)(?:[\s&\"'`<>#\\\[)]|\Z))"
     r"()[^\s&\"'`<>#\\\[]{12,}+",
     re.IGNORECASE,
 )

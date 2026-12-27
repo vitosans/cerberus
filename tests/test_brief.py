@@ -270,6 +270,24 @@ def test_files_do_not_name_the_user(path, shown):
 
 
 @pytest.mark.parametrize(
+    ("path", "shown"),
+    [
+        ("/home/somelogin/proj/a", "a"),
+        ("/home/somelogin/proj", "."),
+        ("/media/somelogin/proj/a", "~/proj/a"),
+        ("/media/somelogin/proj", "~/proj"),
+        ("/mnt/c/Users/somelogin/proj/a", "~/proj/a"),
+        ("/home/somelogin/proj/home/somelogin/a", "~/proj~/a"),
+        ("src/a", "src/a"),
+    ],
+)
+def test_only_files_in_the_folder_as_written_are_named_from_it(path, shown):
+    conversation = talk("goal", cwd="/home/somelogin/proj", calls=(touch(path),))
+
+    assert section(text_of(conversation), "Files touched") == f"- `{shown}`\n"
+
+
+@pytest.mark.parametrize(
     ("call", "line"),
     [
         (failure("make", ""), "- `make`"),

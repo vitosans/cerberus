@@ -323,23 +323,26 @@ def _files(conversation: Conversation, person: _Person) -> list[str]:
     """A line for each file, the most recent first."""
     # Redacted like the paths, or they would not start with it.
     cwd = redact(str(conversation.cwd))[0] if conversation.cwd else ""
-    folder = person.left_out(cwd).rstrip("/")
     lines = dict.fromkeys(
-        _file_line(person.left_out(path), folder)
+        _file_line(path, cwd.rstrip("/"), person)
         for call in reversed(conversation.calls)
         for path in call.paths
     )
     return list(lines)
 
 
-def _file_line(path: str, folder: str) -> str:
+def _file_line(path: str, cwd: str, person: _Person) -> str:
     """Names the file from the session's folder, if it is in there."""
-    whole = path if path.startswith(("/", "~")) else f"{folder}/{path}"
+    folder, shown = person.left_out(cwd), person.left_out(path)
+    whole = shown if shown.startswith(("/", "~")) else f"{folder}/{shown}"
     if _TOOL_FOLDER.match(whole):
         return f"- {_TOOL_FILE}"
-    if folder and path == folder:
+    if cwd and path == cwd:
         return f"- {_name('.')}"
-    return f"- {_name(path.removeprefix(f'{folder}/') if folder else path)}"
+    # As written, since folders that are not the same can all become ~.
+    if cwd and path.startswith(f"{cwd}/"):
+        shown = shown.removeprefix(f"{folder}/")
+    return f"- {_name(shown)}"
 
 
 def _failures(calls: tuple[Call, ...]) -> list[str]:
