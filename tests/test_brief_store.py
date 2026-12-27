@@ -2,6 +2,7 @@
 
 import json
 import os
+import random
 import re
 import stat
 import time
@@ -21,6 +22,7 @@ from cerberus.brief_store import (
     fits,
     issued,
     keep,
+    made_safe,
     prompt,
     replace_text,
 )
@@ -248,6 +250,32 @@ def test_no_marker_in_the_text_works(store, write, label, form, gap):
     assert issued(store, stored.id) is Label.WORK
 
 
+# A password that only shows as one once there is a space after the @.
+LATE = "see @-u bob:hunter2x for it"
+
+
+def test_what_a_mention_hid_is_hidden_and_counted(store):
+    stored, hidden = keep(store, brief(LATE), Label.WORK, SOURCE)
+
+    assert stored.text == f"see @ -u bob:{HIDDEN} for it" and hidden == 1
+    assert made_safe(stored.text) == (stored.text, 0)
+    assert prompt(stored, stored.text).endswith(f"\n\n{stored.path.read_text()}")
+
+
+def test_made_safe_a_second_time_changes_nothing():
+    pieces = [
+        *("@", "@@", "-u ", "--user ", "bob:hunter2x", " ", "\n", "\t", "'", '"', "`"),
+        *("(", "=", ":", "://", "/", "curl ", "password", "token ", "secret_id ", "a"),
+        *("\x1b", "[1m", "\x07", "\u200b", "\\", "e[1m", "<!--", " cerberus-brief "),
+        *(SECRET, EMAIL, HIDDEN, ADDRESS, "a1B2c3D4e5F6", "Cookie: ", " -b ", "\r\n"),
+    ]
+    dice = random.Random(5)
+    for _ in range(20_000):
+        text = "".join(dice.choices(pieces, k=dice.randint(1, 12)))
+        safe, _ = made_safe(text)
+        assert made_safe(safe) == (safe, 0), repr(text)
+
+
 # The record
 
 
@@ -415,6 +443,20 @@ def test_what_fits_is_counted_in_bytes():
 
 def test_what_cannot_be_an_argument_does_not_fit():
     assert not fits("a\ud800b")
+
+
+# The copy to edit
+
+
+def test_a_copy_that_cannot_be_written_leaves_no_folder(store, stored, monkeypatch):
+    def failing(*_):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(store_module.os, "replace", failing)
+    with pytest.raises(StoreError, match="disk full"):
+        edit_copy(store, stored)
+
+    assert list(stored.path.parent.iterdir()) == [stored.path]
 
 
 # Clearing

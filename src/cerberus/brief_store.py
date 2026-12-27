@@ -26,6 +26,7 @@ PROMPT_BYTES = 100_000  # Linux allows 131,072 for one argument
 KEPT_DAYS = 30
 _SECONDS_PER_DAY = 86_400
 _MOST_TRIES = 5  # to find an ID that is not taken
+_MOST_PASSES = 5  # of made_safe
 
 _OWN_FOLDER = re.compile(r"(?:edit|answer)-[a-z0-9_]{8}")  # as tempfile names it
 _MENTION = re.compile(r"(?<![^\s\"'`(\[{<>|*,;:=])@+(?=[^\s@])")
@@ -87,7 +88,22 @@ def answer_folder(store: Store) -> Iterator[Path]:
 
 def made_safe(text: str) -> tuple[str, int]:
     """Without secrets, control characters, brief markers or mentions of files,
-    and how many secrets and addresses were hidden."""
+    and how many secrets and addresses were hidden.
+
+    Until nothing changes, as what one pass changes can show the next a secret.
+    So what was made safe stays as it is if that is done again.
+    """
+    hidden = 0
+    for _ in range(_MOST_PASSES):
+        before = text
+        text, found = _safer(before)
+        hidden += found
+        if text == before:
+            break
+    return text, hidden
+
+
+def _safer(text: str) -> tuple[str, int]:
     text, hidden = redact(text.replace("\r\n", "\n"))
     # Line breaks and tabs are controls too, but stay.
     parts = re.split(r"([\n\t])", text)
@@ -158,8 +174,13 @@ def is_blank(text: str) -> bool:
 def edit_copy(store: Store, stored: Stored) -> Path:
     """A private copy of the brief for an editor. It has a folder of its own, for
     what an editor puts beside it, which the caller deletes. Raises StoreError."""
-    copy = _own_folder(store, "edit") / "brief.md"
-    write_private_text(copy, stored.text)
+    folder = _own_folder(store, "edit")
+    copy = folder / "brief.md"
+    try:
+        write_private_text(copy, stored.text)
+    except BaseException:
+        shutil.rmtree(folder, ignore_errors=True)
+        raise
     return copy
 
 

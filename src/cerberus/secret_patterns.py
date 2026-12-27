@@ -203,9 +203,11 @@ NAMED_BEFORE = re.compile(
     rf"(?:{_QUOTE}{_GAP},{_GAP}|[ \t]{{1,9}}+(?![=-]))(?:{_quoted(6)}|{_BARE})",
     re.IGNORECASE,
 )
+_UUID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?![\w-])"
 # As Vault prints it, in columns too, so only before what looks random.
 SECRET_ID = re.compile(
-    rf"secret_id[ \t]{{1,40}}+(?=(?:{_QUOTE})?[\w.~+=-]{{16}})(?=\S{{0,200}}\d)"
+    rf"secret_id[ \t]{{1,40}}+(?=(?:{_QUOTE})?[\w.~+=-]{{16}})"
+    rf"(?=\S{{0,200}}\d|(?:{_QUOTE})?{_UUID})"
     rf"(?:{_quoted(6)}|{_BARE})",
     re.IGNORECASE,
 )

@@ -429,6 +429,23 @@ def test_an_edit_is_made_safe_again(session, codex, home, store, hand_off):
     assert where[0] == "--wait" and not os.path.exists(where[1])
 
 
+def test_what_is_sent_of_an_edit_is_what_was_stored(
+    session, codex, home, store, hand_off
+):
+    script = "open(path, 'w').write('see @-u bob:hunter2x for it')"
+    running = hand_off("codex-home", EDITOR=editor(home, script), lines=200)
+    assert "2 secrets or addresses hidden" in edited(running)
+    stored = briefs(store)[0].read_text()
+    running.type("v")
+    running.until(lambda screen: screen.everything.count(KEYS) == 3)
+    assert "hunter2x" not in stored + running.screen.everything
+    running.type("g")
+    running.until("[N]o")
+    running.type("y\n")
+    assert running.ends() == 0
+    assert sent(home, "codex")[-1].endswith(f"\n\n{stored}")
+
+
 @pytest.mark.parametrize(
     ("script", "says"),
     [

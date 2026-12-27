@@ -591,6 +591,14 @@ def test_a_secret_id_in_a_table_of_vault():
     assert redact(table.format(secret)) == (table.format(HIDDEN), 1)
 
 
+@pytest.mark.parametrize("quote", ["", "'", '"'])
+def test_a_secret_id_without_a_digit(quote):
+    """Rare, but the shape of a UUID is enough."""
+    value = "abcdefab-cdef-abcd-efab-cdefabcdefab"
+    text = f"secret_id     {quote}{{}}{quote}\n"
+    assert redact(text.format(value)) == (text.format(HIDDEN), 1)
+
+
 def test_talk_of_a_secret_id_stays():
     text = "a secret_id parameter, and secret_id something-quite-long or secret_id 12"
     assert redact(text) == (text, 0)
@@ -808,6 +816,7 @@ HOSTILE += [
     *("password=import.meta.env.a", "password=import.meta.env.a ||", "--two-pass "),
     *("ENV TOKEN_FILE", "ENV TOKEN_FILE ", f"ENV TOKEN{'_FILE' * 8}a ", "&code=a-"),
     *("ENV SECRET_ID ", "set -x secret_key_id", "secret_id ", "secret_id aaaaaaaa"),
+    "secret_id abcdefab-cdef-abcd-efab-cdefabcdefa ",
 ]
 HOSTILE += [
     BEGIN + after for after in ("\n", "\\\\n", "MII", "|1\t", "-", "\n-----END|")
