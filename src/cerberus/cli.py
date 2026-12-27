@@ -107,14 +107,23 @@ def _as_it_is_now(listed: Sequence[Session], wanted: Session) -> Session:
     raise CommandError("That session is no longer in this folder: try again")
 
 
-def _mention_newer(newer: tuple[Account, Session] | None, chosen: Account) -> None:
+def _have_same_label(one: Account, other: Account, store: Store) -> bool:
+    """Whether both are known to be work, or both personal."""
+    label = label_now(one, store)
+    return label is not Label.UNKNOWN and label_now(other, store) is label
+
+
+def _mention_newer(
+    newer: tuple[Account, Session] | None, chosen: Account, store: Store
+) -> None:
+    """Without a word of a handoff if that could cross between work and personal."""
     if newer is None:
         return
     other, found = newer
     age = age_text(max(0, time.time() - found.updated))
     hint = (
         f". To hand it off: cerberus handoff {chosen.name} --from {other.name}"
-        if can_hand_off(other, chosen)
+        if can_hand_off(other, chosen) and _have_same_label(other, chosen, store)
         else ""
     )
     warn(
@@ -149,7 +158,7 @@ def _resume(
         raise cannot_list(chosen, error) from error
     if session is None:
         warn(f"No session of {chosen.name} in this folder. Starting a new one.")
-    _mention_newer(newer, chosen)
+    _mention_newer(newer, chosen, store)
     needed = session is not None or store.pin_for(cwd) is not None
     account, seen = recognise(chosen, store, needed=needed)
     if login_key(account) != login_key(chosen):  # the session is not in its folder

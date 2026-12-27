@@ -36,15 +36,19 @@ class Choice:
     title: str  # of the session
     destinations: tuple[Destination, ...]
     refusal: str = ""  # why there is nothing to choose
-    selected: int = 0
+    selected: int | None = 0  # None until a key chooses
 
 
 def no_source(tool: Tool) -> str:
     return f"{tool} sessions cannot be read for a brief yet."
 
 
-def choice_for(source: Account, title: str, store: Store) -> Choice:
-    """The accounts that a session of the source can be handed off to."""
+def choice_for(source: Account, content: Label, title: str, store: Store) -> Choice:
+    """The accounts that a session of the source can be handed off to.
+
+    Those with the label of its content come first, and one of another label is
+    never selected beforehand.
+    """
     if source.tool not in SOURCES:
         return Choice(title, (), no_source(source.tool))
     found = tuple(
@@ -52,7 +56,13 @@ def choice_for(source: Account, title: str, store: Store) -> Choice:
         for account in store.accounts().values()
         if can_hand_off(source, account)
     )
-    return Choice(title, found, "" if found else _NO_OTHER)
+    if not found:
+        return Choice(title, (), _NO_OTHER)
+    if content is Label.UNKNOWN:
+        return Choice(title, found, selected=None)
+    ordered = tuple(sorted(found, key=lambda each: each.label is not content))
+    selected = 0 if ordered[0].label is content else None
+    return Choice(title, ordered, selected=selected)
 
 
 def on_key(choice: Choice, key: str) -> tuple[Choice, str | None]:
@@ -61,11 +71,13 @@ def on_key(choice: Choice, key: str) -> tuple[Choice, str | None]:
     if not count:
         return choice, None
     if key in _MOVES:
-        selected = (choice.selected + _MOVES[key]) % count
-        return replace(choice, selected=selected), None
+        step = _MOVES[key]
+        # From before the first, or from behind the last.
+        start = (-1 if step > 0 else 0) if choice.selected is None else choice.selected
+        return replace(choice, selected=(start + step) % count), None
     if key in tuple("123456789") and int(key) <= count:
         choice = replace(choice, selected=int(key) - 1)
-    elif key != "enter":
+    elif key != "enter" or choice.selected is None:
         return choice, None
     chosen = choice.destinations[choice.selected]
     # Then the reason is shown, as it is now the selected one.
@@ -76,6 +88,8 @@ def on_key(choice: Choice, key: str) -> tuple[Choice, str | None]:
 def _message(choice: Choice) -> str:
     if not choice.destinations:
         return choice.refusal
+    if choice.selected is None:
+        return ""
     chosen = choice.destinations[choice.selected]
     if chosen.label is not Label.UNKNOWN:
         return ""
@@ -105,7 +119,7 @@ def _accounts_line(choice: Choice, width: int, look: Look) -> str:
         for index, each in enumerate(choice.destinations)
     ]
     shown, room = [], width
-    for index in range(_first_shown(cells, choice.selected, width), len(cells)):
+    for index in range(_first_shown(cells, choice.selected or 0, width), len(cells)):
         cell = cut(cells[index], room)
         room -= text_width(cell)
         if look.color:

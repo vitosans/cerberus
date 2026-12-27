@@ -1388,15 +1388,43 @@ def test_an_account_has_to_be_named(work, capsys):
     assert main(["handoff"]) == 2
 
 
-def test_continue_names_the_handoff_of_a_newer_session(
-    session, work, codex, folder, capsys, monkeypatch
-):
-    write(codex, folder, "c-1", age=60)
+@pytest.fixture
+def newer(folder, capsys, monkeypatch):
+    """What `continue` says of a newer session of the account."""
     monkeypatch.setattr("cerberus.cli.start", lambda *args, **options: 0)
-    assert main(["continue"]) == 0
-    text = capsys.readouterr().err
-    assert "cerberus sessions codex-home" in text
-    assert "cerberus handoff claude-work --from codex-home" in text
+
+    def newer(account):
+        write(account, folder, "newer", age=60)
+        assert main(["continue"]) == 0
+        text = capsys.readouterr().err
+        assert f"cerberus sessions {account.name}" in text
+        return text
+
+    return newer
+
+
+def test_continue_names_the_handoff_of_a_newer_session(session, codex_work, newer):
+    assert "cerberus handoff claude-work --from codex-work" in newer(codex_work)
+
+
+def test_continue_suggests_no_handoff_to_another_label(session, codex, newer):
+    assert "handoff" not in newer(codex)
+
+
+@pytest.mark.parametrize("which", ["both", "newer"])
+def test_continue_suggests_no_handoff_without_a_label(
+    session, work, codex_work, store, newer, which
+):
+    for account in (codex_work, *([work] if which == "both" else [])):
+        store.save_account(replace(account, label=Label.UNKNOWN))
+    assert "handoff" not in newer(replace(codex_work, label=Label.UNKNOWN))
+
+
+def test_continue_goes_by_who_is_signed_in_now(session, work, personal, store, newer):
+    """Not by the label that the account was saved with."""
+    sign_in(work, personal.identity)
+    codex = add(work.home.parent, store, "codex-work", Tool.CODEX, Label.WORK)
+    assert "handoff" not in newer(codex)
 
 
 def test_of_several_files_with_one_id_the_newest_is_read():

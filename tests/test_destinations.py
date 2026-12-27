@@ -10,6 +10,7 @@ from screen import Running, char_width
 from test_handoff import (
     KEYS,
     MARKER,
+    add,
     agy,
     assert_nothing_started,
     briefs,
@@ -24,7 +25,7 @@ from test_handoff import (
 )
 from writers import calls, writing_claude
 
-from cerberus.destinations import Choice, Destination, on_key, render
+from cerberus.destinations import Choice, Destination, choice_for, on_key, render
 from cerberus.marks import NO_LOOK, Color, Look
 from cerberus.models import Account, Label, Tool
 
@@ -94,6 +95,52 @@ P, W, U = Label.PERSONAL, Label.WORK, Label.UNKNOWN
 def test_arrows_move_and_a_number_or_enter_chooses(key, selected, chosen):
     after, name = on_key(choice(P, W, U), key)
     assert (after.selected, name) == (selected, chosen)
+
+
+@pytest.mark.parametrize(
+    ("key", "selected", "chosen"),
+    [
+        *(("enter", None, None), ("x", None, None)),
+        *(("right", 0, None), ("down", 0, None), ("left", 2, None), ("up", 2, None)),
+        *(("1", 0, "n1"), ("3", 2, None)),
+    ],
+)
+def test_enter_does_nothing_until_one_is_chosen(key, selected, chosen):
+    after, name = on_key(choice(P, W, U, selected=None), key)
+    assert (after.selected, name) == (selected, chosen)
+
+
+@pytest.mark.parametrize("look", [NO_LOOK, Look(Color.INDEXED, marks=True)])
+def test_without_a_chosen_one_no_account_is_pointed_at(look):
+    lines = render(choice(P, W, selected=None), 79, 24, look=look)
+    assert "▸" not in "".join(lines) and "Refused" not in "".join(lines)
+    assert "1 " in lines[2] and "n2 (work)" in lines[2]
+    assert render(choice(P, W, selected=None), 12, 24)
+
+
+@pytest.fixture
+def mixed(home, store, work):
+    """The others in the order: personal, unlabelled, work, personal, work."""
+    labels = {"c1": P, "c2": U, "c3": W, "c4": P, "c5": W}
+    for name, label in labels.items():
+        add(home, store, name, Tool.CODEX, label)
+    return work
+
+
+@pytest.mark.parametrize(
+    ("content", "names", "selected"),
+    [
+        (W, ["c3", "c5", "c1", "c2", "c4"], 0),
+        (P, ["c1", "c4", "c2", "c3", "c5"], 0),
+        (U, ["c1", "c2", "c3", "c4", "c5"], None),
+    ],
+)
+def test_accounts_with_the_label_of_the_session_come_first(
+    mixed, store, content, names, selected
+):
+    found = choice_for(mixed, content, "Garden", store)
+    assert [each.account.name for each in found.destinations] == names
+    assert found.selected == selected
 
 
 def test_an_unlabelled_account_is_not_chosen_and_says_why():
@@ -181,7 +228,7 @@ def test_h_hands_the_chosen_session_off(
 def test_a_no_to_the_crossing_starts_nothing(two, codex, home, store, sessions):
     running = sessions()
     choosing(running)
-    running.type("\r")
+    running.type("1")
     running.until(KEYS)
     running.type("g")
     running.until("[N]o")
@@ -189,6 +236,31 @@ def test_a_no_to_the_crossing_starts_nothing(two, codex, home, store, sessions):
     assert running.ends() == 1
     assert running.screen.text.endswith("Not started.")
     assert sent(home, "codex") is None and crossings(store) == []
+
+
+def test_enter_takes_no_account_of_another_label(two, codex, home, store, sessions):
+    running = sessions()
+    assert "▸" not in choosing(running)
+    running.type("\r\r")
+    time.sleep(0.3)
+    running.type("\x1b[C")
+    assert "▸ 1 >_ codex-home (personal)" in running.until("▸ 1")
+    assert briefs(store) == []
+    running.type("\r")
+    running.until(KEYS)
+
+
+def test_enter_takes_the_first_account_of_the_same_label(
+    home, store, codex, two, sessions
+):
+    """Whatever was added first."""
+    add(home, store, "codex-work", Tool.CODEX, Label.WORK)
+    running = sessions()
+    text = choosing(running)
+    assert "▸ 1 >_ codex-work (work)   2 >_ codex-home (personal)" in text
+    running.type("\r")
+    running.until(KEYS)
+    assert "→  >_ codex-work (work)" in running.screen.text
 
 
 def test_the_account_being_left_writes_the_brief_here_too(two, codex, home, sessions):

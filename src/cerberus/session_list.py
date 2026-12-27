@@ -152,7 +152,7 @@ def _handle(state: State, keys: Sequence[str]) -> tuple[State, str | None]:
 
 
 def pick_session(
-    state: State, tty: Terminal, offer: Callable[[Session], Choice], *, look: Look
+    state: State, tty: Terminal, offer: Callable[[Row], Choice], *, look: Look
 ) -> Session | HandOff | None:
     """The session to resume or to hand off, or None to quit.
 
@@ -167,16 +167,16 @@ def pick_session(
                 width = max(1, width - 1)
                 tty.draw(render(state, width, height, now=time.time(), look=look))
                 state, key = _handle(state, tty.keys(REDRAW_EVERY))
-                session = state.rows[state.selected].session
+                row = state.rows[state.selected]
                 if key == "q":
                     return None
                 if key == "enter":
-                    return session
+                    return row.session
                 if key == "h":
-                    choice = offer(session)
+                    choice = offer(row)
                     tty.discard_input()  # typed before the choice was shown
                     if name := choose(choice, tty, look=look):
-                        return HandOff(session, name)
+                        return HandOff(row.session, name)
     except TerminalGone:
         pass
     return None

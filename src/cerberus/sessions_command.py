@@ -125,6 +125,6 @@ def choose_session(
     return pick_session(
         State(rows, account, label_now(account, store), folder_text(cwd, Path.home())),
         Terminal(sys.stdin.fileno(), sys.stdout.fileno(), sys.stdout.encoding),
-        lambda session: choice_for(account, title_text(session), store),
+        lambda row: choice_for(account, row.content, title_text(row.session), store),
         look=look_for(sys.stdout),
     )
