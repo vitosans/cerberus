@@ -16,6 +16,7 @@ from cerberus.brief_store import (
     KEPT_DAYS,
     PROMPT_BYTES,
     clear_old,
+    edit_copy,
     fits,
     issued,
     keep,
@@ -442,6 +443,38 @@ def test_only_old_briefs_are_cleared(store, folder, record):
     assert (folder / f"{'0' * 16}.md").is_dir()
     assert record.read_text() == before
     assert issued(store, old.id) is Label.WORK
+
+
+def test_what_is_left_of_old_edits_is_deleted(store, stored, folder):
+    now = time.time()
+    old, new = (edit_copy(store, stored) for _ in range(2))
+    (old.parent / ".brief.md.swp").touch()
+    aged(old.parent, KEPT_DAYS + 1, now)
+    other = folder / "edit-mine"
+    other.mkdir()
+    aged(other, 99, now)
+
+    assert clear_old(store, now) == 1
+
+    assert not old.parent.exists()
+    assert new.read_text() == stored.text and other.exists()
+
+
+def test_what_an_edit_links_to_is_not_deleted(store, home, stored, folder):
+    now = time.time()
+    outside = home / "outside"
+    outside.mkdir()
+    (outside / "mine").touch()
+    link = folder / "edit-abcd1234"
+    link.symlink_to(outside)
+    aged(outside, 99, now)
+    aged(link, 99, now)
+    copy = edit_copy(store, stored)
+    (copy.parent / "link").symlink_to(outside)
+    aged(copy.parent, 99, now)
+
+    assert clear_old(store, now) == 1
+    assert link.is_symlink() and (outside / "mine").exists()
 
 
 def test_clearing_follows_no_link(store, home, stored, folder):

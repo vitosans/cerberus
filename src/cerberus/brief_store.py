@@ -7,7 +7,9 @@ its own, which goes after KEPT_DAYS.
 import os
 import re
 import secrets
+import shutil
 import stat
+import tempfile
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -23,6 +25,7 @@ KEPT_DAYS = 30
 _SECONDS_PER_DAY = 86_400
 _MOST_TRIES = 5  # to find an ID that is not taken
 
+_EDIT_FOLDER = re.compile(r"edit-[a-z0-9_]{8}")  # as tempfile names it
 _MENTION = re.compile(r"(?<![^\s\"'`(\[{<>|*,;:=])@+(?=[^\s@])")
 
 _INSTRUCTIONS = """\
@@ -119,6 +122,24 @@ def marker(brief_id: str, label: Label) -> str:
     return f"<!-- cerberus-brief id={brief_id} label={label} -->"
 
 
+def is_blank(text: str) -> bool:
+    """Whether nothing would be left to read of it."""
+    return not _safe(text)[0].strip()
+
+
+def edit_copy(store: Store, stored: Stored) -> Path:
+    """A private copy of the brief for an editor. It has a folder of its own, for
+    what an editor puts beside it, which the caller deletes. Raises StoreError."""
+    briefs = _path(store, stored.id).parent
+    try:
+        folder = tempfile.mkdtemp(prefix="edit-", dir=briefs)
+    except OSError as error:
+        raise StoreError(f"cannot write in {briefs}: {error}") from error
+    copy = Path(folder) / "brief.md"
+    write_private_text(copy, stored.text)
+    return copy
+
+
 def prompt(stored: Stored, text: str) -> str:
     """What the next tool is started with: the marker line, the fixed
     instructions, then the brief. Raises StoreError if the ID is not one."""
@@ -140,18 +161,26 @@ def issued(store: Store, brief_id: str) -> Label | None:
     return store.issued_label(brief_id)
 
 
-def _is_old_brief(entry: os.DirEntry, limit: float) -> bool:
-    name, extension = os.path.splitext(entry.name)
-    if extension != ".md" or not BRIEF_ID.fullmatch(name):
-        return False
+def _delete_if_old(entry: os.DirEntry, limit: float) -> bool:
+    """Whether it was a brief, or the folder of an edit, and is now deleted."""
     info = entry.stat(follow_symlinks=False)
-    return stat.S_ISREG(info.st_mode) and info.st_mtime < limit
+    if info.st_mtime >= limit:
+        return False
+    name, extension = os.path.splitext(entry.name)
+    if stat.S_ISREG(info.st_mode) and extension == ".md" and BRIEF_ID.fullmatch(name):
+        os.unlink(entry.path)
+        return True
+    if stat.S_ISDIR(info.st_mode) and _EDIT_FOLDER.fullmatch(entry.name):
+        shutil.rmtree(entry.path)
+        return True
+    return False
 
 
 def clear_old(store: Store, now: float) -> int:
-    """Delete brief files older than KEPT_DAYS, and return how many.
+    """Delete briefs, and what is left of edits, that are older than KEPT_DAYS, and
+    return how many.
 
-    Their records stay. A file that cannot be deleted is left for next time.
+    The records of briefs stay. What cannot be deleted is left for next time.
     """
     folder = _folder(store)
     if folder.is_symlink():
@@ -165,9 +194,7 @@ def clear_old(store: Store, now: float) -> int:
         return 0
     for entry in found:
         try:
-            if _is_old_brief(entry, limit):
-                os.unlink(entry.path)
-                deleted += 1
+            deleted += _delete_if_old(entry, limit)
         except OSError:
             continue
     return deleted

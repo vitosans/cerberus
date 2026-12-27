@@ -55,6 +55,7 @@ class Draft:
     stored: Stored
     hidden: int  # how many secrets and addresses were replaced
     shortened: bool
+    turns_left_out: bool
 
     @property
     def prompt(self) -> str:
@@ -106,6 +107,8 @@ def find_route(
     source, _ = resolve_account(store, source_name, cwd)
     _check_route(source, destination)
     find_program(adapter_for(destination.tool).binary, os.environ)
+    if source.tool is Tool.CODEX:  # which is asked who is signed in
+        find_program(adapter_for(source.tool).binary, os.environ)
     source, is_recorded = _signed_in(source, store)
     if not is_recorded:
         raise CommandError(
@@ -211,7 +214,7 @@ def make_draft(route: Route, found: Found, store: Store, cwd: Path) -> Draft:
         lambda budget: basic_brief(conversation, repo, content, budget), content
     )
     stored, hidden = keep(store, brief, content, session)
-    return Draft(stored, brief.hidden + hidden, brief.shortened)
+    return Draft(stored, brief.hidden + hidden, brief.shortened, brief.turns_left_out)
 
 
 def with_text(draft: Draft, text: str, store: Store) -> Draft:

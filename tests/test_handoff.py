@@ -200,13 +200,13 @@ def test_a_handoff_across_labels_asks_and_starts(session, codex, home, store, ha
     header = "Handoff  ✻ claude-work (work)  →  >_ codex-home (personal)"
     assert header in lines
     assert 'Session  "Fix the parser", 3h ago' in lines
-    assert f"Brief    basic · {size} · 1 secret hidden" in lines
+    assert f"Brief    basic · {size} · 1 secret or address hidden" in lines
     assert_nothing_started(home, store)
 
     running.type("g")
     question = running.until("[N]o").splitlines()
     assert "work → personal: claude-work ▸ codex-home" in question
-    assert f"Brief: {size}, folder `app`, 1 secret hidden." in question
+    assert f"Brief: {size}, folder `app`, 1 secret or address hidden." in question
     assert "Hand this off?" in question
     assert_nothing_started(home, store)
 
@@ -414,7 +414,7 @@ def test_an_edit_is_made_safe_again(session, codex, home, store, hand_off):
     )
     running = hand_off("codex-home", VISUAL=editor(home, script), EDITOR="false")
     first, second = re.findall(r"^Brief .*$", edited(running), re.MULTILINE)
-    assert first != second and "2 secrets hidden" in second
+    assert first != second and "2 secrets or addresses hidden" in second
     running.type("g")
     running.until("[N]o")
     running.type("y\n")
@@ -431,6 +431,7 @@ def test_an_edit_is_made_safe_again(session, codex, home, store, hand_off):
     ("script", "says"),
     [
         ("open(path, 'w').write(' \\n')", "empty"),
+        ("open(path, 'w').write('\\u200b\\n\\x07\\u2028\\x1b[1m')", "empty"),
         ("open(path, 'w').write('new'); sys.exit(3)", "failed"),
         ("os.unlink(path)", "cannot be read"),
         ("", "Nothing was changed"),
@@ -454,6 +455,66 @@ def test_without_an_editor_it_says_how_to_set_one(session, codex, hand_off, valu
     assert "EDITOR" in text
 
 
+@pytest.mark.parametrize("value", ["no-such-program", "'", " "])
+def test_the_second_editor_is_used_if_the_first_is_not_usable(
+    session, codex, home, hand_off, value
+):
+    script = "open(path, 'w').write('Mine')"
+    text = edited(hand_off("codex-home", VISUAL=value, EDITOR=editor(home, script)))
+    assert "No usable editor" not in text and (home / "editor.json").exists()
+
+
+def edits(store):
+    return [path for path in briefs(store) if path.is_dir()]
+
+
+def test_the_copy_to_edit_is_private_in_the_state_folder(
+    session, codex, home, store, hand_off
+):
+    seen = home / "seen"
+    script = (
+        "modes = [os.stat(p).st_mode & 0o777 for p in (os.path.dirname(path), path)]\n"
+        f"json.dump([path, *modes], open({str(seen)!r}, 'w'))"
+    )
+    edited(hand_off("codex-home", EDITOR=editor(home, script)))
+    path, *modes = json.loads(seen.read_text())
+    assert path.startswith(f"{store.state_folder}/briefs/")
+    assert modes == [0o700, 0o600]
+    assert edits(store) == []
+
+
+def test_an_edit_that_cannot_be_stored_is_kept(session, codex, home, store, hand_off):
+    """The folder of briefs takes no new file while the editor runs."""
+    script = (
+        f"open(path, 'w').write('Mine: ' + {SECRET!r})\n"
+        "briefs = os.path.dirname(os.path.dirname(path))\n"
+        "os.rename(briefs, briefs + '-moved')\n"
+        "os.symlink(briefs + '-moved', briefs)"
+    )
+    running = hand_off("codex-home", EDITOR=editor(home, script))
+    running.until(KEYS)
+    running.type("e")
+    assert running.ends() == 1
+    line = running.screen.text.splitlines()[-1]
+    (folder,) = edits(store)
+    (copy,) = folder.iterdir()
+    assert "is a link" in line and line.endswith(f"kept in {copy}")
+    assert copy.read_text() == f"Mine: {SECRET}"
+    assert_nothing_started(home, store)
+
+
+def test_a_brief_that_cannot_be_copied_is_not_edited(
+    session, codex, home, store, hand_off
+):
+    running = hand_off("codex-home", EDITOR=editor(home, ""))
+    running.until(KEYS)
+    folder = store.state_folder / "briefs"
+    folder.rename(home / "moved")
+    folder.symlink_to(home / "moved")
+    assert "cannot be edited" in edited(running)
+    assert not (home / "editor.json").exists()
+
+
 def test_a_brief_edited_too_long_cannot_go(session, codex, home, store, hand_off):
     script = f"open(path, 'w').write('word ' * {PROMPT_BYTES // 4})"
     running = hand_off("codex-home", EDITOR=editor(home, script))
@@ -464,6 +525,31 @@ def test_a_brief_edited_too_long_cannot_go(session, codex, home, store, hand_off
     running.type("q")
     assert running.ends() == 1
     assert_nothing_started(home, store)
+
+
+RAW_AND_KILLED = """import signal, tty
+with open('/dev/tty') as terminal:
+    tty.setraw(terminal)
+os.kill(os.getpid(), signal.SIGKILL)"""
+
+
+@pytest.mark.parametrize("variable", ["EDITOR", "PAGER"])
+@pytest.mark.parametrize("ctrl_c", [False, True])
+def test_a_killed_program_leaves_the_terminal_as_it_was(
+    session, codex, home, store, hand_off, variable, ctrl_c
+):
+    fake_tool(home, "dies", RAW_AND_KILLED)
+    running = hand_off("codex-home", lines=200, **{variable: "dies"})
+    running.until(KEYS)
+    running.type("e" if variable == "EDITOR" else "v")
+    running.until(lambda screen: screen.everything.count(KEYS) == 2)
+    assert (home / "dies.json").exists()
+    running.type("g")
+    running.until("[N]o")
+    running.type("\x03" if ctrl_c else "y\r")
+    assert running.ends() == (130 if ctrl_c else 0)
+    assert (sent(home, "codex") is None) is ctrl_c
+    running.assert_restored()
 
 
 def test_no_color_and_no_marks_where_they_cannot_be_shown(session, codex, hand_off):
@@ -485,6 +571,14 @@ def test_a_long_session_is_shortened_until_it_fits(work, codex, folder, hand_off
     assert "earlier turns left out" in running.until(KEYS)
     assert go(running, answer="y") == 0
     assert fits(sent(home, "codex")[-1])
+
+
+def test_what_was_cut_is_only_called_turns_if_it_was(work, codex, folder, hand_off):
+    write(work, folder, "s-1", "Fix it. " * 1000)
+    (line,) = re.findall(
+        r"^Brief .*$", hand_off("codex-home").until(KEYS), re.MULTILINE
+    )
+    assert line.endswith(" · shortened")
 
 
 def test_a_brief_that_never_fits_stops(
@@ -759,6 +853,17 @@ def test_a_missing_tool_starts_and_logs_nothing(
     assert running.ends() == 127
     assert "claude is not installed" in running.screen.text
     assert crossings(store) == [] and briefs(store) == []
+
+
+def test_a_missing_codex_as_the_source_is_reported(
+    codex, personal, folder, home, store, hand_off
+):
+    write(codex, folder, "c-1")
+    (home / "bin" / "codex").unlink()
+    running = hand_off("claude-home", "--from", "codex-home")
+    assert running.ends() == 127
+    assert "codex is not installed" in running.screen.text
+    assert_nothing_started(home, store)
 
 
 @pytest.mark.parametrize("stream", ["stdin", "stdout"])

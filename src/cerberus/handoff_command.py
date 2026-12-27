@@ -6,13 +6,14 @@ import shutil
 import signal
 import subprocess
 import sys
-import tempfile
+import termios
 import time
 from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 from cerberus.account_commands import CommandError
+from cerberus.brief_store import edit_copy, is_blank
 from cerberus.confirm import can_ask, confirm
 from cerberus.handoff import (
     Draft,
@@ -31,7 +32,7 @@ from cerberus.marks import Look, look_for, tool_mark
 from cerberus.models import Account, Label
 from cerberus.output import clean, one_line, safe_print, say
 from cerberus.session_list import session_age, title_text
-from cerberus.store import Store
+from cerberus.store import Store, StoreError
 from cerberus.terminal import Terminal, TerminalGone
 
 _KEYS = "[v]iew  [e]dit  [g]o  [q]uit"
@@ -54,7 +55,8 @@ def _size(draft: Draft) -> str:
 def _hidden(draft: Draft) -> str:
     if not draft.hidden:
         return "no secrets found"
-    return f"{draft.hidden} secret{'' if draft.hidden == 1 else 's'} hidden"
+    what = "secret or address" if draft.hidden == 1 else "secrets or addresses"
+    return f"{draft.hidden} {what} hidden"
 
 
 def _account(account: Account, look: Look) -> str:
@@ -69,8 +71,10 @@ def _screen(route: Route, found: Found, draft: Draft, look: Look) -> str:
     )
     age = session_age(found.session, time.time())
     brief = [draft.stored.kind, _size(draft), _hidden(draft)]
-    if draft.shortened:
+    if draft.turns_left_out:
         brief.append("earlier turns left out")
+    elif draft.shortened:
+        brief.append("shortened")
     return "\n".join(
         (
             "",
@@ -134,18 +138,35 @@ def _interrupts_ignored() -> Iterator[None]:
 
 
 def _command(*names: str) -> list[str] | None:
-    """The first of these variables that is set, if it names a program."""
-    value = next(filter(str.strip, (os.environ.get(name, "") for name in names)), "")
+    """What the first of these variables that names a program says to run."""
+    for name in names:
+        try:
+            words = shlex.split(os.environ.get(name, ""))
+        except ValueError:
+            continue
+        if words and shutil.which(words[0]):
+            return words
+    return None
+
+
+@contextmanager
+def _modes_kept() -> Iterator[None]:
+    """A program that is killed leaves the terminal as it had set it."""
     try:
-        words = shlex.split(value)
-    except ValueError:
-        return None
-    return words if words and shutil.which(words[0]) else None
+        modes = termios.tcgetattr(sys.stdin)
+    except (OSError, ValueError, termios.error):  # no terminal
+        yield
+        return
+    try:
+        yield
+    finally:
+        with suppress(OSError, ValueError, termios.error):  # it is gone
+            termios.tcsetattr(sys.stdin, termios.TCSADRAIN, modes)
 
 
 def _runs(command: Sequence[str], **given: object) -> bool:
     try:
-        with _interrupts_ignored():
+        with _interrupts_ignored(), _modes_kept():
             return subprocess.run(command, check=False, **given).returncode == 0
     except OSError:
         return False
@@ -157,31 +178,46 @@ def _view(draft: Draft) -> None:
         _show(draft.prompt)
 
 
+def _edited_text(editor: Sequence[str], copy: Path, old: str) -> str | None:
+    """What the user made of the copy, or None after saying why it is not used."""
+    if not _runs([*editor, str(copy)]):
+        say("The editor failed. The brief is as it was.")
+        return None
+    try:
+        text = copy.read_bytes().decode("utf-8", "replace")
+    except OSError as error:
+        say(f"The edited brief cannot be read, so it is as it was: {error}")
+        return None
+    if is_blank(text):
+        say("The edited brief was empty, so it is as it was.")
+        return None
+    if text == old:
+        say("Nothing was changed.")
+        return None
+    return text
+
+
 def _edit(draft: Draft, store: Store) -> Draft:
-    """The draft with what the user made of it, or as it was."""
+    """The draft with what the user made of it, or as it was.
+
+    Raises CommandError if the edit cannot be stored. Then its copy is kept.
+    """
     editor = _command("VISUAL", "EDITOR")
     if editor is None:
         say(_NO_EDITOR)
         return draft
-    old = draft.stored.text
     try:
-        with tempfile.TemporaryDirectory(prefix="cerberus-brief-") as folder:
-            copy = Path(folder) / "brief.md"
-            copy.write_text(old, encoding="utf-8")
-            if not _runs([*editor, str(copy)]):
-                say("The editor failed. The brief is as it was.")
-                return draft
-            text = copy.read_bytes().decode("utf-8", "replace")
-    except OSError as error:
-        say(f"The edited brief cannot be read, so it is as it was: {error}")
+        copy = edit_copy(store, draft.stored)
+    except StoreError as error:
+        say(f"The brief cannot be edited, so it is as it was: {error}")
         return draft
-    if not text.strip():
-        say("The edited brief was empty, so it is as it was.")
-        return draft
-    if text == old:
-        say("Nothing was changed.")
-        return draft
-    return with_text(draft, text, store)
+    text = _edited_text(editor, copy, draft.stored.text)
+    try:
+        edited = draft if text is None else with_text(draft, text, store)
+    except StoreError as error:
+        raise CommandError(f"{error}. What you wrote is kept in {copy}") from error
+    shutil.rmtree(copy.parent, ignore_errors=True)
+    return edited
 
 
 # The review

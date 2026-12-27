@@ -55,6 +55,7 @@ _NEXT_STEP = (
 # empty if there is nothing to show.
 _Fit = Callable[[int], str]
 _NO_LIMIT = 10**9
+_RECENT = 1  # where the conversation is among the sections that can be shortened
 
 
 @dataclass(frozen=True)
@@ -63,6 +64,7 @@ class Brief:
     kind: str  # "basic"
     hidden: int  # replacements made by redaction, in all that went in
     shortened: bool  # whether anything was left out, by the reader too
+    turns_left_out: bool = False  # whether earlier turns were, to fit the budget
 
 
 def basic_brief(
@@ -108,12 +110,14 @@ def basic_brief(
         text="\n".join((start, *middle, end)),
         kind="basic",
         hidden=hidden,
-        shortened=was_cut or over_limit or conversation.shortened,
+        shortened=any(was_cut) or over_limit or conversation.shortened,
+        turns_left_out=was_cut[_RECENT],
     )
 
 
-def _fitted(sections: tuple[_Fit, ...], room: int) -> tuple[list[str], bool]:
-    """The sections that have something to show, each with a line break more.
+def _fitted(sections: tuple[_Fit, ...], room: int) -> tuple[list[str], list[bool]]:
+    """The sections that have something to show, each with a line break more, and
+    of every section whether it was shortened.
 
     The second is shortened first, then those after it, and the first last.
     """
@@ -127,7 +131,8 @@ def _fitted(sections: tuple[_Fit, ...], room: int) -> tuple[list[str], bool]:
             shorter = sections[index](len(texts[index]) - excess)
             # What says that something is left out can be longer than that is.
             texts[index] = min(texts[index], shorter, key=len)
-    return [text for text in texts if text], texts != whole
+    was_cut = [text != full for text, full in zip(texts, whole, strict=True)]
+    return [text for text in texts if text], was_cut
 
 
 def _section(heading: str, body: str) -> str:
