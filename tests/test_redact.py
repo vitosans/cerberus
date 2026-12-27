@@ -29,9 +29,19 @@ TOKENS = [
         for start in (
             *("sk_test_", "rk_test_", "whsec_", "xapp-", "xoxc-", "GOCSPX-", "ya29."),
             *("1//0", "hvs.", "glrt-", "dop_v1_", "shpat_", "xai-", "gsk_", "nvapi-"),
-            "lin_api_",
+            *(
+                "lin_api_",
+                "dckr_pat_",
+                "glsa_",
+                "figd_",
+                "ntn_",
+                "sb_secret_",
+                "shpss_",
+            ),
+            *("lin_oauth_", "pplx-", "r8_", "PMAK-", "ATATT3", "gldt-"),
         )
     ),
+    *(start + "0a1b2c3d" * 4 for start in ("dapi", "sbp_", "rubygems_")),
     "AGE-SECRET-KEY-1" + "ABCD2345" * 4,
 ]
 AWS_ID, AWS_SECRET = "AKIA" + "ABCD2345" * 2, "aB3/E5+G7h" * 4
@@ -207,6 +217,136 @@ def test_a_private_key_after_something_else(text):
     assert redact(text) == (HIDDEN, 1)
 
 
+PREFIXES = ["-", "+", "12 | ", "\u2502 ", "// ", "a/b.pem:3:", "a/b.pem-3-", "; "]
+
+
+@pytest.mark.parametrize("prefix", PREFIXES)
+def test_an_unfinished_private_key_after_any_prefix(prefix):
+    text = f"\n{prefix}".join([BEGIN, BODY, BODY])
+
+    assert redact(f"a {text}") == (f"a {HIDDEN}", 1)
+    assert shorten(f"a {text}", 300, one_line=True).text == f"a {HIDDEN}"
+
+
+@pytest.mark.parametrize("header", ["Version: x", "X-Other: y\nComment: z"])
+def test_an_unfinished_private_key_after_headers(header):
+    assert redact(f"{BEGIN}\n| {header}\n|\n| {BODY}") == (HIDDEN, 1)
+
+
+def test_a_key_far_after_talk_of_one_is_not_looked_for():
+    text = f"{BEGIN} starts a key.{' More words.' * 40} {BODY}"
+
+    assert redact(text) == (text, 0)
+
+
+def test_an_ssh2_private_key():
+    begin, end = (
+        f"---- {word} SSH2 ENCRYPTED PRIVATE KEY ----" for word in ("BEGIN", "END")
+    )
+    key = f'{begin}\nComment: "x"\n{BODY}\n{end}'
+
+    assert redact(f"a\n{key}\nb") == (f"a\n{HIDDEN}\nb", 1)
+    assert redact(f"a\n{begin}\n{BODY}") == (f"a\n{HIDDEN}", 1)
+    assert redact(f"{begin} starts one") == (f"{begin} starts one", 0)
+
+
+def test_a_putty_private_key():
+    before = "PuTTY-User-Key-File-3: ssh-rsa\nEncryption: none\nPublic-Lines: 1\nAA\n"
+    key = f"Private-Lines: 2\n{BODY}\n{BODY}"
+
+    whole = f"{before}{key}\nPrivate-MAC: {'0a1b' * 16}\nb"
+    assert redact(whole) == (f"{before}{HIDDEN}\nb", 1)
+    assert redact(before + key) == (before + HIDDEN, 1)
+    talk = "Private-Lines: 8 says how many follow, and Private-MAC: is last"
+    assert redact(talk) == (talk, 0)
+
+
+KUBERNETES = [
+    "- name: DB_PASSWORD\n  value: {}",
+    "- name: DB_PASSWORD\r\n  value: {}",
+    "- name: DB_PASSWORD value: {}",
+    '{{"name":"DB_PASSWORD","value":"{}"}}',
+    '{{"name":"DB_PASSWORD",\n  "value":"{}"}}',
+    "+- name: DB_PASSWORD\n+  value: {}",
+    "-  - name: DB_PASSWORD\n-    value: {}",
+    '+ "name": "DB_PASSWORD",\n+ "value": "{}"',
+]
+
+
+@pytest.mark.parametrize("form", KUBERNETES)
+def test_a_value_named_beside_it(form):
+    text = form.format("s3cr3t")
+
+    assert redact(text) == (form.format(HIDDEN), 1)
+    expected = " ".join(form.format(HIDDEN).split())
+    assert shorten(text, 300, one_line=True).text == expected
+
+
+@pytest.mark.parametrize("escape", ["\x1b", "\\u001b", "\\033", "\\x1b"])
+def test_a_character_set_code_does_not_split_a_secret(escape):
+    assert redact(f"{escape}(Bghp_{RANDOM}") == (HIDDEN, 1)
+    text = f"password{escape}(B{escape}[m: s3cr3t"
+    assert redact(text) == (f"password: {HIDDEN}", 1)
+
+
+# With {} for the value, which is all that is hidden.
+FORMS = [
+    # Names
+    *("db_pass: {}", "signing_key={}", "encryption_key: {}", "encryptionKey: '{}'"),
+    *('{{"pass": "{}"}}', "pass: '{}'", "ansible_become_pass: {}", "dbPass = '{}'"),
+    *("DB_PASS_PROD={}", "ENC_KEY_V1={}", "PASS={}", "PGPASS={}", "PRIMARY_KEY={}"),
+    # The value after a space or a comma
+    "aws configure set aws_secret_access_key {}",
+    "aws configure set profile.x.aws_secret_access_key '{}' --profile x",
+    "npm config set //registry.example.com/:_authToken {}",
+    *("tool --access-key {} -v", "tool --secret-key {}", "tool --pass {}"),
+    *("ENV API_KEY {}", "set -x API_KEY {}", "set -gx DB_PASSWORD '{}'"),
+    *("define('DB_PASSWORD', '{}');", 'define("AUTH_KEY","{}");'),
+    # curl
+    *("curl -ubob:{} https://x", "curl -sSu bob:{} https://x", "curl -U bob:{} x"),
+    *("curl --proxy-user bob:{} x", "curl -s \\\n  -kubob:{} x", "tool -U bob:{} x"),
+    "curl -sSu 'bob:{}' https://x",
+    # Beside code
+    *('password = SecretStr("{}")', 'password: SecretStr = pydantic.SecretStr("{}")'),
+    *('let token = String::from("{}");', 'password = os.getenv("X", "{}")'),
+    *('secret = os.environ.get("X", "{}")', "const token = process.env.X || '{}';"),
+    "password: process.env.DB_X ?? '{}',",
+    "const token = process.env['X'] || '{}';",
+    # Quotes
+    *('password = """{}"""', "password = '''{}'''", "PASSWORD=$'{}'"),
+    "tool --password $'{}'",
+    # An option is never code
+    *("--password={}", "--db-token={}", "tool --secret={} -v"),
+]
+
+
+@pytest.mark.parametrize("form", FORMS)
+def test_more_forms(form):
+    assert redact(form.format("s3cr3tX9")) == (form.format(HIDDEN), 1)
+
+
+@pytest.mark.parametrize("name", ["--password", "--db-token"])
+@pytest.mark.parametrize("value", ["abc(def)", "abc[def]", "string"])
+@pytest.mark.parametrize("between", ["=", " "])
+def test_the_value_of_an_option_is_never_code(name, between, value):
+    before = f"tool {name}{between}"
+
+    assert redact(f"{before}{value} -v") == (f"{before}{HIDDEN} -v", 1)
+
+
+def test_a_telegram_address():
+    text = "https://api.telegram.org/bot{}/getMe"
+
+    token = f"123456789:{RANDOM[:35]}"
+    assert redact(text.format(token)) == (text.format(HIDDEN), 1)
+
+
+def test_two_users_of_one_command():
+    text = "curl -ubob:{0} -Uann:{0} https://x"
+
+    assert redact(text.format("s3cr3t")) == (text.format(HIDDEN), 2)
+
+
 def test_talk_of_a_key_before_a_key_stays():
     text = f"A {BEGIN} line starts it:\n"
 
@@ -231,6 +371,8 @@ def test_talk_of_a_key_before_a_key_stays():
         *(("export DB_TOKEN_2=", value) for value in ("abc(def)", "string;")),
         *(("--password ", value) for value in ("abc(def)", "abc[def]", "string")),
         ("Authorization: ", "abc(def"),
+        ("password=", "x9k2m4p7(ab)"),
+        ("password: ", "a1b2c3d4[xyz]"),
     ],
 )
 def test_a_value_that_only_looks_like_code(before, value):
@@ -340,6 +482,33 @@ def test_assigned_names(name, form):
         "task-management-board risk-assessment-document sk-learn-tutorial-pages",
         "npm_config_registry hf_hub_download_with_progress pypi-publish-to-index",
         "@pytest.fixture and a @ b",
+        # Near what the newer patterns look for
+        "Authorization: Bearer $TOKEN",
+        "curl -H 'Authorization: token ${GITHUB_TOKEN}' https://x",
+        "https://x/?key=documentation-page",
+        '<input name="password" placeholder="Enter it here">',
+        "PRIMARY_KEY=customer CACHE_KEY: user-profile MAX_KEY = 1000000",
+        "SORT_KEY='created' PARTITION_KEY=\"region\" FOREIGN_KEY=account_id",
+        "MAX_KEY_LENGTH=4096000 SSH_KEY_PATH=/etc/ssh/key PASS_COUNT=1234567",
+        "--- PASS: TestSomething (0.00s) PASS: everything",
+        "bypass: everything compass=northward passes: seventeen",
+        "public_key: something dict_key=something keyboard: something",
+        "aws configure set region eu-west-1x",
+        "npm config set registry https://registry.example.com",
+        "ENV NODE_VERSION 20.10.0 and set -x PATH /usr/local/bin",
+        "define('WP_DEBUG_LOG', 'some/where')",
+        "curl -XPUT http://example.com:9200/index -HUser-Agent:something",
+        "java -Dsun.option:value -unit:something",
+        "name = String::from('something'); x = os.getenv('HOME', '/home/x')",
+        "token = process.env.API_TOKEN;",
+        "token = os.getenv('TOKEN', '')",
+        'password = """"""',
+        "dapi_client_for_the_database_and_more rubygems_version_requirement_for_all",
+        "configd_something_with_a_long_name pplx- r8_ ntn_ sbp_ PMAK- figd_ glsa_",
+        "https://example.com/bot123:short/ and /bots/123456789",
+        "first_pass = something render_pass: shadowmap second_pass = 'the rest'",
+        f"{BEGIN} was removed in {'0a1b2c3d' * 5}, or in {'0a1b2c3d' * 8}.",
+        "f(B x) \\033 and u001b(B",
         "-----BEGIN CERTIFICATE-----\nMIIabc\n-----END CERTIFICATE-----",
         f"password={HIDDEN}) {HIDDEN} {ADDRESS} token: '{ADDRESS}'",
         f"Authorization: Bearer {HIDDEN} https://u:{HIDDEN}@example.com",
@@ -359,6 +528,9 @@ def test_a_second_time_changes_nothing():
         *("-----BEGIN PRIVATE KEY-----", "[", "]", "1", "\x1b[1m", "%3D", "::", "=="),
         *("Cookie: ", "a=", " -u ", " --password ", " -b ", "?key=", "_KEY", "value"),
         *(AWS_ID, AWS_SECRET, "string", "tokens", "machine ", "IDENTIFIED BY ", "("),
+        *("curl ", " -sSu ", "ENV ", "set -x ", "config set ", "define('", "_pass"),
+        *("Private-Lines: 8", "Private-MAC: ", "process.env.X", " || ", "SecretStr("),
+        *("getenv('A', ", "$", '"""', "CACHE_KEY", "\x1b(B", "+ ", "0a1b" * 10, "/bot"),
         *("login ", "\\\\\\", ",", '"auth"', "hooks.slack.com/services/", "\u200b"),
     ]
     rng = random.Random(1)
@@ -522,6 +694,38 @@ HOSTILE += [
     "password=a(b)",
 ]
 HOSTILE += [
+    *("Private-Lines: 8\n", f"Private-Lines: 8 {'a' * 39} ", "Private-Lines: 8 P"),
+    *(f"{BEGIN} {'a' * 39} ", "---- BEGIN SSH2 PRIVATE KEY ----", "---- "),
+    *("\x1b(", "\\033(", "curl ", "curl -", "curl -u", "curl -ua:", "curl -ssssu "),
+    *(
+        "--password=",
+        "--pass ",
+        "password = x1x1(",
+        "password , value",
+        "password value",
+    ),
+    *("password=SecretStr(", "password=getenv('a", "password=getenv('a',"),
+    *(
+        "password=process.env.a",
+        "password=process.env.a ||",
+        'password="""',
+        "password=$'",
+    ),
+    *("set -x ", "set -x a", "config set ", "config set a_key", "ENV ", "ENV API_KEY "),
+    *("define('", "define('API_KEY", "define('API_KEY',"),
+    *(
+        "PASS=",
+        "_pass",
+        "_PASS_",
+        "CACHE_KEY=",
+        "CACHE_KEY=a-",
+        "CACHE_KEY_",
+        "signing",
+    ),
+    *("/bot", "/bot1234567:", "/bot1234567:a", "?key=a-", "Authorization: Bearer $A"),
+    *("dapi", "dapi0", "figd_", "rubygems_0", "ATATT3", "glsa_a"),
+]
+HOSTILE += [
     BEGIN + after for after in ("\n", "\\\\n", "MII", "|1\t", "-", "\n-----END|")
 ]
 HOSTILE = [unit.strip().replace("|", " ") for unit in HOSTILE if unit.strip()]
@@ -532,6 +736,10 @@ WORST = {
     secret_patterns.INVISIBLE: "\x1b[1",
     secret_patterns.PRIVATE_KEY: "-----BEGIN PRIVATE KEY-----",
     secret_patterns.ASSIGNED: "password",
+    secret_patterns.PUTTY_KEY: f"Private-Lines: 8 {'a' * 39} ",
+    secret_patterns.NAMED_BEFORE: "set -x a_key",
+    secret_patterns.CURL_USER: "curl -su a ",
+    secret_patterns.TELEGRAM: "/bot1234567:a",
     secret_patterns.DOCKER_AUTH: '"auth":"a',
     secret_patterns.OPTION: "--password",
     secret_patterns.USER_OPTION: " -u a:",
@@ -573,7 +781,7 @@ def test_two_megabytes_take_seconds(unit):
 @pytest.mark.parametrize("unit", [*HOSTILE, f"{AWS_ID},"])
 def test_hostile_text_takes_no_time(unit):
     """Smaller, but growth with the square of the size would still take far longer."""
-    assert _seconds(unit, 50_000) < 2
+    assert _seconds(unit, 30_000) < 0.75
 
 
 def test_cut_leaves_short_text_whole():

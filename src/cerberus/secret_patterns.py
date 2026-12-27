@@ -15,8 +15,8 @@ ADDRESS = "[address]"
 # Colours and other terminal codes, also as JSON or a shell writes them, and
 # characters of no width. They would split a name or a token.
 INVISIBLE = re.compile(
-    r"\x1b(?:\[[0-?]*+[ -/]*+[@-~]|\][^\x07\x1b]*+(?:\x07|\x1b\\))?+"
-    r"|\\{1,3}(?:(?i:u001b|x1b)|033|e)\[[0-?]*+[ -/]*+[@-~]"
+    r"\x1b(?:\[[0-?]*+[ -/]*+[@-~]|\][^\x07\x1b]*+(?:\x07|\x1b\\)|[()][0-9A-Z])?+"
+    r"|\\{1,3}(?:(?i:u001b|x1b)|033|e)(?:\[[0-?]*+[ -/]*+[@-~]|[()][0-9A-Z])"
     r"|[\u00ad\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]"
 )
 SURROGATE = re.compile(r"[\ud800-\udfff]")
@@ -28,7 +28,8 @@ _QUOTE = r"\\{0,3}[\"'`]"  # with backslashes in JSON within JSON
 _BACKSLASH = rf"\\(?!\\{{0,2}}[nrt\"'`]){_NEW}"
 _GAP = r"[ \t]{0,20}+"
 
-_KEY_LABEL = r"[A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?"
+_KEY_LABEL = r"[A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?[- ]----"
+_KEY_END = rf"----[- ]END {_KEY_LABEL}"
 # What can stand between the lines of a key: quotes, breaks as JSON, URLs and
 # HTML write them, and what numbers or quotes a line.
 _KEY_WRAPPING = (
@@ -36,13 +37,22 @@ _KEY_WRAPPING = (
     r"|\d{1,6}(?:[\t:]|\u2192))*+"
 )
 _KEY_TEXT = r"(?:MII|[A-Za-z0-9+/]{16}|Proc-Type:|DEK-Info:|Version:|Comment:)"
+# Or a long run of base64 soon after, whatever comes between. Not a hash.
+_KEY_SOON = (
+    r"(?:(?!----[- ]BEGIN ).){0,400}?(?<![A-Za-z0-9+/])"
+    r"(?![0-9a-f]{40,128}+(?![A-Za-z0-9+/]))[A-Za-z0-9+/]{40}"
+)
 PRIVATE_KEY = re.compile(
-    rf"-----BEGIN {_KEY_LABEL}-----(?:"
+    rf"----[- ]BEGIN {_KEY_LABEL}(?:"
     # To its end, if that comes before another start.
-    rf"[^-]*+(?:-(?!----(?:BEGIN |END {_KEY_LABEL}-----))[^-]*+)*+"
-    rf"-----END {_KEY_LABEL}-----"
+    rf"[^-]*+(?:-(?!---[- ](?:BEGIN |END {_KEY_LABEL}))[^-]*+)*+{_KEY_END}"
     # Without an end only if a key follows, and not just talk of one.
-    rf"|(?={_KEY_WRAPPING}{_KEY_TEXT}).*)",
+    rf"|(?={_KEY_WRAPPING}{_KEY_TEXT}|{_KEY_SOON}).*)",
+    re.DOTALL,
+)
+PUTTY_KEY = re.compile(
+    rf"Private-Lines:[ \t]*+\d(?={_KEY_SOON})"
+    r"(?:[^P]*+(?:P(?!rivate-(?:Lines|MAC):)[^P]*+)*+Private-MAC:[ \t]*+\w*+|.*)",
     re.DOTALL,
 )
 
@@ -50,7 +60,8 @@ PRIVATE_KEY = re.compile(
 def _quoted(least: int) -> str:
     """A quoted value, up to that quote or the end of the line."""
     return (
-        rf"(?P<quote>{_QUOTE})(){_NEW}"
+        r"(?:\$(?='))?(?P<quote>(?:\\{0,3}\"){3}|(?:\\{0,3}'){3}"
+        rf"|{_QUOTE})(){_NEW}"
         rf"(?:(?!(?P=quote))(?:\\.|[^\\\n])){{{least},}}+"
     )
 
@@ -61,10 +72,13 @@ _TYPES = (
     r"|final|list|dict)"
 )
 _NOT_A_TYPE = rf"(?!{_TYPES}(?:[;,)\]}}?|=\s]|\Z))"
-# A whole call or subscript, with at most one more level of brackets in it.
+_ENVIRONMENT = rf"process\.env(?:\.\w{{1,60}}+|\[{_QUOTE}\w{{1,60}}+{_QUOTE}\])"
 _INNER = r"(?>[^()\[\]\n]|\([^()\[\]\n]{0,200}+\)|\[[^()\[\]\n]{0,200}+\]){0,200}+"
+# A whole call or subscript, with at most one more level of brackets in it. Four
+# digits before the bracket make it random instead.
 _CODE = (
-    rf"[a-z_][\w.:]{{0,100}}+(?:\({_INNER}\)|\[(?!redacted\]|address\]){_INNER}\])"
+    rf"(?:{_ENVIRONMENT}|(?!(?:[a-z_.:]{{0,100}}+\d){{4}})[a-z_][\w.:]{{0,100}}+"
+    rf"(?:\({_INNER}\)|\[(?!redacted\]|address\]){_INNER}\]))"
     r"(?=[\s;,)]|\Z)"
 )
 # A type of any name, before a value that is hidden already.
@@ -84,7 +98,7 @@ _TYPE = (
 )
 # A type of another name counts only before a quoted value.
 _TYPED = (
-    rf"(?:(?:[?!]?{_GAP}:{_GAP}|(?<=[ \t]))"
+    rf"(?:(?:[?!]?{_GAP}:{_GAP}|(?<=[ \t])(?<![\"'`][ \t]))"
     rf"(?:{_TYPE}|[a-z_][\w.]{{0,60}}+(?={_GAP}={_GAP}{_QUOTE})){_GAP}(?==(?!=)))?"
 )
 # Numbers and settings of how many tokens there are.
@@ -94,22 +108,55 @@ _NOT_A_COUNT = (
     r"(?:\d[\d_.,]{0,30}+k?(?![\w-])"
     r"|[a-z_]\w{0,60}+(?:\.[a-z_]\w{0,60}+){1,6}(?![\w(])))"
 )
+# After the names of keys that are not secret, a plain word or number as value.
+_PLAIN_KEY = (
+    r"(?<=(?:PRIMARY|FOREIGN)_KEY)|(?<=CACHE_KEY)|(?<=MAX_KEY)|(?<=SORT_KEY)"
+    r"|(?<=PARTITION_KEY)"
+)
+_PLAIN_VALUE = (
+    rf"\w{{0,40}}+(?:{_QUOTE})?\]?{_GAP}(?::=|[:=]){_GAP}(?:{_QUOTE})?"
+    r"(?:[A-Za-z][A-Za-z_-]{0,60}+|\d[\d_.]{0,30}+)(?=[\s\"'`,;)}\\]|\Z)"
+)
+# After _KEY or _PASS, what makes it a setting that is not the secret itself.
+_NOT_A_SECRET = (
+    r"(?!_(?:LEN|SIZE|PREFIX|PATH|FILE|DIR|ID|NAME|TYPE|COUNT|URL|BITS|FORMAT"
+    r"|PATTERN|VAULT|THROUGH|RATE)(?:[^A-Z]|GTH|S\b|\Z))"
+)
+# Looking first for the letters they start with doubles the speed. So a name that
+# depends on what is before it looks behind only after its own letters.
 _NAME = (
-    r"(?:passw(?:or)?d|passphrase|pwd|secret|credential|client-key-data"
+    r"(?=[acdehmpst_])(?:passw(?:or)?d|passphrase|pwd|secret|credential|client-key-data"
     rf"|(?:api|access|private|account|auth)[ _-]?key|token{_NOT_A_COUNT}"
-    r"|_auth(?=[ \t]{0,20}=)|(?-i:_(?:KEY|PASS|AUTH)(?![A-Za-z0-9_])))"
+    r"|(?:signing|encryption|decryption|master|hmac)[_-]?key"
+    r"|_auth(?=[ \t]{0,20}=)|(?-i:_AUTH(?![A-Za-z0-9_])"
+    rf"|_KEY(?![A-Za-z0-9]){_NOT_A_SECRET}(?!(?:{_PLAIN_KEY}){_PLAIN_VALUE})"
+    r"|(?:PASS(?<![A-Za-z]PASS)|PGPASS)(?=[ \t]{0,20}=)|Pass(?<=[a-z]Pass)(?![a-z])"
+    rf"|pass(?<![\w-]pass)(?=(?:{_QUOTE})?{_GAP}[:=]{_GAP}{_QUOTE}))"
+    r"|_pass(?<!first_pass)(?<!second_pass)(?<!two_pass)(?<!render_pass)"
+    rf"(?![a-z0-9]){_NOT_A_SECRET})"
 )
 # As in environ["NAME"], **Name:** or `aws configure`, which shows [None].
 _AFTER_NAME = (
     rf"[\w-]{{0,40}}+(?:{_QUOTE})?\]?\*{{0,2}}(?:[ \t]{_NEW}\[[^\]\n]{{0,40}}\])?{_GAP}"
 )
-_VALUE_KEY = rf",?\s{{1,40}}+(?:{_QUOTE})?value(?:{_QUOTE})?{_GAP}[:=]"  # Kubernetes
+# As in Kubernetes, also on one line or in a diff.
+_VALUE_KEY = (
+    r"(?:,\s{0,40}+|\s{1,40}+|(?<=[ \t]))(?:[+-]\s{0,40}+)?"
+    rf"(?:{_QUOTE})?value(?:{_QUOTE})?{_GAP}[:=]"
+)
 _AFTER_OPERATOR = rf"\*{{0,2}}+{_GAP}"
+# Code with the secret in it, or with one to fall back on.
+_LITERAL_IN_CODE = (
+    rf"(?:(?:[a-z_]\w{{0,30}}+\.)?(?:Secret(?:Str|Bytes)|String::from)\({_GAP}b?"
+    r"|(?:[a-z_]\w{0,30}+\.){0,2}(?:getenv|env|environ\.get|env\.get)"
+    rf"\({_GAP}{_QUOTE}[^\"'`\\\n]{{1,100}}+{_QUOTE}{_GAP},{_GAP}(?:default=)?"
+    rf"|{_ENVIRONMENT}{_GAP}(?:\|\||\?\?){_GAP})"
+)
 
 ASSIGNED = re.compile(
     rf"{_NAME}{_AFTER_NAME}{_TYPED}(?:"
     rf"(?>=>|:=|[!=]?==?|[?+]=|::?|{_VALUE_KEY}){_AFTER_OPERATOR}"
-    rf"(?:{_quoted(6)}|\[(?=\s{{0,20}}{_QUOTE})()[^\]]{{6,}}+)"
+    rf"(?:(?:{_LITERAL_IN_CODE})?{_quoted(6)}|\[(?=\s{{0,20}}{_QUOTE})()[^\]]{{6,}}+)"
     # A path or a comparison looks the same as an assignment without quotes.
     rf"|(?>=>|:=|[?+]?=(?!=)|:(?!:)|{_VALUE_KEY}){_AFTER_OPERATOR}{_NOT_CODE_UNLESS_SETTING}{_BARE})",
     re.IGNORECASE,
@@ -119,15 +166,33 @@ DOCKER_AUTH = re.compile(
 )
 OPTION = re.compile(
     r"(?<![\w-])--[\w-]{0,30}?"
-    rf"(?:password|passphrase|token|secret|api-key)[ \t]{{1,20}}+(?!-)"
+    r"(?:passw(?:or)?d|(?<=-)pass|passphrase|token|(?:api|access|secret)[_-]?key"
+    r"|secret)(?:[ \t]{1,20}+(?!-)|=)"
     rf"(?:{_quoted(6)}|{_BARE})",
     re.IGNORECASE,
 )
+# A name with its value after a space or a comma: for aws, npm, fish, Docker, PHP.
+NAMED_BEFORE = re.compile(
+    r"(?:\b(?:configure|config)[ \t]{1,9}set[ \t]{1,9}+(?:-[\w=-]{1,60}[ \t]{1,9}+){0,3}"
+    r"|\bset[ \t]{1,9}+(?:--?[a-z]{1,10}[ \t]{1,9}+){1,3}|(?-i:\bENV)[ \t]{1,9}+"
+    rf"|\bdefine\({_GAP}{_QUOTE}(?=[\w-]{{1,100}}{_QUOTE}{_GAP},{_GAP}{_QUOTE}))"
+    rf"[^\s\"'`=,]{{0,100}}?{_NAME}[\w-]{{0,40}}+"
+    rf"(?:{_QUOTE}{_GAP},{_GAP}|[ \t]{{1,9}}+(?![=-]))(?:{_quoted(6)}|{_BARE})",
+    re.IGNORECASE,
+)
 USER_OPTION = re.compile(
-    r"(?<![^\s\"'(=])(?:-u[ \t]{1,9}+|--user[ \t=]{1,9}+)(?:"
+    r"(?<![^\s\"'(=])(?:-[uU][ \t]{1,9}+|--(?:proxy-)?user[ \t=]{1,9}+)(?:"
     rf"(?P<quote>{_QUOTE})[^\s:\"'/\[]{{1,100}}:(){_NEW}(?:(?!(?P=quote))[^\n])++"
     r"|[^\s:\"'/\[]{1,100}:(?!\d{1,5}(?![^\s\"']))"  # not a port or group
     rf"(){_NEW}[^\s\"']++)"
+)
+# For curl also right after the option, which can end several without a value.
+CURL_USER = re.compile(
+    r"(?<![\w:])curl(?=\s)(?:(?!curl\s)(?:[^\n]|(?<=\\)\n))*?"
+    r"(?<=[\s\"'])-[a-zA-Z0-9#]{0,9}(?<![^\-0-9#aBfgGiIjJklLMnNOpqRsSvVZ])[uU]"
+    r"[ \t]{0,9}+(?:"
+    rf"(?P<quote>{_QUOTE})[^\s:\"'/\[]{{1,100}}:(){_NEW}(?:(?!(?P=quote))[^\n])++"
+    rf"|[^\s:\"'/\[]{{1,100}}:(){_NEW}[^\s\"']++)"
 )
 STATEMENT = re.compile(
     r"\b(?:password|identified\s{1,9}(?:with\s{1,9}\S{1,60}\s{1,9})?by"
@@ -142,9 +207,10 @@ NETRC = re.compile(
 # The rest of a line, or of what is quoted, with quotes after = as in Digest.
 _REST = rf"(?:=\\{{0,3}}\"(?=[\w/+])[^\"\n]*\"|[^\n\r\"'`\\]|{_BACKSLASH})++"
 _AS_HEADER = rf"(?:{_QUOTE})?{_GAP}[:=]{_GAP}(?:{_QUOTE})?"
+_VARIABLE = r"\$(?-i:[A-Z_][A-Z0-9_]*+|\{[A-Z_][A-Z0-9_]*+\})(?=[\s\"'`\\]|\Z)"
+_SCHEME = r"(?:bearer|basic|token|digest|negotiate|apikey|aws4-hmac-sha256)[ \t]{1,20}"
 AUTHORIZATION = re.compile(
-    rf"authorization{_AS_HEADER}"
-    r"(?:(?:bearer|basic|token|digest|negotiate|apikey|aws4-hmac-sha256)[ \t]{1,20})?+"
+    rf"authorization{_AS_HEADER}(?!{_SCHEME}{_VARIABLE})(?:{_SCHEME})?+"
     rf"(){_NEW}{_NOT_CODE}{_REST}",
     re.IGNORECASE,
 )
@@ -167,6 +233,8 @@ SCHEME = re.compile(
 URL_PASSWORD = re.compile(rf"://[^\s/:@\"'<>]*+:(){_NEW}[^\s/\"'<>]+(?=@)")
 URL_PARAMETER = re.compile(
     r"(?:[?&]|&amp;|\\u0026)(?:key|sig|code|[\w-]{0,40}signature)="
+    # Not words of a page's name.
+    r"(?!(?-i:[a-z]{1,30}+(?:-[a-z]{1,30}+){1,8}+)(?:[\s&\"'`<>#\\\[)]|\Z))"
     r"()[^\s&\"'`<>#\\\[]{12,}+",
     re.IGNORECASE,
 )
@@ -174,6 +242,7 @@ WEBHOOK = re.compile(
     r"(?:hooks\.slack\.com/(?:services|workflows|triggers)"
     r"|discord(?:app)?\.com/api(?:/v\d{1,3})?/webhooks)/()[\w/-]{10,}+"
 )
+TELEGRAM = re.compile(r"/bot()\d{5,12}:[\w-]{30,}+")
 
 _AWS_ID = r"(?<![A-Za-z0-9])A(?:KI|SI)A[A-Z0-9]{16}(?![A-Za-z0-9])"
 _AWS_SECRET = r"(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{40}(?![A-Za-z0-9+/=])"
@@ -199,7 +268,9 @@ DISTINCT_TOKEN = re.compile(
     r"|AIza[\w-]{35,}+"
     r"|whsec_[A-Za-z0-9+/=]{20,}+"
     r"|GOCSPX-[\w-]{20,}+"
-    r"|(?:dop_v1|shpat|lin_api)_[A-Za-z0-9]{20,}+"
+    r"|(?:dop_v1|shpat|shpss|lin_api|lin_oauth)_[A-Za-z0-9]{20,}+"
+    r"|(?:dckr_pat_|sb_secret_|gldt-|PMAK-)[\w-]{20,}+"
+    r"|ATATT3[\w=-]{20,}+"
     r"|nvapi-[\w-]{20,}+"
     r"|AGE-SECRET-KEY-1[A-Z0-9]{20,}+"
 )
@@ -215,7 +286,10 @@ TOKEN = re.compile(
     r"|SG\.[\w-]{16,}+\.[\w-]{16,}+"
     r"|(?:ya29|hvs)\.[\w.-]{20,}+"
     r"|1//0[\w-]{20,}+"
-    r"|(?:xai-|gsk_)[A-Za-z0-9]{20,}+"
+    r"|(?:xai-|gsk_|ntn_|pplx-|r8_)[A-Za-z0-9]{20,}+"
+    r"|glsa_[A-Za-z0-9]{20,}+\w*+"
+    r"|figd_[\w-]{20,}+"
+    r"|(?:dapi|sbp_|rubygems_)[0-9a-f]{32,}+(?![A-Za-z0-9])"
     r")"
 )
 
@@ -245,11 +319,17 @@ def _hide_address(match: re.Match) -> str:
 # Hints, one of which is in any text that matches, in lower case; then what to
 # replace, and with what. The order matters: a value is hidden whole before a
 # part of it is recognised.
+KEY_RULES = (
+    (("private key",), PRIVATE_KEY, _hide),
+    (("private-lines",), PUTTY_KEY, _hide),
+)
 RULES = (
-    (("-u",), USER_OPTION, _keep_name),
+    *KEY_RULES,
+    (("curl",), CURL_USER, _keep_name),
+    (("-u", "-user"), USER_OPTION, _keep_name),
+    (("set", "env", "define"), NAMED_BEFORE, _keep_name),
     (
-        ("passw", "passphrase", "pwd", "secret", "credential", "key", "token")
-        + ("_pass", "_auth"),
+        ("pass", "pwd", "secret", "credential", "key", "token", "_auth"),
         ASSIGNED,
         _keep_name,
     ),
@@ -263,18 +343,21 @@ RULES = (
     (("bearer", "basic", "token"), SCHEME, _keep_name),
     (("key=", "sig=", "code=", "signature="), URL_PARAMETER, _keep_name),
     (("hooks.slack.com", "webhooks"), WEBHOOK, _keep_name),
+    (("/bot",), TELEGRAM, _keep_name),
     (("akia", "asia"), AWS_SECRET, _keep_name),
     (
         ("sk-ant-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "glpat-")
         + ("glrt-", "xox", "xapp-", "aiza", "whsec_", "gocspx-", "dop_v1_", "shpat_")
-        + ("lin_api_", "nvapi-", "age-secret-key-1"),
+        + ("lin_api_", "nvapi-", "age-secret-key-1", "shpss_", "lin_oauth_")
+        + ("dckr_pat_", "sb_secret_", "gldt-", "pmak-", "atatt3"),
         DISTINCT_TOKEN,
         _hide,
     ),
     (("eyj",), JWT, _hide),
     (
         ("sk-", "akia", "asia", "k_live_", "k_test_", "npm_", "pypi-", "hf_", "sg.")
-        + ("ya29.", "hvs.", "1//0", "xai-", "gsk_"),
+        + ("ya29.", "hvs.", "1//0", "xai-", "gsk_", "ntn_", "pplx-", "r8_", "glsa_")
+        + ("figd_", "dapi", "sbp_", "rubygems_"),
         TOKEN,
         _hide,
     ),

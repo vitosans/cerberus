@@ -11,7 +11,7 @@ from cerberus.secret_patterns import (
     ADDRESS,
     HIDDEN,
     INVISIBLE,
-    PRIVATE_KEY,
+    KEY_RULES,
     RULES,
     SURROGATE,
 )
@@ -59,20 +59,20 @@ class _Progress(NamedTuple):
 
 def _redacted(text: str, end: int, one_line: bool = False) -> _Progress:
     found = _Progress(text, end).tidy(INVISIBLE, "").tidy(SURROGATE, "\ufffd")
-    found = found.replace(PRIVATE_KEY, lambda match: HIDDEN)  # it needs its lines
     if one_line:
+        found = _with_rules(found, KEY_RULES)  # they need their lines
         found = found.tidy(_SPACE, " ")
     for _ in range(_MOST_PASSES):
         before = found.count
-        found = _with_rules(found)
+        found = _with_rules(found, RULES)
         if found.count == before:
             break
     return found
 
 
-def _with_rules(found: _Progress) -> _Progress:
+def _with_rules(found: _Progress, rules: tuple) -> _Progress:
     lower = found.text.lower()  # looking for a hint is far faster than a pattern
-    for hints, pattern, replacement in RULES:
+    for hints, pattern, replacement in rules:
         if any(hint in lower for hint in hints):
             found = found.replace(pattern, replacement)
     return found
