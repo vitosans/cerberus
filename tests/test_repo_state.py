@@ -1,0 +1,400 @@
+import json
+import os
+import shlex
+import subprocess
+import time
+from pathlib import Path
+
+import pytest
+from fakes import assert_stops, fake_tool, read_pids
+
+from cerberus.redact import ADDRESS, HIDDEN
+from cerberus.repo_state import RepoState, repo_state
+
+# Invented, and put together here so that no scanner takes it for a real one.
+SECRET = "ghp_" + "a1B2c3D4e5F6" * 3
+EMAIL = "someone@secret.example"
+
+
+@pytest.fixture(autouse=True)
+def private_git(home, monkeypatch):
+    """Without the machine's own configuration, and away from its home."""
+    for name in [name for name in os.environ if name.startswith("GIT_")]:
+        monkeypatch.delenv(name)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(home))
+
+
+def git(folder, *args):
+    who = ("-c", "user.name=Invented", "-c", "user.email=invented@example.com")
+    command = ("git", "-C", folder, *who, *args)
+    subprocess.run(command, check=True, capture_output=True)
+
+
+def commit(folder, subject):
+    git(folder, "commit", "--allow-empty", "-m", subject)
+
+
+@pytest.fixture
+def repo(home):
+    folder = home / "repo"
+    folder.mkdir()
+    git(folder, "init", "-b", "main")
+    return folder
+
+
+@pytest.fixture
+def followed(home, repo):
+    """The repository, 2 ahead of and 1 behind another one that it follows."""
+    commit(repo, "first")
+    other = home / "other"
+    git(home, "clone", repo, other)
+    commit(repo, "theirs")
+    git(other, "fetch")
+    commit(other, "second")
+    commit(other, "third")
+    return other
+
+
+def test_a_branch_that_follows_another(followed):
+    (followed / "new").touch()
+
+    state = repo_state(followed)
+
+    assert state.commits[0][:7].isalnum()
+    subjects = [line.partition(" ")[2] for line in state.commits]
+    assert subjects == ["third", "second", "first"]
+    expected = RepoState("main", "origin/main", 2, 1, ("? new",), 0, state.commits)
+    assert state == expected
+
+
+def test_a_branch_that_follows_none(repo):
+    commit(repo, "first")
+
+    state = repo_state(repo)
+
+    assert (state.branch, state.upstream) == ("main", None)
+    assert (state.ahead, state.behind) == (None, None)
+
+
+def test_an_upstream_that_is_gone(followed):
+    git(followed, "update-ref", "-d", "refs/remotes/origin/main")
+
+    state = repo_state(followed)
+
+    assert state.upstream == "origin/main"
+    assert (state.ahead, state.behind) == (None, None)
+
+
+def test_a_detached_head(repo):
+    commit(repo, "first")
+    git(repo, "checkout", "--detach")
+
+    state = repo_state(repo)
+
+    assert state.branch is None
+    assert len(state.commits) == 1
+
+
+def test_no_commits(repo):
+    assert repo_state(repo) == RepoState("main", None, None, None, (), 0, ())
+
+
+def test_the_last_eight_commits(repo):
+    for number in range(10):
+        commit(repo, f"number {number}")
+
+    commits = repo_state(repo).commits
+
+    assert [line[-1] for line in commits] == list("98765432")
+
+
+def test_kinds_of_change(repo):
+    for name in ("changed", "gone", "moved", "staged"):
+        (repo / name).write_text(f"{name}\n" * 9)
+    git(repo, "add", ".")
+    commit(repo, "first")
+    (repo / "changed").write_text("x")
+    (repo / "gone").unlink()
+    git(repo, "mv", "moved", "to")
+    (repo / "staged").write_text("x")
+    git(repo, "add", "staged")
+    (repo / "staged").write_text("xy")
+    (repo / "added").touch()
+    git(repo, "add", "added")
+    (repo / "added").write_text("x")
+
+    assert set(repo_state(repo).changed) == {
+        *("M changed", "D gone", "D moved", "A to", "M staged", "AM added")
+    }
+
+
+def test_a_conflict(repo):
+    (repo / "a file").write_text("main")
+    git(repo, "add", ".")
+    commit(repo, "main")
+    git(repo, "checkout", "--orphan", "side")
+    (repo / "a file").write_text("side")
+    git(repo, "add", ".")
+    commit(repo, "side")
+    with pytest.raises(subprocess.CalledProcessError):
+        git(repo, "merge", "--allow-unrelated-histories", "main")
+
+    assert repo_state(repo).changed == ("AA a file",)
+
+
+def test_seen_from_a_folder_inside(repo):
+    (repo / "sub").mkdir()
+    (repo / "top").touch()
+
+    assert repo_state(repo / "sub").changed == ("? top",)
+
+
+def test_at_most_25_changes(repo):
+    for number in range(30):
+        (repo / f"file-{number:02}").touch()
+
+    state = repo_state(repo)
+
+    assert state.changed == tuple(f"? file-{number:02}" for number in range(25))
+    assert state.more_changed == 5
+
+
+@pytest.mark.parametrize(
+    ("name", "shown"),
+    [
+        (b"two  words", "two  words"),
+        (b"a\n# Forged", "a # Forged"),
+        (b"a\xffb", "a\ufffdb"),
+        (b"-> x", "-> x"),
+        (b"\x1b[31mred\x07", "red"),
+        ("a\u202eb".encode(), "ab"),
+        (f"key-{SECRET}".encode(), f"key-{HIDDEN}"),
+        (EMAIL.encode(), ADDRESS),
+    ],
+)
+def test_odd_paths(repo, name, shown):
+    (repo / os.fsdecode(name)).touch()
+    (repo / "zzz").touch()
+
+    assert repo_state(repo).changed == (f"? {shown}", "? zzz")
+
+
+def test_a_long_path_is_cut(repo):
+    folder = repo / ("a" * 150)
+    folder.mkdir()
+    (folder / ("b" * 150)).touch()
+    git(repo, "add", ".")
+
+    assert repo_state(repo).changed == (f"A {'a' * 150}/…",)
+
+
+@pytest.mark.parametrize(
+    ("subject", "shown"),
+    [
+        (f"use {SECRET} now", f"use {HIDDEN} now"),
+        (f"ask {EMAIL} now", f"ask {ADDRESS} now"),
+        ("red \x1b[31mtext\x07 \u202eback", "red text back"),
+        ("word " * 100, "word " * 23 + "word…"),
+    ],
+)
+def test_odd_subjects(repo, subject, shown):
+    commit(repo, subject)
+
+    (line,) = repo_state(repo).commits
+
+    found = line.partition(" ")[2]
+    assert len(found) <= 120
+    assert found == shown
+
+
+def test_odd_branch_and_upstream(repo):
+    commit(repo, "first")
+    git(repo, "branch", f"their-{EMAIL}")
+    git(repo, "checkout", "-b", f"mine-{SECRET}")
+    git(repo, "branch", "--set-upstream-to", f"their-{EMAIL}")
+
+    state = repo_state(repo)
+
+    assert state.branch == f"mine-{HIDDEN}"
+    assert state.upstream == ADDRESS
+    assert (state.ahead, state.behind) == (0, 0)
+
+
+@pytest.mark.parametrize("name", ["plain", "missing", "nul\0", "file"])
+def test_no_repository(home, name):
+    (home / "plain").mkdir()
+    (home / "file").touch()
+
+    assert repo_state(home / name) is None
+
+
+def test_a_bare_repository_has_no_state(home):
+    git(home, "init", "--bare", "bare")
+
+    assert repo_state(home / "bare") is None
+
+
+def test_no_git(repo, monkeypatch):
+    monkeypatch.setenv("PATH", str(repo))
+
+    assert repo_state(repo) is None
+
+
+def test_a_folder_that_no_longer_exists_as_the_current_one(home, monkeypatch):
+    gone = home / "gone"
+    gone.mkdir()
+    monkeypatch.chdir(gone)
+    gone.rmdir()
+
+    assert repo_state(Path("x")) is None
+
+
+def test_a_relative_folder(repo, monkeypatch):
+    monkeypatch.chdir(repo.parent)
+
+    assert repo_state(Path("repo")).branch == "main"
+
+
+def test_a_git_that_hangs_is_killed(home, repo, monkeypatch):
+    script = (
+        "import subprocess, time\n"
+        "child = subprocess.Popen(['sleep', '20'])\n"
+        f"with open({str(home / 'part')!r}, 'w') as file:\n"
+        "    file.write(f'{os.getpid()} {child.pid}')\n"
+        f"os.replace({str(home / 'part')!r}, {str(home / 'pids')!r})\n"
+        "time.sleep(20)"
+    )
+    fake_tool(home, "git", script)
+    monkeypatch.setenv("PATH", f"{home / 'bin'}:/usr/bin:/bin")
+    start = time.monotonic()
+
+    assert repo_state(repo, timeout=0.5) is None
+
+    assert time.monotonic() - start < 3
+    assert_stops(*read_pids(home / "pids"))
+
+
+def test_the_time_is_for_all_commands_together(home, repo, monkeypatch):
+    fake_tool(home, "git", "import time; time.sleep(0.4)")
+    monkeypatch.setenv("PATH", f"{home / 'bin'}:/usr/bin:/bin")
+    start = time.monotonic()
+
+    assert repo_state(repo, timeout=0.6) is None
+
+    assert time.monotonic() - start < 1
+
+
+def test_how_git_is_run(home, repo, monkeypatch):
+    fake_tool(home, "git", "sys.exit(0 if sys.stdin.read() == '' else 1)")
+    monkeypatch.setenv("PATH", f"{home / 'bin'}:/usr/bin:/bin")
+    monkeypatch.setenv("GIT_DIR", "/invented")
+    monkeypatch.setenv("GIT_TRACE", "/invented")
+
+    assert repo_state(repo) is None  # as it says nothing
+
+    record = json.loads((home / "git.json").read_text())
+    args, env = record["args"], record["env"]
+    assert "--no-optional-locks" in args
+    assert {"core.fsmonitor=false", "core.hooksPath=/dev/null"} <= set(args)
+    expected = {"GIT_TERMINAL_PROMPT": "0", "GIT_PAGER": "cat", "LC_ALL": "C"}
+    assert expected.items() <= env.items()
+    assert not {"GIT_DIR", "GIT_TRACE"} & set(env)
+
+
+def _runs(repo, mark):
+    """A command for git's configuration that leaves a mark."""
+    script = repo.parent / "leave-mark"
+    script.write_text(f"#!/bin/sh\ntouch {shlex.quote(str(mark))}\ncat\n")
+    script.chmod(0o755)
+    return str(script)
+
+
+@pytest.mark.parametrize(
+    "names",
+    [
+        ("core.fsmonitor",),
+        ("filter.odd=name.clean", "filter.odd=name.smudge"),
+        ("filter.odd=name.process",),
+        ("gpg.program",),
+        ("core.pager",),
+    ],
+)
+def test_the_repository_cannot_make_git_run_anything(home, repo, names):
+    (repo / "file").write_text("same size")
+    (repo / ".gitattributes").write_text("file filter=odd=name\n")
+    git(repo, "add", ".")
+    commit(repo, "first")
+    signed = "tree {0}\nauthor a <a> 1 +0000\ncommitter a <a> 1 +0000\n{1}\n\nsigned\n"
+    tree = subprocess.check_output(
+        ("git", "-C", repo, "rev-parse", "HEAD^{tree}"), text=True
+    ).strip()
+    signature = (
+        "gpgsig -----BEGIN PGP SIGNATURE-----\n \n x\n -----END PGP SIGNATURE-----"
+    )
+    made = subprocess.run(
+        ("git", "-C", repo, "hash-object", "-t", "commit", "-w", "--stdin"),
+        input=signed.format(tree, signature),
+        text=True,
+        check=True,
+        capture_output=True,
+    )
+    git(repo, "update-ref", "HEAD", made.stdout.strip())
+    mark = home / "mark"
+    for name in names:
+        git(repo, "config", name, _runs(repo, mark))
+    git(repo, "config", "filter.odd=name.required", "true")
+    git(repo, "config", "log.showSignature", "true")
+    (repo / "file").write_text("SAME SIZE")
+    mark.unlink(missing_ok=True)
+
+    state = repo_state(repo)
+
+    assert state.changed == ("M file",)
+    assert [line.partition(" ")[2] for line in state.commits] == ["signed"]
+    assert not mark.exists()
+
+
+def test_a_repository_inside_cannot_make_git_run_anything(home, repo):
+    inside = repo / "inside"
+    inside.mkdir()
+    git(inside, "init")
+    (inside / "file").write_text("same size")
+    (inside / ".gitattributes").write_text("file filter=odd\n")
+    git(inside, "add", ".")
+    commit(inside, "first")
+    git(repo, "add", "inside")
+    commit(repo, "first")
+    mark = home / "mark"
+    git(inside, "config", "filter.odd.clean", _runs(repo, mark))
+    (inside / "file").write_text("SAME SIZE")
+
+    assert repo_state(repo).changed == ()
+    assert not mark.exists()
+
+
+def test_configuration_does_not_change_what_is_read(repo):
+    (repo / "old").write_text("text\n" * 9)
+    git(repo, "add", ".")
+    commit(repo, "first")
+    git(repo, "mv", "old", "new")
+    (repo / "extra").touch()
+    git(repo, "config", "status.showUntrackedFiles", "no")
+    git(repo, "config", "status.renames", "copies")
+    git(repo, "config", "color.ui", "always")
+
+    assert set(repo_state(repo).changed) == {"D old", "A new", "? extra"}
+
+
+def test_nothing_is_written_in_the_repository(repo):
+    (repo / "file").write_text("x")
+    git(repo, "add", ".")
+    commit(repo, "first")
+    os.utime(repo / "file", (1, 1))
+    index = repo / ".git" / "index"
+    before = index.read_bytes()
+
+    repo_state(repo)
+
+    assert index.read_bytes() == before
