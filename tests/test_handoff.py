@@ -38,9 +38,9 @@ MARKER = re.compile(r"<!-- cerberus-brief id=([0-9a-f]{16}) label=(\w+) -->")
 
 
 @pytest.fixture(autouse=True)
-def tools(home, monkeypatch):
+def tools(home, monkeypatch, system):
     """Only fake tools, and what the fake ones need."""
-    monkeypatch.setenv("PATH", f"{home / 'bin'}:/usr/bin:/bin")
+    monkeypatch.setenv("PATH", f"{home / 'bin'}:{system}")
     for name in ("NO_COLOR", "PAGER", "VISUAL", "EDITOR", "COLORTERM"):
         monkeypatch.delenv(name, raising=False)
     for adapter in ADAPTERS.values():

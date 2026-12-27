@@ -58,7 +58,7 @@ def bare(text):
 
 
 @pytest.fixture(autouse=True)
-def environment(home, monkeypatch):
+def environment(home, monkeypatch, system):
     """Only fake tools, on a terminal that knows every colour."""
     for adapter in ADAPTERS.values():
         for name in adapter.scrub:
@@ -67,7 +67,7 @@ def environment(home, monkeypatch):
     monkeypatch.setenv("COLORTERM", "truecolor")
     monkeypatch.setenv("TERM", "xterm")
     monkeypatch.setenv("COLUMNS", "200")
-    monkeypatch.setenv("PATH", f"{home / 'bin'}:/usr/bin:/bin")
+    monkeypatch.setenv("PATH", f"{home / 'bin'}:{system}")
     for name in ("claude", "codex", "agy"):
         fake_tool(home, name, "sys.exit(1)")
 

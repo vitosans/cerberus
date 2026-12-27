@@ -37,9 +37,9 @@ print('STARTED', sys.argv[1:], 'cooked' if cooked else 'raw')
 
 
 @pytest.fixture(autouse=True)
-def tools(home, monkeypatch):
+def tools(home, monkeypatch, system):
     """Only fake tools, and what the fake ones need."""
-    monkeypatch.setenv("PATH", f"{home / 'bin'}:/usr/bin:/bin")
+    monkeypatch.setenv("PATH", f"{home / 'bin'}:{system}")
     monkeypatch.delenv("NO_COLOR", raising=False)
     for adapter in ADAPTERS.values():
         for name in adapter.scrub:

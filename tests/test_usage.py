@@ -72,8 +72,8 @@ def _claude_says(result=CLAUDE, is_error=False):
 
 
 @pytest.fixture
-def path(home, monkeypatch):
-    monkeypatch.setenv("PATH", f"{home / 'bin'}:/usr/bin:/bin")
+def path(home, monkeypatch, system):
+    monkeypatch.setenv("PATH", f"{home / 'bin'}:{system}")
 
 
 def _account(home, store, tool=Tool.CLAUDE, name=None, identity="id-1"):

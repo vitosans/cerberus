@@ -380,10 +380,10 @@ def test_a_tool_without_a_version_is_a_failure(healthy, script):
     assert found.status == "fail" and "hello" not in found.detail
 
 
-def test_slow_tools_are_stopped(healthy, monkeypatch):
+def test_slow_tools_are_stopped(healthy, monkeypatch, system):
     monkeypatch.setattr(doctor, "_TOOL_TIME", 1.0)
     pids = sleeping_claude(healthy.home)
-    monkeypatch.setenv("PATH", f"{healthy.home / 'bin'}:/usr/bin:/bin")
+    monkeypatch.setenv("PATH", f"{healthy.home / 'bin'}:{system}")
     begun = time.monotonic()
     found = [c for c in results(healthy) if c.group == "claude-work"]
     assert time.monotonic() - begun < 5
@@ -854,25 +854,25 @@ sys.exit(cli.main(sys.argv[1:]))
 
 
 @pytest.fixture
-def shell(home, tmp_path_factory):
+def shell(home, tmp_path_factory, system):
     """Run a line in a real shell, with a command that fails if it is given."""
     logs, steps = tmp_path_factory.mktemp("logs"), tmp_path_factory.mktemp("steps")
     own = steps / "cerberus-itself"
     own.write_text(CERBERUS.format(python=sys.executable, path=sys.path))
     for name in ("cp", "sed", "rm", "mv", "ln", "mkdir", "cerberus"):
-        real = own if name == "cerberus" else shutil.which(name, path="/usr/bin:/bin")
+        real = own if name == "cerberus" else shutil.which(name, path=system)
         script = STEP.format(home=shlex.quote(str(logs)), name=name, real=real)
         (steps / name).write_text(script)
     for path in steps.iterdir():
         path.chmod(0o755)
 
     def run(program, line, fail_at=0):
-        found = shutil.which(program, path="/usr/bin:/bin")
+        found = shutil.which(program, path=system)
         if found is None:
             pytest.skip(f"no {program}")
         (logs / "steps").write_text("")
         (logs / "fail-at").write_text(f"{fail_at}\n")
-        env = {**os.environ, "PATH": f"{steps}:/usr/bin:/bin"}
+        env = {**os.environ, "PATH": f"{steps}:{system}"}
         options = ["-f"] if program == "zsh" else ["--norc"]
         done = subprocess.run(
             [found, *options, "-c", line], env=env, capture_output=True, check=False

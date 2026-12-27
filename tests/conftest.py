@@ -1,7 +1,32 @@
+import os
+import shutil
+
 import pytest
 
 from cerberus.models import Account, Label, Tool
 from cerberus.store import Store
+
+# All that the stand-ins, and the lines that a person would paste, need.
+_PROGRAMS = (
+    *("bash", "cat", "cp", "false", "git", "ln", "mkdir", "mv", "ps", "rm", "sed"),
+    *("sh", "sleep", "touch", "true", "wc", "zsh"),
+)
+
+
+@pytest.fixture(scope="session")
+def system(tmp_path_factory):
+    """A folder of links to only these, as the system's own can hold real tools."""
+    folder = tmp_path_factory.mktemp("system")
+    for name in _PROGRAMS:
+        # The system's own first: another can be a wrapper that looks on PATH.
+        if found := shutil.which(name, path=os.defpath) or shutil.which(name):
+            (folder / name).symlink_to(found)
+    return folder
+
+
+@pytest.fixture(autouse=True)
+def no_real_tools(system, monkeypatch):
+    monkeypatch.setenv("PATH", str(system))
 
 
 @pytest.fixture

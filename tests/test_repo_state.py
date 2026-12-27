@@ -298,7 +298,7 @@ def test_a_relative_folder(repo, monkeypatch):
     assert repo_state(Path("repo")).branch == "main"
 
 
-def test_a_git_that_hangs_is_killed(home, repo, monkeypatch):
+def test_a_git_that_hangs_is_killed(home, repo, monkeypatch, system):
     script = (
         "import subprocess, time\n"
         "child = subprocess.Popen(['sleep', '20'])\n"
@@ -308,7 +308,7 @@ def test_a_git_that_hangs_is_killed(home, repo, monkeypatch):
         "time.sleep(20)"
     )
     fake_tool(home, "git", script)
-    monkeypatch.setenv("PATH", f"{home / 'bin'}:/usr/bin:/bin")
+    monkeypatch.setenv("PATH", f"{home / 'bin'}:{system}")
     start = time.monotonic()
 
     assert repo_state(repo, timeout=0.5) == Unreadable("git did not answer in time")
@@ -317,9 +317,9 @@ def test_a_git_that_hangs_is_killed(home, repo, monkeypatch):
     assert_stops(*read_pids(home / "pids"))
 
 
-def test_the_time_is_for_all_commands_together(home, repo, monkeypatch):
+def test_the_time_is_for_all_commands_together(home, repo, monkeypatch, system):
     fake_tool(home, "git", f"import time; time.sleep(0.4); print({str(repo)!r})")
-    monkeypatch.setenv("PATH", f"{home / 'bin'}:/usr/bin:/bin")
+    monkeypatch.setenv("PATH", f"{home / 'bin'}:{system}")
     start = time.monotonic()
 
     assert repo_state(repo, timeout=0.6) == Unreadable("git did not answer in time")
@@ -327,9 +327,9 @@ def test_the_time_is_for_all_commands_together(home, repo, monkeypatch):
     assert time.monotonic() - start < 1
 
 
-def test_how_git_is_run(home, repo, monkeypatch):
+def test_how_git_is_run(home, repo, monkeypatch, system):
     fake_tool(home, "git", f"sys.stdin.read() or print({str(repo)!r})")
-    monkeypatch.setenv("PATH", f"{home / 'bin'}:/usr/bin:/bin")
+    monkeypatch.setenv("PATH", f"{home / 'bin'}:{system}")
     monkeypatch.setenv("GIT_DIR", "/invented")
     monkeypatch.setenv("GIT_TRACE", "/invented")
 
@@ -426,7 +426,7 @@ def test_a_repository_inside_cannot_make_git_run_anything(home, repo):
     ],
 )
 def test_an_older_git_cannot_be_made_to_fetch(
-    home, repo, monkeypatch, settings, program
+    home, repo, monkeypatch, settings, program, system
 ):
     """One that does not know the variable against fetching what is missing."""
     (repo / "file").touch()
@@ -450,7 +450,7 @@ def test_an_older_git_cannot_be_made_to_fetch(
     real = shlex.quote(shutil.which("git"))
     older.write_text(f'#!/bin/sh\nunset GIT_NO_LAZY_FETCH\nexec {real} "$@"\n')
     older.chmod(0o755)
-    monkeypatch.setenv("PATH", f"{home / 'bin'}:/usr/bin:/bin")
+    monkeypatch.setenv("PATH", f"{home / 'bin'}:{system}")
 
     assert isinstance(repo_state(repo), Unreadable)
     assert not mark.exists()
@@ -473,7 +473,7 @@ def test_a_huge_subject_is_not_held(home, repo):
     assert peak < 2_000_000
 
 
-def test_very_many_changes_are_counted(home, repo, monkeypatch):
+def test_very_many_changes_are_counted(home, repo, monkeypatch, system):
     """More than what other commands may print."""
     name = " word" * 48
     script = (
@@ -486,7 +486,7 @@ def test_very_many_changes_are_counted(home, repo, monkeypatch):
         f"    print(*(f'? {{n:05}}{name}' for n in range(45_000)), sep='\\0', end='\\0')"
     )
     fake_tool(home, "git", script)
-    monkeypatch.setenv("PATH", f"{home / 'bin'}:/usr/bin:/bin")
+    monkeypatch.setenv("PATH", f"{home / 'bin'}:{system}")
 
     state = repo_state(repo)
 
@@ -495,10 +495,10 @@ def test_very_many_changes_are_counted(home, repo, monkeypatch):
     assert state.more_changed == 45_000 - 25
 
 
-def test_far_too_much_output_is_not_held(home, repo, monkeypatch):
+def test_far_too_much_output_is_not_held(home, repo, monkeypatch, system):
     script = f"print({str(repo)!r}, flush=True)\nwhile 'rev-parse' not in sys.argv: print('x' * 99999)"
     fake_tool(home, "git", script)
-    monkeypatch.setenv("PATH", f"{home / 'bin'}:/usr/bin:/bin")
+    monkeypatch.setenv("PATH", f"{home / 'bin'}:{system}")
     start = time.monotonic()
 
     assert repo_state(repo) == Unreadable("git could not read the repository")
