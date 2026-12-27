@@ -201,7 +201,9 @@ def _check_only_prompt(account: Account, rest: Sequence[str]) -> None:
     at all, after which it would not be an option.
     """
     given = (*account.extra_args, *rest)
-    if account.tool is Tool.AGY and {"--", "-i"} & set(given):
+    if account.tool is Tool.AGY and any(
+        each == "--" or each.startswith("-i") for each in given
+    ):
         raise CommandError(
             "The brief has to be the only prompt, and agy is given it with -i, so "
             "what it is given cannot have a -- or an -i of its own.",

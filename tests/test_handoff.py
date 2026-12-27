@@ -1160,6 +1160,9 @@ def test_arguments_for_agy_go_before_the_prompt(session, agy, home, hand_off):
         (("--",), ()),
         ((), ("--", "do this")),
         ((), ("-i", "do this")),
+        ((), ("-ido this",)),
+        ((), ("-i=do this",)),
+        (("-i=x",), ()),
     ],
 )
 def test_nothing_may_take_the_place_of_the_prompt_for_agy(
