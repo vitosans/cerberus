@@ -360,7 +360,8 @@ def test_continue_mentions_newer_session_elsewhere_but_stays(
     assert main(["continue"]) == 0
     assert started.argv == ["claude", "--resume", "mine"]
     error = one_error_line(capsys)
-    assert "codex" in error and "codex-home" in error and "11m" in error
+    assert "codex" in error and "11m" in error
+    assert "cerberus sessions codex-home" in error
     assert "secret" not in error
 
 
@@ -394,7 +395,54 @@ def test_continue_names_an_older_session_that_matches(
     assert started.calls == []
     error = capsys.readouterr().err
     assert "older session here is personal" in error
-    assert f"cerberus run {personal.name} -- --resume older" in error
+    assert f"cerberus sessions {personal.name}" in error
+    assert "--resume" not in error
+
+
+@pytest.mark.parametrize("newest", [WORK_ID, HOME_ID])
+def test_continue_asks_if_any_copy_of_a_codex_session_is_work(
+    store, home, folder, started, asked, newest
+):
+    """Codex gets an ID, and either file can be the one that it opens."""
+    codex = add(
+        store,
+        "codex-home",
+        Tool.CODEX,
+        Label.PERSONAL,
+        identity=HOME_ID,
+        home=home / ".codex",
+    )
+    store.set_identity_label(Tool.CODEX, WORK_ID, Label.WORK)
+    codex_sign_in(codex.home, HOME_ID)
+    path = codex_session(codex.home, folder, "same", newest)
+    older = HOME_ID if newest == WORK_ID else WORK_ID
+    copy = path.with_name("rollout-2026-12-24T10-00-00-copy.jsonl")
+    write_records(copy, codex_meta("same", str(folder), older), codex_user("Hi"))
+    os.utime(copy, (time.time() - 300,) * 2)
+    assert main(["continue", codex.name]) == 0
+    assert len(asked) == 1 and "work → personal" in asked[0]
+    assert started.argv == ["codex", "resume", "same"]
+
+
+def test_continue_names_no_older_copy_of_the_session_it_asked_about(
+    store, home, folder, capsys
+):
+    codex = add(
+        store,
+        "codex-home",
+        Tool.CODEX,
+        Label.PERSONAL,
+        identity=HOME_ID,
+        home=home / ".codex",
+    )
+    store.set_identity_label(Tool.CODEX, WORK_ID, Label.WORK)
+    codex_sign_in(codex.home, HOME_ID)
+    path = codex_session(codex.home, folder, "same", WORK_ID)
+    copy = path.with_name("rollout-2026-12-24T10-00-00-copy.jsonl")
+    write_records(copy, codex_meta("same", str(folder), HOME_ID), codex_user("Hi"))
+    os.utime(copy, (time.time() - 300,) * 2)
+    assert main(["continue", codex.name]) == 1
+    assert "older session" not in capsys.readouterr().err
 
 
 def test_continue_names_no_older_session_that_does_not_match(

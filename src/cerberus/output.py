@@ -13,6 +13,9 @@ _EMAIL = re.compile(rf"(?<![^{_BREAK}])[^{_BREAK}/@]+@[\w-]+(?:\.[\w-]+)+(?![\w@
 _QUOTED = re.compile(r"""(?<!\S)('(?:[^']|'"'"')*')(?=[\s.,;]|$)""")
 
 
+HIDDEN = "[hidden]"  # in place of an address
+
+
 def _is_control(char: str) -> bool:
     return unicodedata.category(char)[0] == "C" or char in "\u2028\u2029"
 
@@ -24,7 +27,7 @@ def without_controls(text: str) -> str:
 
 def clean(text: str) -> str:
     """Without addresses or control characters."""
-    return _EMAIL.sub("[hidden]", without_controls(text))
+    return _EMAIL.sub(HIDDEN, without_controls(text))
 
 
 def clean_advice(text: str) -> str:

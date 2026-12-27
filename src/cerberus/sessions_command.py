@@ -5,6 +5,7 @@ import os
 import shutil
 import sys
 import time
+from collections import defaultdict
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -33,7 +34,14 @@ def _rows(account: Account, store: Store, cwd: Path) -> tuple[Row, ...]:
         sessions = index.list(account, cwd)
     except OSError as error:
         raise cannot_list(account, error) from error
-    rows = tuple(Row(session, index.label(session, account)) for session in sessions)
+    copies = defaultdict(list)
+    for session in sessions:
+        copies[session.id].append(session)
+    labels = {
+        name: index.label_with_copies(same[0], same, account)
+        for name, same in copies.items()
+    }
+    rows = tuple(Row(session, labels[session.id]) for session in sessions)
     index.save()  # what label read of the sessions they came from
     return rows
 
@@ -90,6 +98,8 @@ def choose_session(
 
     None if nothing was chosen.
     """
+    if sys.stdout is None:
+        raise CommandError("cannot list the sessions: standard output is closed")
     rows = _rows(account, store, cwd)
     if as_json:
         _print(_as_json(rows))

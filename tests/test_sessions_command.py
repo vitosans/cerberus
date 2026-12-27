@@ -6,7 +6,17 @@ import sys
 import time
 
 import pytest
-from fakes import agy_database, agy_transcript, fake_tool, not_root, write_records
+from fakes import (
+    agy_database,
+    agy_transcript,
+    codex_meta,
+    codex_server,
+    codex_sign_in,
+    codex_user,
+    fake_tool,
+    not_root,
+    write_records,
+)
 from screen import Running, char_width
 
 from cerberus import cli, launch
@@ -281,7 +291,7 @@ def test_render_at_80_columns():
         " ▸ 1m  personal  ! title 1",
         "   2h  unknown   ! title 120",
         "",
-        " ! asks first, unless you agreed before",
+        " ! work/personal differs or is unknown",
         " ↑↓ choose  ⏎ resume  q quit",
     ]
 
@@ -552,7 +562,7 @@ def test_continue_and_sessions_start_through_the_same_function(
     assert calls == [("claude-home", None), ("claude-home", "office")]
 
 
-def test_the_newer_session_elsewhere_is_mentioned_too(
+def test_a_chosen_session_is_not_told_about_newer_ones(
     mixed, work, personal, folder, monkeypatch, capsys
 ):
     write(work, folder, "newer", work.identity)
@@ -563,4 +573,131 @@ def test_the_newer_session_elsewhere_is_mentioned_too(
         lambda account, _, store, cwd: SessionIndex(store).list(account, cwd)[0],
     )
     assert main(["sessions"]) == 0
-    assert "Newer session here: claude, account claude-work" in capsys.readouterr().err
+    assert capsys.readouterr().err == ""
+
+
+def test_a_no_to_a_chosen_session_suggests_no_other(
+    mixed, personal, folder, monkeypatch, capsys
+):
+    write(personal, folder, "older", personal.identity, age=9000)
+    monkeypatch.setattr(
+        cli,
+        "choose_session",
+        lambda account, _, store, cwd: SessionIndex(store).list(account, cwd)[1],
+    )
+    assert main(["sessions"]) == 1
+    assert capsys.readouterr().err == "Not started.\n"
+
+
+def test_titles_kept_by_an_older_version_are_read_again(
+    personal, folder, store, capsys
+):
+    write(personal, folder, "s1", personal.identity, title="Garden")
+    listed(capsys)
+    cache = store.state_folder / "sessions.json"
+    text = cache.read_text().replace("Garden", "jane.doe@secret.")
+    cache.write_text(json.dumps({**json.loads(text), "version": 4}))
+    assert [r["title"] for r in listed(capsys)] == ["Garden"]
+
+
+# Codex, whose IDs come from inside the files
+
+
+@pytest.fixture
+def codex(home, store):
+    """Personal, with a login that only codex itself can tell."""
+    account = Account(
+        "codex-home", Tool.CODEX, Label.PERSONAL, home / ".codex", identity="id-codex"
+    )
+    script = codex_server(home) + "    sys.exit()\n" + STARTED
+    fake_tool(home, "codex", script)
+    codex_sign_in(account.home, account.identity)
+    store.set_identity_label(Tool.CODEX, account.identity, Label.PERSONAL)
+    store.set_identity_label(Tool.CODEX, "id-office", Label.WORK)
+    store.save_account(account)
+    store.set_default(account.name)
+    return account
+
+
+def rollout(account, folder, name, session_id, owner, *, age, title):
+    file = f"rollout-2026-12-25T10-00-00-{name}.jsonl"
+    path = write_records(
+        account.home / "sessions" / "2026" / "12" / "25" / file,
+        codex_meta(session_id, str(folder), owner),
+        codex_user(title),
+    )
+    when = time.time() - age
+    os.utime(path, (when, when))
+
+
+def test_a_codex_session_is_listed_and_resumed(codex, folder, home, launch_list):
+    rollout(codex, folder, "a", "c-new", codex.identity, age=300, title="Garden")
+    rollout(codex, folder, "b", "c-old", codex.identity, age=7200, title="Kitchen")
+    running = launch_list()
+    text = running.until("q quit")
+    assert "codex-home (personal, login checked on resume)" in text
+    running.selected("5m")
+    running.type("j\r")
+    assert running.ends() == 0, running.screen.everything
+    assert "STARTED ['resume', 'c-old'] cooked" in running.screen.everything
+
+
+@pytest.mark.parametrize("work_age", [0, 600])
+def test_every_copy_of_a_session_counts_as_work_if_one_is(
+    codex, folder, home, launch_list, capsys, work_age
+):
+    rollout(codex, folder, "a", "same", "id-office", age=work_age, title="Budget")
+    rollout(codex, folder, "b", "same", codex.identity, age=300, title="Garden")
+    rollout(codex, folder, "c", "other", codex.identity, age=900, title="Kitchen")
+    labels = {(r["title"], r["label"]) for r in listed(capsys)}
+    assert labels == {("Budget", "work"), ("Garden", "work"), ("Kitchen", "personal")}
+    running = launch_list()
+    text = running.until("q quit")
+    assert "! Budget" in text and "! Garden" in text and "! Kitchen" not in text
+    running.type("j\r" if work_age == 0 else "\r")
+    text = running.until("[N]o")
+    assert "work → personal" in text and "Session title: Garden" in text
+    running.type("n\n")
+    assert running.ends() == 1
+    assert "STARTED" not in running.screen.everything
+
+
+def test_a_copy_that_says_nothing_makes_the_others_unknown(
+    codex, folder, capsys, monkeypatch
+):
+    rollout(codex, folder, "a", "same", "id-nobody", age=0, title="Whose")
+    rollout(codex, folder, "b", "same", codex.identity, age=300, title="Garden")
+    assert [r["label"] for r in listed(capsys)] == ["unknown", "unknown"]
+
+
+# In a folder pinned to the other label
+
+
+def test_the_pin_is_asked_about_too(mixed, work, store, folder, home, launch_list):
+    store.pin(folder, work.name)
+    running = launch_list("claude-home")
+    running.selected("5m")
+    running.type("\r")
+    text = running.until("[N]o").replace("\n", "")
+    assert "is pinned to claude-work (work)" in text and "→" not in text
+    running.type("n\n")
+    assert running.ends() == 1
+    assert resumed(home) is None
+
+
+# Without a standard output
+
+
+@pytest.mark.parametrize("options", ["", "--json"])
+def test_a_closed_output_is_one_line(mixed, folder, options):
+    code = "import sys; from cerberus.cli import main; sys.exit(main())"
+    done = subprocess.run(
+        ["/bin/sh", "-c", f'"$0" -c "$1" sessions {options} >&-', sys.executable, code],
+        cwd=folder,
+        stdin=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=False,
+    )
+    assert done.returncode == 1
+    assert done.stderr == "cannot list the sessions: standard output is closed\n"

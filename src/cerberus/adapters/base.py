@@ -15,6 +15,7 @@ from typing import Protocol
 
 from cerberus.adapters.query import USAGE_TIMEOUT, UsageError, run_tool
 from cerberus.models import Account, Label, Session, Tool, Usage
+from cerberus.output import HIDDEN
 
 BRIEF_MARKER = re.compile(
     r"<!-- cerberus-brief id=([^\s>]+) label=(work|personal|unknown) -->"
@@ -101,7 +102,18 @@ def text_value(value: object) -> str | None:
 
 
 def title_line(text: str) -> str:
-    return " ".join(text.split())[:_TITLE_LENGTH]
+    """One line, cut to _TITLE_LENGTH.
+
+    What is left of an address there no longer looks like one, so that nothing
+    later would hide it. A last word that had an @ is therefore hidden here.
+    """
+    line = " ".join(text.split())
+    if len(line) <= _TITLE_LENGTH:
+        return line
+    start = line.rfind(" ", 0, _TITLE_LENGTH) + 1
+    if "@" in line[start:].partition(" ")[0]:
+        line = line[:start] + HIDDEN
+    return line[:_TITLE_LENGTH]
 
 
 def fallback_title(text: str) -> str:

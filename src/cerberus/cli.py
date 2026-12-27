@@ -3,7 +3,6 @@
 import argparse
 import json
 import math
-import shlex
 import shutil
 import sys
 import time
@@ -21,7 +20,7 @@ from cerberus.account_commands import (
     recognise,
     resolve_account,
 )
-from cerberus.adapters import NoAdapter, adapter_for
+from cerberus.adapters import NoAdapter
 from cerberus.confirm import confirm
 from cerberus.doctor import doctor
 from cerberus.labels import label_now
@@ -78,30 +77,41 @@ def _run(args: argparse.Namespace, store: Store) -> int:
 
 
 def _name_older(
-    index: SessionIndex, account: Account, older: Sequence[Session], label: Label
+    index: SessionIndex, account: Account, listed: Sequence[Session], label: Label
 ) -> None:
     """After a no to the newest session: the next one that has this label."""
-    found = next((s for s in older if index.label(s, account) is label), None)
+    alike = (
+        session
+        for session in listed[1:]
+        if index.label_with_copies(session, listed, account) is label
+    )
+    found = next(alike, None)
     index.save()
     if found is None:
-        return
-    try:
-        resume = shlex.join(adapter_for(account.tool).resume_args(found.id))
-    except ValueError:
         return
     age = age_text(max(0, time.time() - found.updated))
     warn(
         f"An older session here is {label}, like the account, from {age} ago. To "
-        f"open it: cerberus run {account.name} -- {resume}"
+        f"pick it: cerberus sessions {account.name}"
     )
 
 
-def _wanted_first(listed: Sequence[Session], wanted: Session) -> Sequence[Session]:
-    """The wanted session as it is now, and those older than it."""
-    for number, session in enumerate(listed):
+def _as_it_is_now(listed: Sequence[Session], wanted: Session) -> Session:
+    for session in listed:
         if (session.id, session.path) == (wanted.id, wanted.path):
-            return listed[number:]
+            return session
     raise CommandError("That session is no longer in this folder: try again")
+
+
+def _mention_newer(newer: tuple[Account, Session] | None) -> None:
+    if newer is None:
+        return
+    other, found = newer
+    age = age_text(max(0, time.time() - found.updated))
+    warn(
+        f"Newer session here: {other.tool}, account {other.name}, {age} ago. To "
+        f"pick it: cerberus sessions {other.name}"
+    )
 
 
 def _resume(
@@ -119,19 +129,18 @@ def _resume(
     index = SessionIndex(store)
     try:
         listed, own_paths = index.list_with_files(chosen, cwd)
+        newer = None
         if wanted is not None:
-            listed = _wanted_first(listed, wanted)
-        session, *older = listed or [None]
-        since = session.updated if session else 0
-        newer = index.latest_elsewhere(cwd, chosen, since, own_paths=own_paths)
+            session = _as_it_is_now(listed, wanted)
+        else:
+            session = listed[0] if listed else None
+            since = session.updated if session else 0
+            newer = index.latest_elsewhere(cwd, chosen, since, own_paths=own_paths)
     except OSError as error:
         raise cannot_list(chosen, error) from error
     if session is None:
         warn(f"No session of {chosen.name} in this folder. Starting a new one.")
-    if newer:
-        other, found = newer
-        age = age_text(max(0, time.time() - found.updated))
-        warn(f"Newer session here: {other.tool}, account {other.name}, {age} ago.")
+    _mention_newer(newer)
     needed = session is not None or store.pin_for(cwd) is not None
     account, seen = recognise(chosen, store, needed=needed)
     if login_key(account) != login_key(chosen):  # the session is not in its folder
@@ -139,12 +148,12 @@ def _resume(
     if session is None:
         return _start(account, args, cwd, store, seen)
     # After recognise, which can give the login its label.
-    content = index.label(session, account)
+    content = index.label_with_copies(session, listed, account)
     index.save()
 
     def declined(label: Label) -> None:
-        if label is not Label.UNKNOWN:
-            _name_older(index, account, older, label)
+        if wanted is None and label is not Label.UNKNOWN:
+            _name_older(index, account, listed, label)
 
     given = {"resume": session, "content": content, "declined": declined}
     return _start(account, args, cwd, store, seen, **given)

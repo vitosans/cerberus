@@ -8,6 +8,7 @@ import time
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 
+from cerberus.adapters import adapter_for
 from cerberus.marks import NO_LOOK, PLAIN, Look, tool_mark
 from cerberus.models import Account, Label, Session
 from cerberus.output import age_text, clean, one_line
@@ -26,7 +27,7 @@ from cerberus.usage_table import cut, pad, text_width
 
 _HELP = " ↑↓ choose  ⏎ resume  q quit"
 _ASKS, _NO_ASKS = "! ", "  "
-_WHY_ASKS = " ! asks first, unless you agreed before"
+_WHAT_ASKS_MEANS = " ! work/personal differs or is unknown"
 _GAP = "  "
 _BEFORE_NAME = "cerberus ─ "
 _LABELS = max(len(label) for label in Label)
@@ -63,12 +64,14 @@ def session_age(session: Session, now: float) -> str:
 
 
 def _asks(row: Row, account: Label) -> bool:
-    """Whether opening it is asked about, as far as no earlier yes covers it."""
+    """Whether the labels differ or cannot be told, so that it can be asked about."""
     return decide_resume(row.content, account, False) is not Decision.ALLOW
 
 
 def _header(state: State, marks: bool) -> str:
     label = "unlabelled" if state.label is Label.UNKNOWN else state.label.value
+    if adapter_for(state.account.tool).slow_identity:
+        label += ", login checked on resume"  # until then it is the stored one
     name = clean(state.account.name)
     mark = f"{tool_mark(state.account.tool)} " if marks else ""
     return f"{_BEFORE_NAME}{mark}{name} ({label}) ─ {one_line(state.folder)}"
@@ -86,7 +89,9 @@ def _paint_header(line: str, state: State, look: Look) -> str:
 def _around(state: State, height: int, marks: bool) -> tuple[list[str], list[str]]:
     """What goes above and below the rows, leaving things out if it is low."""
     header = _header(state, marks)
-    why = [_WHY_ASKS] if any(_asks(row, state.label) for row in state.rows) else []
+    why = (
+        [_WHAT_ASKS_MEANS] if any(_asks(row, state.label) for row in state.rows) else []
+    )
     choices = (([header, ""], ["", *why, _HELP]), ([header], [*why, _HELP]), ([], why))
     return what_fits(choices, len(state.rows), height) or ([], [])
 

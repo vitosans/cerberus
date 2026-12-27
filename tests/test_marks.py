@@ -307,9 +307,10 @@ def sessions(tool, name="mine"):
 def test_the_sessions_header_has_the_mark(tool):
     state = sessions(tool)
     header = session_list.render(state, 79, 24, now=1000, look=FULL)[0]
-    assert header == f"cerberus ─ {MARKS[tool]} mine (work) ─ ~/project"
+    said = "work, login checked on resume" if tool is Tool.CODEX else "work"
+    assert header == f"cerberus ─ {MARKS[tool]} mine ({said}) ─ ~/project"
     header = session_list.render(state, 79, 24, now=1000, look=PLAIN)[0]
-    assert header == f"cerberus ─ {tool_mark(tool)} mine (work) ─ ~/project"
+    assert header == f"cerberus ─ {tool_mark(tool)} mine ({said}) ─ ~/project"
 
 
 @pytest.mark.parametrize("width", range(1, 60))

@@ -5,7 +5,7 @@ import json
 import math
 import os
 import time
-from collections.abc import Collection, Iterator, Sequence
+from collections.abc import Collection, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -24,7 +24,7 @@ from cerberus.past_use import PastUse, labels_in
 from cerberus.policy import content_label
 from cerberus.store import Store, StoreError, write_private
 
-_CACHE_VERSION = 4
+_CACHE_VERSION = 5
 _MOST_LOOKED_AT = 25  # files, by try_newest
 
 
@@ -454,6 +454,17 @@ class SessionIndex:
 
     def label(self, session: Session, account: Account) -> Label:
         return content_label(self.evidence(session, account))
+
+    def label_with_copies(
+        self, session: Session, listed: Iterable[Session], account: Account
+    ) -> Label:
+        """The label of all the listed sessions that have this one's ID.
+
+        A tool is only given the ID, and can open any of them.
+        """
+        return content_label(
+            self.label(each, account) for each in listed if each.id == session.id
+        )
 
     def latest_elsewhere(
         self,
