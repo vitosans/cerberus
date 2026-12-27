@@ -91,7 +91,42 @@ def test_old_briefs_are_waiting_to_be_cleared(healthy):
     age(old.path, 31), age(young.path, 29)
     (note,) = details(healthy, "note")
     assert "3 briefs kept" in note and "1 of them is older than 30 days" in note
-    assert "next handoff" in note
+    assert "next handoff" in note and "cerberus doctor --fix" in note
+    assert old.path.exists()
+
+
+def test_old_briefs_can_be_cleared_now(healthy, fix):
+    old, young = kept(healthy), kept(healthy)
+    left = edit_copy(healthy.store, old).parent
+    age(old.path, 31), age(left, 31)
+    before = snapshot(healthy.home)
+
+    code, text = fix("n")
+    assert code == 0 and "Nothing was changed" in text
+    assert snapshot(healthy.home) == before
+    assert "1 brief older than 30 days: deleted, with its record" in text
+    assert "1 folder left behind by an edit" in text and "counts as unknown" in text
+    assert "Private diary" not in text
+
+    code, text = fix("y")
+    assert code == 0 and "Repaired: briefs." in text
+    assert not old.path.exists() and not left.exists() and young.path.exists()
+    assert healthy.store.brief_count() == 1
+    assert not details(healthy, "note")
+    _, text = fix()
+    assert "nothing here that --fix can repair" in text
+
+
+def test_an_old_brief_that_cannot_be_deleted_is_reported(healthy, fix, monkeypatch):
+    old = kept(healthy, days=31)
+    age(old.path, 31)
+
+    def failing(*_):
+        raise PermissionError
+
+    monkeypatch.setattr("cerberus.brief_store.os.unlink", failing)
+    code, text = fix("y")
+    assert code == 1 and "Could not repair briefs" in text
     assert old.path.exists()
 
 

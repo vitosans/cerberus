@@ -1,7 +1,7 @@
 """Keeping briefs, and the prompt that another tool starts from.
 
-Store records the label of each brief for good. The brief itself is a file of
-its own, which goes after KEPT_DAYS.
+Store records the label of each brief. The brief itself is a file of its own. Both
+go after KEPT_DAYS.
 """
 
 import os
@@ -11,6 +11,8 @@ import shutil
 import stat
 import tempfile
 import time
+from collections.abc import Iterable
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -68,6 +70,7 @@ class Kept:
     count: int
     size: int  # bytes, of the briefs
     old: int  # briefs that clear_old would delete
+    old_folders: int  # and folders of edits and answers
     edits: tuple[Path, ...]  # folders of edits that nothing deleted within a day
 
 
@@ -228,7 +231,7 @@ def fits(prompt: str) -> bool:
 
 def look_at_kept(store: Store, now: float) -> Kept:
     """Changes nothing, and opens no brief. Raises OSError."""
-    count = size = old = 0
+    count = size = old = old_folders = 0
     edits = []
     with os.scandir(briefs_folder(store)) as entries:
         for entry in entries:
@@ -243,9 +246,11 @@ def look_at_kept(store: Store, now: float) -> Kept:
                     size + info.st_size,
                     old + (days > KEPT_DAYS),
                 )
-            elif _is_own_folder(entry.name, info) and entry.name.startswith("edit-"):
-                edits += [Path(entry.path)] if days > 1 else []
-    return Kept(count, size, old, tuple(sorted(edits)))
+            elif _is_own_folder(entry.name, info):
+                old_folders += days > KEPT_DAYS
+                if days > 1 and entry.name.startswith("edit-"):
+                    edits.append(Path(entry.path))
+    return Kept(count, size, old, old_folders, tuple(sorted(edits)))
 
 
 def _is_brief(name: str, info: os.stat_result) -> bool:
@@ -273,25 +278,50 @@ def _delete_if_old(entry: os.DirEntry, limit: float) -> bool:
     return False
 
 
-def clear_old(store: Store, now: float) -> int:
-    """Delete briefs, and what is left of edits and answers, that are older than KEPT_DAYS, and
-    return how many.
+def _forget_deleted(store: Store, present: Iterable[str], now: float) -> None:
+    """Drop the records of briefs that are not among the present names.
 
-    The records of briefs stay. What cannot be deleted is left for next time.
+    A record comes before its brief, so one that is young can be of a brief that
+    another Cerberus is about to write.
+    """
+    kept = {os.path.splitext(name)[0] for name in present}
+    with suppress(StoreError, OSError):  # the clearing is not what has to say so
+        made = store.briefs_made()
+        limit = now - _SECONDS_PER_DAY
+        store.forget_briefs(
+            each for each, when in made.items() if each not in kept and when < limit
+        )
+
+
+def clear_old(store: Store, now: float) -> int:
+    """Delete briefs with their records, and what is left of edits and answers, that
+    are older than KEPT_DAYS, and return how many.
+
+    Records of briefs that are gone already go too. What cannot be deleted is left
+    for next time.
     """
     folder = briefs_folder(store)
     if folder.is_symlink():
         return 0
     limit = now - KEPT_DAYS * _SECONDS_PER_DAY
-    deleted = 0
+    deleted = []
     try:
         with os.scandir(folder) as entries:
             found = list(entries)
+    except FileNotFoundError:
+        found = []
     except OSError:
         return 0
     for entry in found:
         try:
-            deleted += _delete_if_old(entry, limit)
+            if _delete_if_old(entry, limit):
+                deleted.append(entry.name)
         except OSError:
             continue
-    return deleted
+    briefs = [os.path.splitext(name)[0] for name in deleted if name.endswith(".md")]
+    with suppress(StoreError, OSError):
+        store.forget_briefs(briefs)
+    _forget_deleted(
+        store, (each.name for each in found if each.name not in deleted), now
+    )
+    return len(deleted)

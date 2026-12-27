@@ -75,6 +75,10 @@ class World:
         label = PERSONAL if record == UNREADABLE else record
         return keep(self.store, Brief("Brief", "basic", 0, False), label, source)[0].id
 
+    def forget(self, brief_id):
+        """As when the brief was deleted for its age."""
+        self.store.forget_briefs([brief_id])
+
     def damage(self):
         (self.store.state_folder / "briefs.json").write_text("{")
 
@@ -196,3 +200,18 @@ def test_markers_come_back_from_the_cache(world, tool):
     assert found == [("b1", PERSONAL, True), ("b2", WORK, False)]
     data = json.loads((world.store.state_folder / "sessions.json").read_text())
     assert data["version"] == 7
+
+
+@pytest.mark.parametrize("tool", [Tool.CLAUDE, Tool.CODEX])
+@pytest.mark.parametrize(
+    ("label", "after"),
+    [(Label.WORK, Label.WORK), (PERSONAL, UNKNOWN), (UNKNOWN, UNKNOWN)],
+)
+def test_without_its_record_a_brief_makes_nothing_personal(world, tool, label, after):
+    brief_id = world.issue(label)
+    world.session(tool, f"{marker(brief_id, label)}\nGo on")
+    assert world.look(tool)[1] is label
+
+    world.forget(brief_id)
+
+    assert world.look(tool)[1] is after

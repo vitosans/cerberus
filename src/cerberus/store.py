@@ -684,13 +684,14 @@ class Store:
         return Label(issued["label"]) if issued else None
 
     def brief_count(self) -> int:
-        """How many were ever issued. Raises StoreError if that cannot be told."""
+        """How many are recorded. Raises StoreError if that cannot be told."""
         return len(self._read_briefs()["briefs"])
 
     def record_brief(
         self, brief_id: str, label: Label, kind: str, source: Session
     ) -> None:
-        """For good, as the sessions started from it keep its marker.
+        """Until the brief is deleted. Without it, a session that was started from
+        the brief no longer counts as personal: only its marker says so then.
 
         Raises BriefIdTaken if the ID was issued before.
         """
@@ -710,6 +711,23 @@ class Store:
             briefs = {**data["briefs"], brief_id: entry}
             write_private(self._briefs_file, {**data, "briefs": briefs})
             self._cached_briefs = None
+
+    def briefs_made(self) -> dict[str, float]:
+        """When each recorded brief was made, in epoch seconds. Raises StoreError."""
+        briefs = self._read_briefs()["briefs"]
+        return {brief_id: raw["made"] / 1000 for brief_id, raw in briefs.items()}
+
+    def forget_briefs(self, brief_ids: Iterable[str]) -> None:
+        """Drop the records of briefs that are deleted."""
+        gone = set(brief_ids)
+        if not gone:
+            return
+        with self._locked():
+            data = self._read_briefs()
+            briefs = {k: raw for k, raw in data["briefs"].items() if k not in gone}
+            if len(briefs) < len(data["briefs"]):
+                write_private(self._briefs_file, {**data, "briefs": briefs})
+                self._cached_briefs = None
 
     def log_crossing(self, **fields: str) -> None:
         now = datetime.now(UTC).isoformat(timespec="seconds")

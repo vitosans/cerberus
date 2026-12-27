@@ -579,15 +579,76 @@ def test_only_old_briefs_are_cleared(store, folder, record):
         aged(path, 99, now)
     (folder / f"{'0' * 16}.md").mkdir()
     aged(folder / f"{'0' * 16}.md", 99, now)
-    before = record.read_text()
 
     assert clear_old(store, now) == 1
 
     assert not old.path.exists() and new.path.exists()
     assert all(path.exists() for path in others)
     assert (folder / f"{'0' * 16}.md").is_dir()
-    assert record.read_text() == before
-    assert store.issued_label(old.id) is Label.WORK
+    assert recorded(record) == {new.id}
+    assert mode(record) == 0o600
+
+
+def recorded(record):
+    return set(json.loads(record.read_text())["briefs"])
+
+
+def made_before(record, days, *ids):
+    data = json.loads(record.read_text())
+    for brief_id in ids:
+        data["briefs"][brief_id]["made"] -= int(days * DAY * 1000)
+    record.write_text(json.dumps(data))
+
+
+@pytest.mark.parametrize("folder_too", [False, True])
+def test_the_record_of_a_brief_that_is_gone_is_dropped(
+    store, folder, record, folder_too
+):
+    kept, gone, young = (put(store) for _ in range(3))
+    made_before(record, 2, kept.id, gone.id)
+    gone.path.unlink(), young.path.unlink()
+    if folder_too:
+        kept.path.unlink()
+        folder.rmdir()
+
+    clear_old(store, time.time())
+
+    # Another Cerberus can be about to write a brief that it has just recorded.
+    assert recorded(record) == {young.id} | (set() if folder_too else {kept.id})
+
+
+def test_a_record_is_kept_where_the_briefs_cannot_be_seen(store, home, folder, record):
+    stored = put(store)
+    made_before(record, 99, stored.id)
+    folder.rename(home / "moved")
+    folder.symlink_to(home / "moved")
+
+    assert clear_old(store, time.time()) == 0
+    assert recorded(record) == {stored.id}
+
+
+def test_a_brief_that_cannot_be_deleted_keeps_its_record(
+    store, stored, record, monkeypatch
+):
+    now = time.time()
+    aged(stored.path, KEPT_DAYS + 1, now)
+    made_before(record, 99, stored.id)
+
+    def failing(*_):
+        raise PermissionError
+
+    monkeypatch.setattr("cerberus.brief_store.os.unlink", failing)
+    assert clear_old(store, now) == 0
+    assert recorded(record) == {stored.id}
+
+
+def test_a_damaged_record_does_not_stop_the_clearing(store, stored, record):
+    now = time.time()
+    aged(stored.path, KEPT_DAYS + 1, now)
+    record.write_text("{")
+
+    assert clear_old(store, now) == 1
+    assert not stored.path.exists() and record.read_text() == "{"
 
 
 def test_what_is_left_of_old_edits_is_deleted(store, stored, folder):
