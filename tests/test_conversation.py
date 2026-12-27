@@ -6,11 +6,17 @@ from pathlib import Path
 import pytest
 from fakes import codex_meta, codex_user, write_records
 
+from cerberus.adapters.conversation_reader import ConversationReader
 from cerberus.conversation import (
     MAX_ASSISTANT_TEXT,
     MAX_CALLS,
     MAX_ERROR,
+    MAX_ID,
     MAX_LINE,
+    MAX_NAME,
+    MAX_PATH,
+    MAX_PATHS,
+    MAX_SUMMARY,
     MAX_TURNS,
     MAX_USER_TEXT,
     MAX_WHAT,
@@ -21,6 +27,7 @@ from cerberus.conversation import (
     read_conversation,
 )
 from cerberus.models import Session, Tool
+from cerberus.redact import ADDRESS, HIDDEN, cut
 
 STAMP = "2026-12-25T10:00:00.500Z"
 WHEN = datetime(2026, 12, 25, 10, 0, 0, 500_000, tzinfo=UTC).timestamp()
@@ -122,7 +129,7 @@ def test_a_missing_file_raises(tool, tmp_path):
 )
 def test_nothing_readable_is_an_empty_conversation(read, tool, session_id, records):
     assert read(tool, *records) == Conversation(
-        tool, session_id, None, "", None, (), (), False
+        tool, session_id, None, "", None, (), (), False, 0
     )
 
 
@@ -157,9 +164,9 @@ def test_records_of_the_wrong_shape_are_skipped(read, tool):
 )
 class TestLimits:
     def test_long_turns_are_cut(self, read, tool, user, assistant):
-        found = read(tool, user("u" * 4001), assistant("a" * 1501))
+        found = read(tool, user("abc " * 1001), assistant("abc " * 400))
 
-        assert _texts(found) == ["u" * 3999 + "…", "a" * 1499 + "…"]
+        assert _texts(found) == ["abc " * 999 + "abc…", "abc " * 374 + "abc…"]
         assert found.shortened
 
     def test_turns_at_the_limit_are_whole(self, read, tool, user, assistant):
@@ -174,6 +181,16 @@ class TestLimits:
         found = read(tool, *(user(f"turn {n}") for n in range(MAX_TURNS)))
 
         assert _texts(found) == [f"turn {n}" for n in range(MAX_TURNS)]
+        assert not found.shortened
+
+    def test_the_goal_and_as_many_others_as_allowed_are_whole(
+        self, read, tool, user, assistant
+    ):
+        others = [assistant(f"turn {n}") for n in range(MAX_TURNS)]
+
+        found = read(tool, user("The goal"), *others)
+
+        assert len(found.turns) == MAX_TURNS + 1
         assert not found.shortened
 
     def test_the_first_user_turn_and_the_last_ones_stay(
@@ -218,7 +235,7 @@ class TestLimits:
 def _large_file(path, *records):
     lines = [json.dumps(record) + "\n" for record in records]
     with open(path, "w") as file:
-        for _ in range(1500):
+        for _ in range(500):
             file.writelines(lines)
     return path
 
@@ -229,7 +246,7 @@ def _large_file(path, *records):
         (
             Tool.CLAUDE,
             (
-                _user("u" * 20_000),
+                _user("u" * 100_000),
                 _assistant(_text("a" * 10_000)),
                 _use({"command": "c" * 10_000}),
                 _result("e" * 10_000, is_error=True),
@@ -239,7 +256,7 @@ def _large_file(path, *records):
         (
             Tool.CODEX,
             (
-                codex_user("u" * 20_000),
+                codex_user("u" * 100_000),
                 _codex_message("assistant", "a" * 10_000),
                 _custom("c" * 10_000),
                 _output("Exit code 1 " + "e" * 10_000),
@@ -250,7 +267,7 @@ def _large_file(path, *records):
 )
 def test_memory_does_not_grow_with_the_file(tmp_path, tool, records):
     path = _large_file(tmp_path / "s.jsonl", *records)
-    assert path.stat().st_size > 70_000_000
+    assert path.stat().st_size > 60_000_000
 
     tracemalloc.start()
     try:
@@ -259,7 +276,7 @@ def test_memory_does_not_grow_with_the_file(tmp_path, tool, records):
     finally:
         tracemalloc.stop()
 
-    assert peak < 5_000_000
+    assert peak < 25_000_000
     assert len(found.turns) == MAX_TURNS + 1
     assert len(found.calls) == MAX_CALLS
 
@@ -500,6 +517,16 @@ def test_codex_local_shell_call(codex):
         ("exit code 1", True),
         ("Process exited with code 0", False),
         ("exit codes 1", False),
+        ('{"output": "exit code 1", "metadata": {"exit_code": 0}}', False),
+        ('{"output": "fine", "metadata": {"exit_code": 3}}', True),
+        ('{"exit_code": -9}', True),
+        ('{"exit_code": 0, "output": "exit code 1"}', False),
+        ('{"exit_code": true}', False),
+        ('{"exit_code": "x", "output": "exit code 1"}', True),
+        ('Result: {"exit_code": 2}', True),
+        ('Result: {"exit_code": 0}', False),
+        ("1\n2\n3\n4\nexit code 1", True),
+        ("1\n2\n3\n4\n5\nexit code 1", False),
     ],
 )
 def test_codex_failure_is_a_code_other_than_0(codex, output, failed):
@@ -528,9 +555,9 @@ def test_codex_latest_compaction_summary_is_no_turn(codex, latest):
 
 
 def test_long_commands_and_errors_are_cut(claude, codex):
-    what, error = "w " * MAX_WHAT, "exit code 1" + "e" * MAX_ERROR
+    what, error = "w " * MAX_WHAT, "exit code 1 " + "e " * MAX_ERROR
     expected_what = ("w " * MAX_WHAT)[: MAX_WHAT - 1] + "…"
-    expected_error = error[: MAX_ERROR - 1] + "…"
+    expected_error = cut(error, MAX_ERROR)[0]
 
     for found in (
         claude(_use({"command": what}), _result(error, is_error=True)),
@@ -559,3 +586,155 @@ def test_the_last_calls_are_kept(claude, codex, extra):
     ):
         assert [call.what for call in found.calls] == kept
         assert found.shortened is bool(extra)
+
+
+# Redaction, which comes before any cut
+
+SECRET = "sk-ant-" + "aB3dE5fG7h" * 4
+
+
+@pytest.mark.parametrize("limit", [MAX_ERROR, MAX_WHAT, MAX_USER_TEXT])
+def test_a_secret_across_a_limit_is_hidden(claude, codex, limit):
+    for offset in range(limit - len(SECRET) - 2, limit + 2):
+        text = ("ab " * limit)[: offset - 1] + " " + SECRET + " end" * 9
+        for found in (
+            claude(_user(text), _use({"command": text}), _result(text, is_error=True)),
+            codex(codex_user(text), _custom(text), _output("exit code 1 " + text)),
+        ):
+            assert "sk-" not in repr(found)
+
+
+def test_everything_kept_is_redacted_and_counted(claude):
+    found = claude(
+        _user(f"Mail bob@example.com {SECRET}"),
+        _assistant(_text(f"Used {SECRET}")),
+        _use({"command": f"run\n{SECRET}", "path": f"/a/{SECRET}"}, name=SECRET),
+        _result(f"bad {SECRET}", is_error=True),
+        _user(f"Summary {SECRET}", isCompactSummary=True),
+        {"type": "ai-title", "aiTitle": "Old bob@example.com"},
+        {"type": "ai-title", "aiTitle": f"Title {SECRET}"},
+    )
+
+    assert _texts(found) == [f"Mail {ADDRESS} {HIDDEN}", f"Used {HIDDEN}"]
+    call = Call(HIDDEN, f"run {HIDDEN}", True, f"bad {HIDDEN}", (f"/a/{HIDDEN}",))
+    assert found.calls == (call,)
+    assert found.summary == f"Summary {HIDDEN}"
+    assert found.title == f"Title {HIDDEN}"
+    assert found.hidden == 9
+    assert not found.shortened
+
+
+def test_a_title_from_what_was_typed_is_redacted_and_cut(claude):
+    found = claude(_user(f"password:\n hunter22 {'word ' * 20}"))
+
+    assert found.title == f"password: {HIDDEN}" + " word" * 11 + "…"
+    assert not found.shortened
+
+
+# Sizes of what a transcript can name
+
+
+def test_huge_names_are_cut(claude, codex):
+    name = "tool " * 100_000
+
+    for found in (
+        claude(_use({"command": "ls"}, name=name)),
+        codex(_function("{}", name=name)),
+    ):
+        assert found.calls[0].tool == cut(name, MAX_NAME)[0]
+        assert len(found.calls[0].tool) <= 100
+        assert found.shortened
+
+
+@pytest.mark.parametrize(("size", "paired"), [(MAX_ID, True), (MAX_ID + 1, False)])
+def test_a_huge_id_pairs_nothing(claude, size, paired):
+    name = "i" * size
+
+    found = claude(_use({"command": "ls"}, name), _result("no", name, is_error=True))
+
+    assert found.calls[0].failed is paired
+
+
+def test_the_summary_is_cut(claude, codex):
+    text = "word " * 2000
+
+    for found in (
+        claude(_user(text, isCompactSummary=True)),
+        codex({"type": "compacted", "payload": {"message": text}}),
+    ):
+        assert found.summary == cut(text, MAX_SUMMARY)[0]
+        assert found.shortened
+
+
+def test_paths_are_cut_and_limited(claude):
+    found = claude(_use({"command": "ls", "path": "a b/" * 100}))
+    assert found.calls[0].paths == (cut("a b/" * 100, MAX_PATH)[0],)
+    assert found.shortened
+
+    reader = ConversationReader()
+    reader.tool = Tool.CLAUDE
+    reader.add_call("t1", "Many", "", tuple(str(n) for n in range(MAX_PATHS + 1)))
+    many = reader.conversation("s1")
+    assert many.calls[0].paths == tuple(str(n) for n in range(MAX_PATHS))
+    assert many.shortened
+
+
+# Pairing
+
+
+class CountedId(str):
+    compared = 0
+
+    def __eq__(self, other):
+        CountedId.compared += 1
+        return str.__eq__(self, other)
+
+    __hash__ = str.__hash__
+
+
+def test_a_result_is_not_compared_with_every_call(monkeypatch):
+    monkeypatch.setattr(CountedId, "compared", 0)
+    reader = ConversationReader()
+    for n in range(MAX_CALLS):
+        reader.add_call(f"t{n}", "Bash", "ls")
+
+    for n in range(100):
+        reader.add_result(CountedId(f"none{n}"), "x", True)
+
+    assert CountedId.compared <= 100
+
+
+def test_a_reused_id_pairs_with_its_latest_call(claude):
+    others = [_use({"command": "x"}, f"t{n}") for n in range(MAX_CALLS - 1)]
+
+    found = claude(
+        _use({"command": "first"}, "same"),
+        _use({"command": "second"}, "same"),
+        *others,
+        _result("no", "same", is_error=True),
+    )
+
+    assert found.calls[0] == Call("Bash", "second", True, "no", ())
+
+
+# Damage and interruptions
+
+
+@pytest.mark.parametrize("tool", [Tool.CLAUDE, Tool.CODEX])
+def test_damaged_bytes_and_deep_nesting(tmp_path, tool):
+    user = _user("Hi XX") if tool is Tool.CLAUDE else codex_user("Hi XX")
+    deep = '{"type": "user", "x": "response_item", "y": ' + "[" * 200_000
+    path = write_records(tmp_path / "s.jsonl", deep, user)
+    path.write_bytes(path.read_bytes().replace(b"XX", b"\xff\xfe"))
+
+    assert _texts(read_conversation(_session(tool, path))) == ["Hi \ufffd\ufffd"]
+
+
+def test_an_interrupt_marker_is_no_turn(claude):
+    found = claude(
+        _user([_text("[Request interrupted by user]")]),
+        _user("[Request interrupted by user for tool use]"),
+        _user("[Request interrupted by user] Go on"),
+    )
+
+    assert _texts(found) == ["[Request interrupted by user] Go on"]

@@ -40,7 +40,10 @@ _DATE_FOLDERS = 3  # year, month, day
 _IDENTITY_TIMEOUT = 15.0
 _NAMED_MINUTES = {300: "5h", 10080: "week"}
 # For text in lower case: ignoring case in the pattern is ten times as slow.
-_FAILED = re.compile(r"exit(ed)? (with )?(code|status):? [1-9]")
+_FAILED = re.compile(
+    r'exit(?:(?:ed)? (?:with )?(?:code|status):? |_code\\?"\s{0,5}:\s{0,5})[1-9]'
+)
+_LINES_WITH_EXIT = 5  # an output starts with its code; later text can quote one
 _FILE_NAME = re.compile(r"rollout-\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-(.+)")
 
 
@@ -221,6 +224,26 @@ def _command(inputs: dict) -> str | None:
     return text_value(found)
 
 
+def _exit_code(text: str) -> int | None:
+    """The exit code in an output that is a JSON object, if it gives one."""
+    if not text.lstrip().startswith("{"):
+        return None
+    output = parse_record(text) or {}
+    metadata = output.get("metadata")
+    for found in (metadata if isinstance(metadata, dict) else {}, output):
+        if type(code := found.get("exit_code")) is int:
+            return code
+    return None
+
+
+def _says_failed(text: str) -> bool:
+    """Whether a call's output says that it exited with a code other than 0."""
+    if (code := _exit_code(text)) is not None:
+        return code != 0
+    start = "\n".join(text.split("\n", _LINES_WITH_EXIT)[:_LINES_WITH_EXIT])
+    return _FAILED.search(start.lower()) is not None
+
+
 class _CodexConversation(ConversationReader):
     tool = Tool.CODEX
 
@@ -248,8 +271,7 @@ class _CodexConversation(ConversationReader):
             self._take_message(item, record_time(record))
         elif kind in ("custom_tool_call_output", "function_call_output"):
             text = "\n".join(block_texts(item.get("output"), "input_text"))
-            failed = _FAILED.search(text.lower()) is not None
-            self.add_result(item.get("call_id"), text, failed)
+            self.add_result(item.get("call_id"), text, _says_failed(text))
         elif kind in ("custom_tool_call", "function_call", "local_shell_call"):
             self._take_call(kind, item)
         elif "compact" in kind:

@@ -1,6 +1,7 @@
 """A conversation in one shape, whichever tool it was held in.
 
-Its text is as the transcript has it: untrusted, and not yet redacted.
+Its text is untrusted. Secrets and addresses that Cerberus recognises are
+replaced in it, but some can be missed.
 """
 
 from dataclasses import dataclass
@@ -15,6 +16,12 @@ MAX_ERROR = 300
 MAX_TURNS = 400  # and the first user turn, which states the goal
 MAX_CALLS = 400
 MAX_LINE = 8 * 1024 * 1024  # bytes
+MAX_SUMMARY = 8000
+MAX_TITLE = 80
+MAX_NAME = 100
+MAX_ID = 200
+MAX_PATHS = 20  # of one call
+MAX_PATH = 300
 
 
 @dataclass(frozen=True)
@@ -43,6 +50,7 @@ class Conversation:
     turns: tuple[Turn, ...]  # in file order
     calls: tuple[Call, ...]  # in file order
     shortened: bool  # whether a limit above left something out
+    hidden: int  # how many secrets and addresses were replaced in what is kept
 
 
 class NoConversation(Exception):

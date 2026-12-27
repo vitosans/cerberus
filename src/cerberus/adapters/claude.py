@@ -335,6 +335,9 @@ def _what(inputs: dict) -> str:
     return next(filter(None, map(text_value, values)), "")
 
 
+_INTERRUPTED = re.compile(r"\s*\[Request interrupted by user[^\]\n]*\]\s*")
+
+
 class _ClaudeConversation(ConversationReader):
     tool = Tool.CLAUDE
 
@@ -366,8 +369,8 @@ class _ClaudeConversation(ConversationReader):
             self._take_title(record.get("aiTitle"), own=False)
 
     def _take_title(self, value: object, own: bool) -> None:
-        title = title_line(text_value(value) or "")
-        if title and (own or not self._has_own_title):
+        title = text_value(value)
+        if title and title.strip() and (own or not self._has_own_title):
             self.title, self._has_own_title = title, own
 
     def _take_user(self, record: dict) -> None:
@@ -375,7 +378,9 @@ class _ClaudeConversation(ConversationReader):
         if record.get("isCompactSummary") is True:
             self.summary = "\n".join(block_texts(content)) or self.summary
             return
-        self.add_turn("user", _user_text(record), record_time(record))
+        typed = _user_text(record)
+        if typed and not _INTERRUPTED.fullmatch(typed):
+            self.add_turn("user", typed, record_time(record))
         for block in content if isinstance(content, list) else ():
             if isinstance(block, dict) and block.get("type") == "tool_result":
                 text = "\n".join(block_texts(block.get("content")))
