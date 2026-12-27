@@ -100,8 +100,9 @@ When the output is piped it prints plain lines, and `--json` gives JSON, so
 both are safe to use in scripts.
 
 An account that has used 90% or more of a limit is marked `nearly out`. If
-another account with the same label has room, the mark names it and the command
-to hand off to it. An account with the other label is never suggested.
+another account with the same label has room, the mark gives the command to hand
+off to it, with `--from` where that is needed. An account with the other label is
+never suggested. Piped output has no such marks; the JSON has `nearly_out`.
 
 ## Handing work off
 
@@ -129,9 +130,10 @@ Brief    written by claude-personal · 4.2 KB · 1 secret or address hidden
 ```
 
 `v` shows exactly what will be sent, and `e` opens it in your editor. Nothing
-goes to the other account before you press `g`. If the session is work and the
-account personal, or the reverse, Cerberus then asks, and the answer defaults to
-no. The new session keeps the label of the one it came from.
+goes to the other account before you press `g`. Cerberus then asks if the session
+is work and the account personal, or the reverse, if it cannot tell what the
+session is, and if the folder is pinned to an account with another label. The
+answer defaults to no. The new session keeps the label of the one it came from.
 
 There are two kinds of brief:
 
