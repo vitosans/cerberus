@@ -21,7 +21,6 @@ from cerberus.models import Label, Session
 from cerberus.output import without_controls
 from cerberus.redact import redact
 from cerberus.store import BRIEF_ID, BriefIdTaken, Store, StoreError, write_private_text
-from cerberus.terminal_codes import without_codes
 
 PROMPT_BYTES = 100_000  # Linux allows 131,072 for one argument
 KEPT_DAYS = 30
@@ -110,8 +109,7 @@ def made_safe(text: str) -> tuple[str, int]:
 
 
 def _safer(text: str) -> tuple[str, int]:
-    # The codes first, all of them: what is left of one would split a secret.
-    text, hidden = redact(without_codes(text.replace("\r\n", "\n")))
+    text, hidden = redact(text.replace("\r\n", "\n"))
     # Line breaks and tabs are controls too, but stay.
     parts = re.split(r"([\n\t])", text)
     cleaned = (

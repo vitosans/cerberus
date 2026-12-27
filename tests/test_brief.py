@@ -8,7 +8,14 @@ from fakes import codex_meta, codex_user, write_records
 
 from cerberus.adapters.base import BRIEF_MARKER
 from cerberus.brief import BUDGET, Brief, basic_brief
-from cerberus.conversation import Call, Conversation, Turn, read_conversation
+from cerberus.conversation import (
+    MAX_TITLE,
+    MAX_USER_TEXT,
+    Call,
+    Conversation,
+    Turn,
+    read_conversation,
+)
 from cerberus.models import Label, Session, Tool
 from cerberus.redact import ADDRESS, HIDDEN
 from cerberus.repo_state import RepoState, Unreadable
@@ -725,3 +732,23 @@ def test_the_same_input_gives_the_same_text():
     first = basic_brief(_long(), REPO, Label.WORK, 9000)
 
     assert basic_brief(_long(), REPO, Label.WORK, 9000) == first
+
+
+@pytest.mark.parametrize("depth", [1, 2, 6, 12, 5_000])
+@pytest.mark.parametrize("at", [0, MAX_TITLE - 20, MAX_USER_TEXT - 20])
+@pytest.mark.parametrize("escape", ["\x1b", "\\e"])
+@pytest.mark.parametrize("titled", [False, True])
+def test_codes_within_codes_show_no_part_of_a_token(
+    tmp_path, depth, at, escape, titled
+):
+    token = "ghp_" + "a1B2c3D4e5F6" * 3
+    said = ("xy " * at)[:at] + token[:20] + escape * depth + "[31m" * depth
+    said += token[20:] + " end" * 3000
+    records = [{"type": "user", "cwd": "/invented/app", "message": {"content": said}}]
+    if titled:
+        records.append({"type": "ai-title", "aiTitle": said})
+    path = write_records(tmp_path / "s1.jsonl", *records)
+    found = read_conversation(Session("s1", Tool.CLAUDE, path, None, "", 0, 0))
+
+    for text in (found.title, found.turns[0].text, text_of(found)):
+        assert not any(token[n : n + 4] in text for n in range(len(token) - 3))

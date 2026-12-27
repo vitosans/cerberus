@@ -10,11 +10,11 @@ from typing import NamedTuple
 from cerberus.secret_patterns import (
     ADDRESS,
     HIDDEN,
-    INVISIBLE,
     KEY_RULES,
     RULES,
     SURROGATE,
 )
+from cerberus.terminal_codes import without_codes, without_codes_up_to
 
 __all__ = ["ADDRESS", "HIDDEN", "Shortened", "cut", "read_length", "redact", "shorten"]
 
@@ -58,10 +58,12 @@ class _Progress(NamedTuple):
 
 
 def _redacted(text: str, end: int, one_line: bool = False) -> _Progress:
-    found = _Progress(text, end).tidy(INVISIBLE, "").tidy(SURROGATE, "\ufffd")
+    found = _Progress(*without_codes_up_to(text, end)).tidy(SURROGATE, "\ufffd")
     if one_line:
         found = _with_rules(found, KEY_RULES)  # they need their lines
         found = found.tidy(_SPACE, " ")
+        # A space can be a part of a code, where a line break is none.
+        found = _Progress(*without_codes_up_to(found.text, found.end), found.count)
     for _ in range(_MOST_PASSES):
         before = found.count
         found = _with_rules(found, RULES)
@@ -81,7 +83,8 @@ def _with_rules(found: _Progress, rules: tuple) -> _Progress:
 def redact(text: str) -> tuple[str, int]:
     """The text with secrets and addresses replaced, and how many were replaced.
 
-    Also without terminal codes and characters that do not show.
+    Also without terminal codes, however they are nested, and characters that do
+    not show.
     """
     found = _redacted(text, len(text))
     return found.text, found.count
@@ -133,8 +136,11 @@ def shorten(
     """The text redacted and only then cut to limit characters.
 
     Of a longer text than read_length only that much is read, so one character
-    more shows that it is longer. A path is cut at a folder.
+    more shows that it is longer. Terminal codes do not count: they are taken out
+    first, as a cut within them would leave a part of what they split. A path is
+    cut at a folder.
     """
+    text = without_codes(text)
     most = read_length(limit)
     is_longer = len(text) > most
     text = text[:most]

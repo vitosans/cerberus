@@ -535,7 +535,7 @@ def test_an_edit_that_cannot_be_made_safe_changes_nothing(
 def test_a_session_that_cannot_be_made_safe_is_one_line(
     work, codex, folder, home, store, hand_off
 ):
-    write(work, folder, "s-1", "Fix it", "\\e" * 6 + "[31m" * 6)
+    write(work, folder, "s-1", "Fix it", "See @/invented/file")
     line = refused(hand_off("codex-home", setup=NOT_SETTLING), home, store)
     assert "could not be made safe" in line
 

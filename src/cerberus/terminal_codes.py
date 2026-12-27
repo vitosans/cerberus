@@ -23,12 +23,19 @@ def without_codes(text: str) -> str:
 
     In a time that grows with the length only, however deep they are nested.
     """
+    return without_codes_up_to(text, len(text))[0]
+
+
+def without_codes_up_to(text: str, end: int) -> tuple[str, int]:
+    """Like without_codes, and where a place in the text, the end, is by then."""
     if not INVISIBLE.search(text):
-        return text
-    text = _NO_WIDTH.sub("", text)
+        return text, end
+    before, behind = (_NO_WIDTH.sub("", part) for part in (text[:end], text[end:]))
     # What an escape character stood between can be a code without it, but by then
     # none is left.
-    return _scanned(_scanned(text))
+    for _ in range(2):
+        before, behind = _scanned(before, behind)
+    return before + behind, len(before)
 
 
 class _After:
@@ -36,6 +43,8 @@ class _After:
 
     def __init__(self) -> None:
         self.chars: list[str] = []
+        self.least = 0  # how many of them were there all the time since it was set
+        self.spare = 0  # how many backslashes before them belong to a code taken out
         self.title_ends: list[int] = []  # where the title of a window can end
         # For each character, where the row of its kind that starts there ends, so
         # that no row is read twice.
@@ -67,6 +76,7 @@ class _After:
         """Delete the nearest, down to and with the one there."""
         for each in (self.chars, self._numbers, self._fillers):
             del each[end:]
+        self.least = min(self.least, end)
         while self.title_ends and self.title_ends[-1] >= end:
             self.title_ends.pop()
 
@@ -87,11 +97,21 @@ class _After:
         return at if at >= 0 and "@" <= self.chars[at] <= "~" else None
 
 
-def _scanned(text: str) -> str:
-    """Read from the end, so that what follows a character has no code any more:
-    only one that starts with that character can be there."""
+def _scanned(before: str, behind: str) -> tuple[str, str]:
+    """Both parts of a text, without codes. One across them is out of both.
+
+    Read from the end, so that what follows a character has no code any more: only
+    one that starts with that character can be there.
+    """
     after = _After()
-    spare = 0  # how many more backslashes before this belong to a code taken out
+    _read(behind, after)
+    after.least = len(after.chars)
+    _read(before, after)
+    kept, least = after.chars, after.least
+    return "".join(reversed(kept[least:])), "".join(reversed(kept[:least]))
+
+
+def _read(text: str, after: _After) -> None:
     for part in reversed(_MARKS.split(text)):
         if part == "\x1b":  # which is left out in any case
             if after.chars and after.chars[-1] == "\\":
@@ -106,13 +126,12 @@ def _scanned(text: str) -> str:
             near = "".join(after.chars[: -_LONGEST_START - 1 : -1])
             start = _WRITTEN.match(near)
             if start and after.take_out(start.end()):
-                spare = _MOST_BACKSLASHES - 1
+                after.spare = _MOST_BACKSLASHES - 1
                 continue
-            if spare:
+            if after.spare:
                 after.cut(len(after.chars) - 1)
-                spare -= 1
+                after.spare -= 1
                 continue
         elif part == "\x07":
             after.title_ends.append(len(after.chars) - 1)
-        spare = 0
-    return "".join(reversed(after.chars))
+        after.spare = 0

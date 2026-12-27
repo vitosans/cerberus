@@ -5,6 +5,7 @@ import pytest
 
 from cerberus import secret_patterns
 from cerberus.redact import ADDRESS, HIDDEN, cut, read_length, redact, shorten
+from cerberus.terminal_codes import without_codes, without_codes_up_to
 
 # Invented, and put together here so that no scanner takes them for real ones.
 RANDOM = "aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5"  # 36 characters
@@ -1015,3 +1016,86 @@ def test_a_path_is_cut_at_a_folder():
 
     assert shorten(path, 300, path=True).text == path[:297] + "…"
     assert shorten("x" * 400, 300, path=True).text == f"{HIDDEN}…"
+
+
+# Terminal codes within each other: each shows when the one within it goes.
+CODES = [
+    ("\x1b", "[31m"),
+    ("\\e", "[31m"),
+    ("\\\\u001B[3", ";1 m"),
+    ("\x1b", "]0;title\x07"),
+    ("\x1b\u200b", "(B"),
+]
+DEPTHS = [1, 2, 6, 12, 5_000]
+
+
+def split(depth, start, end):
+    token = "ghp_" + RANDOM
+    return token[:20] + start * depth + end * depth + token[20:]
+
+
+def holds_part(text):
+    token = "ghp_" + RANDOM
+    return any(token[at : at + 4] in text for at in range(len(token) - 3))
+
+
+@pytest.mark.parametrize("depth", DEPTHS)
+@pytest.mark.parametrize(("start", "end"), CODES)
+def test_codes_within_codes_split_no_token(start, end, depth):
+    text = f"use {split(depth, start, end)} now"
+    assert redact(text) == (f"use {HIDDEN} now", 1)
+    for one_line in (False, True):
+        assert shorten(text, 300, one_line=one_line) == (f"use {HIDDEN} now", 1, False)
+
+
+@pytest.mark.parametrize("depth", DEPTHS)
+@pytest.mark.parametrize(("start", "end"), CODES)
+@pytest.mark.parametrize("one_line", [False, True])
+def test_codes_within_codes_leave_no_part_of_a_token_at_a_cut(
+    start, end, depth, one_line
+):
+    limit, most = 300, read_length(300)
+    for at in (limit, most - 2000, most):
+        for offset in range(at - 50, at + 5, 6):
+            text = f"{('ab ' * most)[: offset - 1]} {split(depth, start, end)} end"
+            for each in (text, text + " end" * 2000):
+                found = shorten(each, limit, one_line=one_line).text
+                assert not holds_part(found) and len(found) <= limit, offset
+
+
+@pytest.mark.parametrize("depth", DEPTHS)
+def test_a_line_break_that_goes_makes_no_code(depth):
+    """In one line it is a space, which can be a part of a code."""
+    token = "ghp_" + RANDOM
+    text = token[:30] + "\\e" * depth + "[\nm" * depth + token[30:]
+    for before in ("", "ab " * 90):
+        found = shorten(before + text, 300, one_line=True).text
+        assert redact(found)[0] == found and not holds_part(found)
+
+
+def test_a_place_in_a_text_is_still_known_without_its_codes():
+    pieces = [
+        *("\x1b", "\\", "\\e", "[", "]", "(", "\x07", "\x1b\\", "x1b", "e", "3", ";"),
+        *(" ", "m", "B", "b", "\n", "\u200b"),
+    ]
+    dice = random.Random(3)
+    for _ in range(20_000):
+        before, after = ("".join(dice.choices(pieces, k=7)) for _ in range(2))
+        text, end = without_codes_up_to(before + after, len(before))
+        assert text == without_codes(before + after)
+        assert not secret_patterns.INVISIBLE.search(text)
+        for kept, part in ((text[:end], before), (text[end:], after)):
+            rest = iter(part)
+            assert all(char in rest for char in kept), repr((before, after))
+
+
+@pytest.mark.parametrize(
+    "unit", ["\\e", "\\e[", "\\e[3", "\x1b", "\x1b]", "\x1b\\", "\\\x1b", "\u200b"]
+)
+def test_two_megabytes_of_codes_take_seconds(unit):
+    half = unit * (1_000_000 // len(unit))
+    for text in (half * 2, half + "[31m" * 250_000, f"{half}[{'3' * 1_000_000}"):
+        start = time.perf_counter()
+        redact(text)
+        shorten(text, 300, one_line=True)
+        assert time.perf_counter() - start < 15

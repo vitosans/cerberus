@@ -33,6 +33,7 @@ from cerberus.conversation import (
 )
 from cerberus.models import Tool
 from cerberus.redact import Shortened, read_length, shorten
+from cerberus.terminal_codes import without_codes
 
 PATH_KEYS = ("file_path", "path", "notebook_path")
 _MAX_TEXT = {"user": MAX_USER_TEXT, "assistant": MAX_ASSISTANT_TEXT}
@@ -90,7 +91,10 @@ def _held(text: str, limit: int, **how: bool) -> Callable[[], Shortened]:
     Most of a large file is dropped again, so that work waits until the text is
     known to be kept. Only as much as is needed for it is held until then.
     """
-    return partial(shorten, text.strip()[: read_length(limit) + 1], limit, **how)
+    text, most = text.strip(), read_length(limit)
+    if len(text) > most:
+        text = without_codes(text)[: most + 1]  # as shorten would, which reads less
+    return partial(shorten, text, limit, **how)
 
 
 class _Tally:
