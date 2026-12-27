@@ -490,6 +490,55 @@ def test_an_edit_that_gives_nothing_changes_nothing(
     assert briefs(store)[0].read_text() == before
 
 
+# Python for terminal codes of which each one shows when the one within it goes.
+CODES = "'\\\\e' * {0} + '[31m' * {0}"
+NOT_SETTLING = "from cerberus import brief_store; brief_store._MOST_PASSES = 2"
+
+
+@pytest.mark.parametrize("depth", [6, 11, 5_000])
+def test_codes_within_codes_are_shown_and_sent_as_they_were_stored(
+    session, codex, home, store, hand_off, depth
+):
+    text = f"{SECRET[:20]!r} + {CODES.format(depth)} + {SECRET[20:]!r}"
+    fake_tool(
+        home, "pager", f"open({str(home / 'seen')!r}, 'w').write(sys.stdin.read())"
+    )
+    script = editor(home, f"open(path, 'w').write({text})")
+    running = hand_off("codex-home", EDITOR=script, PAGER="pager")
+    assert "as it was" not in edited(running)
+    stored = briefs(store)[0].read_text()
+    running.type("v")
+    running.until(lambda screen: screen.everything.count(KEYS) == 3)
+    assert go(running, answer="y") == 0
+    prompt = sent(home, "codex")[-1]
+    assert (home / "seen").read_text() == prompt
+    assert prompt.endswith(f"\n\n{stored}") and SECRET[20:] in stored
+    assert SECRET not in prompt
+
+
+def test_an_edit_that_cannot_be_made_safe_changes_nothing(
+    session, codex, home, store, hand_off
+):
+    script = f"open(path, 'w').write({CODES.format(6)})"
+    running = hand_off("codex-home", setup=NOT_SETTLING, EDITOR=editor(home, script))
+    running.until(KEYS)
+    before = briefs(store)[0].read_text()
+    text = edited(running)
+    line = "The edited brief could not be made safe, so it is as it was."
+    assert line in text.splitlines()
+    assert briefs(store)[0].read_text() == before and edits(store) == []
+    assert go(running, answer="y") == 0
+    assert sent(home, "codex")[-1].endswith(before)
+
+
+def test_a_session_that_cannot_be_made_safe_is_one_line(
+    work, codex, folder, home, store, hand_off
+):
+    write(work, folder, "s-1", "Fix it", "\\e" * 6 + "[31m" * 6)
+    line = refused(hand_off("codex-home", setup=NOT_SETTLING), home, store)
+    assert "could not be made safe" in line
+
+
 @pytest.mark.parametrize("value", ["", "no-such-program", "'"])
 def test_without_an_editor_it_says_how_to_set_one(session, codex, hand_off, value):
     text = edited(hand_off("codex-home", EDITOR=value))
@@ -566,6 +615,25 @@ def test_a_brief_edited_too_long_cannot_go(session, codex, home, store, hand_off
     running.type("q")
     assert running.ends() == 1
     assert_nothing_started(home, store)
+
+
+# Between what was printed before and the moment that drops what was typed.
+SLOW_TO_OPEN = """
+import time
+modes = terminal._get_modes
+terminal._get_modes = lambda fd: (time.sleep(0.5), modes(fd))[1]
+"""
+
+
+def test_a_key_counts_as_soon_as_the_keys_are_shown(session, codex, home, hand_off):
+    fake_tool(home, "pager", "sys.stdin.read()")
+    running = hand_off("codex-home", setup=SLOW_TO_OPEN, PAGER="pager")
+    running.until(KEYS)
+    running.type("v")
+    running.until(lambda screen: screen.everything.count(KEYS) == 2)
+    running.type("q")
+    assert running.ends() == 1
+    running.assert_restored()
 
 
 RAW_AND_KILLED = """import signal, tty

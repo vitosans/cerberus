@@ -57,8 +57,8 @@ class _Progress(NamedTuple):
         return self.replace(pattern, lambda match: new)._replace(count=self.count)
 
 
-def _redacted(text: str, end: int, one_line: bool = False) -> _Progress:
-    found = _Progress(text, end).tidy(INVISIBLE, "").tidy(SURROGATE, "\ufffd")
+def _redacted(text: str, end: int, one_line: bool = False, gap: str = "") -> _Progress:
+    found = _Progress(text, end).tidy(INVISIBLE, gap).tidy(SURROGATE, "\ufffd")
     if one_line:
         found = _with_rules(found, KEY_RULES)  # they need their lines
         found = found.tidy(_SPACE, " ")
@@ -78,12 +78,12 @@ def _with_rules(found: _Progress, rules: tuple) -> _Progress:
     return found
 
 
-def redact(text: str) -> tuple[str, int]:
+def redact(text: str, *, gap: str = "") -> tuple[str, int]:
     """The text with secrets and addresses replaced, and how many were replaced.
 
-    Also without terminal codes and characters that do not show.
+    Also with the gap for terminal codes and characters that do not show.
     """
-    found = _redacted(text, len(text))
+    found = _redacted(text, len(text), gap=gap)
     return found.text, found.count
 
 

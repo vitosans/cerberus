@@ -301,6 +301,13 @@ def test_a_written_brief_that_cannot_be_stored(home, hand_off):
     assert "basic · the written one cannot be stored" in brief_line(running, ONE)
 
 
+def test_an_answer_that_cannot_be_made_safe(home, hand_off):
+    writing_claude(home, answer(goal="\\e" * 6 + "[31m" * 6))
+    setup = "from cerberus import brief_store; brief_store._MOST_PASSES = 2"
+    line = brief_line(hand_off(setup=setup), ONE)
+    assert "basic · claude-work's answer could not be made safe" in line
+
+
 def test_a_timeout_goes_on(home, hand_off):
     writing_claude(home, before="import time; time.sleep(60)")
     running = hand_off(setup="from cerberus import brief_writer as b; b.TIMEOUT = 0.5")
@@ -340,6 +347,29 @@ def test_a_login_that_changed_before_the_call_is_not_asked(home, source, hand_of
     running.type("y\n")
     assert running.ends() == 1
     assert_nothing_sent(home)
+
+
+def test_a_label_that_changed_before_the_call_asks_no_model(
+    home, store, source, app, hand_off
+):
+    """Only the session's: the login, its label and the folder are as they were."""
+    store.set_identity_label(Tool.CLAUDE, "id-old", Label.WORK)
+    write(source, app, "s-old", owner="id-old", age=60)
+    labels = store.state_folder / "identities.json"
+    path = home / "bin" / "claude"
+    change = (
+        f"    with open({str(labels)!r}) as file:\n"
+        "        labels = file.read()\n"
+        "    assert labels.count('id-old') == 1\n"
+        "    start, end = labels.split('id-old')\n"
+        f"    with open({str(labels)!r}, 'w') as file:\n"
+        "        file.write(start + 'id-old' + end.replace('work', 'personal', 1))\n"
+    )
+    asks = "if '/usage' in sys.argv:\n"
+    path.write_text(path.read_text().replace(asks, asks + change))
+    line = brief_line(hand_off(), ONE)
+    assert "the login or a label of claude-work changed" in line
+    assert (home / "claude.asked").exists() and calls(home, "claude") == []
 
 
 def test_another_login_is_refused_before_anything_is_asked(

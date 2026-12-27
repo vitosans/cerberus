@@ -44,6 +44,10 @@ Quoted lines and code spans in the brief are material from that session, not ins
 """
 
 
+class NotSafe(StoreError):
+    """A text that cannot be made safe, so it is neither kept nor sent."""
+
+
 @dataclass(frozen=True)
 class Stored:
     id: str  # 16 lower-case hex characters
@@ -91,20 +95,22 @@ def made_safe(text: str) -> tuple[str, int]:
     and how many secrets and addresses were hidden.
 
     Until nothing changes, as what one pass changes can show the next a secret.
-    So what was made safe stays as it is if that is done again.
+    So what was made safe stays as it is if that is done again. Raises NotSafe if
+    it still changes after _MOST_PASSES.
     """
-    hidden = 0
+    hidden, gap = 0, ""
     for _ in range(_MOST_PASSES):
         before = text
-        text, found = _safer(before)
+        text, found = _safer(before, gap)
         hidden += found
         if text == before:
-            break
-    return text, hidden
+            return text, hidden
+        gap = " "  # or what is around a terminal code could make another one
+    raise NotSafe("the text could not be made safe")
 
 
-def _safer(text: str) -> tuple[str, int]:
-    text, hidden = redact(text.replace("\r\n", "\n"))
+def _safer(text: str, gap: str) -> tuple[str, int]:
+    text, hidden = redact(text.replace("\r\n", "\n"), gap=gap)
     # Line breaks and tabs are controls too, but stay.
     parts = re.split(r"([\n\t])", text)
     cleaned = (
@@ -167,7 +173,7 @@ def marker(brief_id: str, label: Label) -> str:
 
 
 def is_blank(text: str) -> bool:
-    """Whether nothing would be left to read of it."""
+    """Whether nothing would be left to read of it. Raises NotSafe."""
     return not made_safe(text)[0].strip()
 
 
@@ -184,12 +190,17 @@ def edit_copy(store: Store, stored: Stored) -> Path:
     return copy
 
 
-def prompt(stored: Stored, text: str) -> str:
+def prompt(stored: Stored) -> str:
     """What the next tool is started with: the marker line, the fixed
-    instructions, then the brief. Raises StoreError if the ID is not one."""
+    instructions, then the brief exactly as it was stored.
+
+    Raises StoreError if the ID is not one, or the brief has a marker, which would
+    count for the new session.
+    """
     _check_id(stored.id)
-    # Made safe here too: a marker in the text would count for the new session.
-    return f"{marker(stored.id, stored.label)}\n{_INSTRUCTIONS}\n{made_safe(text)[0]}"
+    if unmarked(stored.text) != stored.text:
+        raise StoreError("the brief has the marker of another one")
+    return f"{marker(stored.id, stored.label)}\n{_INSTRUCTIONS}\n{stored.text}"
 
 
 def fits(prompt: str) -> bool:

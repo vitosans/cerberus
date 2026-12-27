@@ -17,7 +17,7 @@ from cerberus.account_commands import (
 )
 from cerberus.adapters import adapter_for
 from cerberus.brief import BUDGET, Brief, basic_brief
-from cerberus.brief_store import Stored, fits, keep, prompt, replace_text
+from cerberus.brief_store import Stored, fits, keep, made_safe, prompt, replace_text
 from cerberus.brief_writer import NotWritten, write_brief
 from cerberus.conversation import NoConversation, read_conversation
 from cerberus.labels import label_advice, sign_in_command
@@ -62,7 +62,7 @@ class Draft:
     @property
     def prompt(self) -> str:
         """All that the destination is given."""
-        return prompt(self.stored, self.stored.text)
+        return prompt(self.stored)
 
     @property
     def fits(self) -> bool:
@@ -207,9 +207,10 @@ def crosses(route: Route, content: Label, store: Store) -> bool:
 
 
 def _fits_as_prompt(brief: Brief, label: Label) -> bool:
+    """Raises StoreError if the brief cannot be stored."""
     # As it will be, but for its ID: only a brief that is used gets one.
-    trial = Stored("0" * 16, Path(), label, brief.kind, brief.text)
-    return fits(prompt(trial, trial.text))
+    trial = Stored("0" * 16, Path(), label, brief.kind, made_safe(brief.text)[0])
+    return fits(prompt(trial))
 
 
 def _that_fits(make: Callable[[int], Brief], label: Label) -> Brief:

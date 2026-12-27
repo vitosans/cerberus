@@ -13,7 +13,7 @@ from contextlib import contextmanager, suppress
 from pathlib import Path
 
 from cerberus.account_commands import CommandError
-from cerberus.brief_store import edit_copy, is_blank
+from cerberus.brief_store import NotSafe, edit_copy, is_blank
 from cerberus.confirm import can_ask, confirm
 from cerberus.handoff import (
     Draft,
@@ -109,13 +109,15 @@ def _crossing(route: Route, draft: Draft, cwd: Path) -> list[str]:
 # Keys
 
 
-def _key(terminal: Terminal, usable: str) -> str:
-    """The first of the usable keys that is pressed. Escape is q.
+def _key(terminal: Terminal, screen: str, usable: str) -> str:
+    """Show the screen, and give the first of the usable keys that is pressed.
+    Escape is q.
 
-    Ctrl-C raises KeyboardInterrupt. What was typed before is dropped.
+    Ctrl-C raises KeyboardInterrupt. What was typed before it is shown is dropped.
     """
     try:
         with terminal.opened():
+            _show(screen)  # not before, or a key could be dropped that answers it
             while not terminal.ended:
                 for key in terminal.keys(_WAIT):
                     if key == "ctrl-c":
@@ -194,8 +196,12 @@ def _edited_text(editor: Sequence[str], copy: Path, old: str) -> str | None:
     except OSError as error:
         say(f"The edited brief cannot be read, so it is as it was: {error}")
         return None
-    if is_blank(text):
-        say("The edited brief was empty, so it is as it was.")
+    try:
+        if is_blank(text):
+            say("The edited brief was empty, so it is as it was.")
+            return None
+    except NotSafe:
+        say("The edited brief could not be made safe, so it is as it was.")
         return None
     if text == old:
         say("Nothing was changed.")
@@ -237,8 +243,8 @@ def _reviewed(
     look = look_for(sys.stdout)
     terminal = Terminal(sys.stdin.fileno(), sys.stdout.fileno(), sys.stdout.encoding)
     while True:
-        _show(_screen(route, found, draft, look, bool(others)))
-        key = _key(terminal, "vebgq" if others else "vegq")
+        screen = _screen(route, found, draft, look, bool(others))
+        key = _key(terminal, screen, "vebgq" if others else "vegq")
         if key == "q":
             return None
         if key == "v":

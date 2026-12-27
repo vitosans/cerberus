@@ -480,7 +480,7 @@ def handed_over(store, label):
     source = Session("source", Tool.CODEX, "/invented", None, "", 0, 0)
     brief = Brief("# Handoff brief\n", "basic", 0, False)
     stored, _ = keep(store, brief, label, source)
-    return prompt(stored, stored.text)
+    return prompt(stored)
 
 
 def test_continue_asks_about_a_session_started_from_a_work_brief(

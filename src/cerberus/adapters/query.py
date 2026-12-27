@@ -7,7 +7,6 @@ never passed on, as it could hold anything.
 import math
 import os
 import selectors
-import shutil
 import signal
 import subprocess
 import threading
@@ -49,34 +48,6 @@ def usage_folder() -> Path:
     except OSError:
         raise UsageError("cannot make the folder to run in") from None
     return folder
-
-
-def _empty(folder: Path) -> None:
-    """Raises OSError, also if the folder is a link: that is not Cerberus's own."""
-    if folder.is_symlink():
-        raise OSError("the folder is a link")
-    with os.scandir(folder) as entries:
-        for entry in list(entries):
-            if entry.is_dir(follow_symlinks=False):
-                shutil.rmtree(entry.path)
-            else:
-                os.unlink(entry.path)
-
-
-@contextmanager
-def emptied_usage_folder() -> Iterator[Path]:
-    """The folder that the tools run in, without what one left there, before and
-    after. Raises UsageError if it cannot be emptied before."""
-    folder = usage_folder()
-    try:
-        _empty(folder)
-    except OSError:
-        raise UsageError("cannot empty the folder to run in") from None
-    try:
-        yield folder
-    finally:
-        with suppress(OSError):  # the next one tries again
-            _empty(folder)
 
 
 def signal_group(process: subprocess.Popen) -> None:
@@ -185,9 +156,9 @@ def _stop_reading(process: subprocess.Popen) -> None:
 
 
 def _spawn(
-    argv: Sequence[str], env: Mapping[str, str], pipes: dict
+    argv: Sequence[str], env: Mapping[str, str], folder: Path | None, pipes: dict
 ) -> subprocess.Popen:
-    name, folder = argv[0], usage_folder()
+    name, folder = argv[0], folder or usage_folder()
     child_env = {k: v for k, v in env.items() if k != "OLDPWD"}
     try:
         return subprocess.Popen(
@@ -206,17 +177,21 @@ def _spawn(
 
 @contextmanager
 def started(
-    argv: Sequence[str], env: Mapping[str, str], **pipes: int | IO[bytes]
+    argv: Sequence[str],
+    env: Mapping[str, str],
+    folder: Path | None = None,
+    **pipes: int | IO[bytes],
 ) -> Iterator[subprocess.Popen]:
     """The program in its own group, among the children this thread records in.
 
-    pipes are options for Popen. The caller has to end the program. Where
-    nobody records children, a signal that ends Cerberus kills it too.
+    It runs in the folder, or else in the one that all share. pipes are options
+    for Popen. The caller has to end the program. Where nobody records children, a
+    signal that ends Cerberus kills it too.
     """
     shared = getattr(_thread, "children", None)
     children = shared or Children()
     with nullcontext() if shared else killed_on_signals(children):
-        process = children.start(lambda: _spawn(argv, env, pipes))
+        process = children.start(lambda: _spawn(argv, env, folder, pipes))
         try:
             yield process
         finally:
@@ -324,15 +299,17 @@ def _read_to_the_end(process: subprocess.Popen, most: int, timeout: float) -> by
 def run_on_input(
     argv: Sequence[str],
     env: Mapping[str, str],
+    folder: Path,
     given: IO[bytes],
     timeout: float,
     most_output: int,
 ) -> bytes:
-    """Like run_tool, for a program that reads an open file as its input.
+    """Like run_tool, for a program that reads an open file as its input, and runs
+    in the folder.
 
     Nothing that it started in its group outlives it.
     """
-    with started(argv, env, stdin=given, stderr=subprocess.DEVNULL) as process:
+    with started(argv, env, folder, stdin=given, stderr=subprocess.DEVNULL) as process:
         try:
             output = _read_to_the_end(process, most_output, timeout)
         except subprocess.TimeoutExpired:
