@@ -31,6 +31,7 @@ from cerberus.adapters.conversation_reader import (
     block_texts,
     named_paths,
     record_time,
+    usable_id,
 )
 from cerberus.adapters.query import USAGE_TIMEOUT, number, percent, reset_text
 from cerberus.conversation import Conversation
@@ -41,7 +42,7 @@ _IDENTITY_TIMEOUT = 15.0
 _NAMED_MINUTES = {300: "5h", 10080: "week"}
 # For text in lower case: ignoring case in the pattern is ten times as slow.
 _FAILED = re.compile(
-    r'exit(?:(?:ed)? (?:with )?(?:code|status):? |_code\\?"\s{0,5}:\s{0,5})[1-9]'
+    r'exit(?:(?:ed)? (?:with )?(?:code|status):? |_code\\?"\s{0,5}:\s{0,5}-?)[1-9]'
 )
 _LINES_WITH_EXIT = 5  # an output starts with its code; later text can quote one
 _FILE_NAME = re.compile(r"rollout-\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-(.+)")
@@ -261,9 +262,8 @@ class _CodexConversation(ConversationReader):
     def take(self, record: dict) -> None:
         if self.at_start:
             meta = _payload(record, "session_meta")
-            self.id = text_value(meta.get("id"))
-            if cwd := text_value(meta.get("cwd")):
-                self.cwd = Path(cwd)
+            self.id = usable_id(meta.get("id"))
+            self.set_cwd(meta.get("cwd"))
         self._take_summary(_payload(record, "compacted").get("message"))
         item = _payload(record, "response_item")
         kind = text_value(item.get("type")) or ""

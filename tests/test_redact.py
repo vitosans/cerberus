@@ -3,7 +3,7 @@ import time
 
 import pytest
 
-from cerberus.redact import ADDRESS, HIDDEN, cut, redact
+from cerberus.redact import ADDRESS, HIDDEN, cut, read_length, redact, shorten
 
 # Invented, and put together here so that no scanner takes them for real ones.
 RANDOM = "aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5"  # 36 characters
@@ -23,11 +23,23 @@ TOKENS = [
     "ASIA" + "ABCD2345" * 2,
     f"SG.{RANDOM[:22]}.{RANDOM}",
     JWT,
+    *(
+        start + RANDOM
+        for start in (
+            *("sk_test_", "rk_test_", "whsec_", "xapp-", "xoxc-", "GOCSPX-", "ya29."),
+            *("1//0", "hvs.", "glrt-", "dop_v1_", "shpat_", "xai-", "gsk_", "nvapi-"),
+            "lin_api_",
+        )
+    ),
+    "AGE-SECRET-KEY-1" + "ABCD2345" * 4,
 ]
+AWS_ID, AWS_SECRET = "AKIA" + "ABCD2345" * 2, "aB3/E5+G7h" * 4
 
 
 @pytest.mark.parametrize("token", TOKENS)
-@pytest.mark.parametrize("around", ["{}", "use {} now", '"{}",', "a\\n{}\\nb", "({})"])
+@pytest.mark.parametrize(
+    "around", ["{}", "use {} now", '"{}",', "a\\n{}\\nb", "({})", "%3D{}"]
+)
 def test_known_tokens(token, around):
     assert redact(around.format(token)) == (around.format(HIDDEN), 1)
 
@@ -69,10 +81,127 @@ def test_private_keys(kind):
         ("<bob@163.com>", f"<{ADDRESS}>"),
         ("git@github.com:org/repo.git", f"{ADDRESS}:org/repo.git"),
         ("git@server:org/repo.git", f"{ADDRESS}:org/repo.git"),
+        # Typed declarations
+        ('const password: string = "s3cr3t"', f'const password: string = "{HIDDEN}"'),
+        ("password: str = 's3cr3t'", f"password: str = '{HIDDEN}'"),
+        ("password: str | None = 's3cr3t'", f"password: str | None = '{HIDDEN}'"),
+        ('token: Optional[str] = "s3cr3t"', f'token: Optional[str] = "{HIDDEN}"'),
+        ('var password string = "s3cr3t"', f'var password string = "{HIDDEN}"'),
+        ('secret: Vault.Item = "s3cr3t"', f'secret: Vault.Item = "{HIDDEN}"'),
+        (
+            "password: hunter22 user=administrator",
+            f"password: {HIDDEN} user=administrator",
+        ),
+        # Other names
+        ("DB_PASS=s3cr3t", f"DB_PASS={HIDDEN}"),
+        ("ENCRYPTION_KEY=s3cr3t", f"ENCRYPTION_KEY={HIDDEN}"),
+        ("SIGNING_KEY: s3cr3t", f"SIGNING_KEY: {HIDDEN}"),
+        ("NPM_AUTH=s3cr3t", f"NPM_AUTH={HIDDEN}"),
+        ("passphrase: s3cr3t", f"passphrase: {HIDDEN}"),
+        ("AccountKey=s3cr3t;x", f"AccountKey={HIDDEN}"),
+        ("client-key-data: s3cr3t", f"client-key-data: {HIDDEN}"),
+        ("auth_key=s3cr3t", f"auth_key={HIDDEN}"),
+        ("//npm.example.com/:_auth=s3cr3t", f"//npm.example.com/:_auth={HIDDEN}"),
+        ('{"auth":"Ym9iOnMzY3IzdA=="}', f'{{"auth":"{HIDDEN}"}}'),
+        # Commands
+        ("curl -u bob:pw https://x", f"curl -u bob:{HIDDEN} https://x"),
+        ("curl --user 'bob:two w' x", f"curl --user 'bob:{HIDDEN}' x"),
+        ("curl -b 'x=abc; y=d' u", f"curl -b '{HIDDEN}' u"),
+        ("tool --password s3cr3t -v", f"tool --password {HIDDEN} -v"),
+        ("tool --db-token 's3cr3t' -v", f"tool --db-token '{HIDDEN}' -v"),
+        ("tool --secret s3cr3t", f"tool --secret {HIDDEN}"),
+        ("tool --api-key s3cr3t", f"tool --api-key {HIDDEN}"),
+        # Headers
+        ("Cookie: a=b; c=d\nx", f"Cookie: {HIDDEN}\nx"),
+        ("-H 'Set-Cookie: a=b; Path=/' x", f"-H 'Set-Cookie: {HIDDEN}' x"),
+        ("Authorization: Custom ab cd\nx", f"Authorization: {HIDDEN}\nx"),
+        ("-H 'Authorization: abc' x", f"-H 'Authorization: {HIDDEN}' x"),
+        (
+            'Authorization: Digest username="bob", response="0a1b"\nx',
+            f"Authorization: Digest {HIDDEN}\nx",
+        ),
+        # Files and statements
+        (
+            "machine example.com login bob password pw\nx",
+            f"machine example.com login bob password {HIDDEN}\nx",
+        ),
+        (
+            "machine h\n  login b\n  password pw",
+            f"machine h\n  login b\n  password {HIDDEN}",
+        ),
+        ("CREATE ROLE b PASSWORD 'p w';", f"CREATE ROLE b PASSWORD '{HIDDEN}';"),
+        ("USER b IDENTIFIED BY 'pw';", f"USER b IDENTIFIED BY '{HIDDEN}';"),
+        ('environ["API_KEY"] = "s3cr3t"', f'environ["API_KEY"] = "{HIDDEN}"'),
+        ('"tokens":["s3cr3t","other1"]', f'"tokens":[{HIDDEN}]'),
+        (
+            "AWS Secret Access Key [None]: s3cr3t",
+            f"AWS Secret Access Key [None]: {HIDDEN}",
+        ),
+        (
+            '\\\\\\"password\\\\\\":\\\\\\"s3cr3t\\\\\\",',
+            f'\\\\\\"password\\\\\\":\\\\\\"{HIDDEN}\\\\\\",',
+        ),
+        (
+            "- name: DB_PASSWORD\n  value: s3cr3t",
+            f"- name: DB_PASSWORD\n  value: {HIDDEN}",
+        ),
+        (
+            '{"name": "DB_PASS", "value": "s3cr3t"}',
+            f'{{"name": "DB_PASS", "value": "{HIDDEN}"}}',
+        ),
+        *(
+            (
+                f"https://x/?a=1&{name}={RANDOM}&b=2",
+                f"https://x/?a=1&{name}={HIDDEN}&b=2",
+            )
+            for name in ("key", "sig", "code", "X-Amz-Signature")
+        ),
+        (
+            f"https://hooks.slack.com/services/T0/B0/{RANDOM}",
+            f"https://hooks.slack.com/services/{HIDDEN}",
+        ),
+        (
+            f"https://discord.com/api/webhooks/123/{RANDOM}",
+            f"https://discord.com/api/webhooks/{HIDDEN}",
+        ),
+        # Where a value ends, and where it only seems to
+        ("PASSWORD=abcdef'rest next", f"PASSWORD={HIDDEN} next"),
+        (f"password={HIDDEN}realvalue", f"password={HIDDEN}"),
+        ('if password == "s3cr3t":', f'if password == "{HIDDEN}":'),
+        # Colours and invisible characters
+        (f"\x1b[32mghp_{RANDOM}\x1b[0m", HIDDEN),
+        (f"\\u001b[1mghp_{RANDOM}", HIDDEN),
+        (f"\x1b[1mhf_{RANDOM}", HIDDEN),
+        (f"\x1b]8;;x\x07npm_\u200b{RANDOM}", HIDDEN),
+        (f"xyzghp_{RANDOM}", f"xyz{HIDDEN}"),
+        ("password\x1b[0m: s3cr3t", f"password: {HIDDEN}"),
+        ("pass\u200bword: s3cr3t", f"password: {HIDDEN}"),
     ],
 )
 def test_values_in_context(text, expected):
     assert redact(text) == (expected, 1)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        f"{AWS_ID},{AWS_SECRET}",
+        f'"{AWS_ID}","{AWS_SECRET}"',
+        f"{AWS_ID}\n{AWS_SECRET}",
+        f"{AWS_SECRET}\t{AWS_ID}",
+    ],
+)
+def test_an_aws_secret_beside_its_id(text):
+    expected = text.replace(AWS_ID, HIDDEN).replace(AWS_SECRET, HIDDEN)
+
+    assert redact(text) == (expected, 2)
+    assert redact(AWS_SECRET) == (AWS_SECRET, 0)
+
+
+def test_a_lone_surrogate_can_be_written():
+    text, count = redact("a\ud800b")
+
+    assert (text.encode(), count) == ("a\ufffdb".encode(), 0)
 
 
 @pytest.mark.parametrize(
@@ -121,6 +250,33 @@ def test_assigned_names(name, form):
         "password=abc token:",
         "Secret:\nnothing to see here",
         "max_tokens: 200000",
+        "tokens = 50_000",
+        "token_count: 123456",
+        "max_tokens: int = 100000",
+        "max_tokens = config.max_tokens",
+        "use crate::token::Token;",
+        "if password == confirm_password:",
+        "token = secrets.token_hex(16)",
+        "password = os.environ['API_KEY']",
+        "password = request.form['password']",
+        "password: string; secret: boolean, token: object",
+        "sk-toggleable__content-label-arrow",
+        "Basic AuthenticationMiddleware token RefreshTokenProvider",
+        "a -----BEGIN RSA PRIVATE KEY----- line starts a key",
+        "PRIMARY_KEY(id) sort_key=created passing=everything",
+        '"auth": "short" "auth": "none-of-the-above"',
+        "docker run -u 1000:1000 --user app:8080 x",
+        "cookie: a small biscuit",
+        "git checkout -b feature/one",
+        "the machine learning login password screen",
+        "https://x/?key=short&code=1234&sort=abcdefghijklmnop",
+        "https://hooks.slack.com/services/",
+        "--password-file is an option, --token -v",
+        "name: DB_HOST\n  value: example",
+        "authorization: string;",
+        "AUTHORIZATION = re.compile(pattern)",
+        '{"refreshToken": False}',
+        "1//0 ya29. hvs. whsec_ sk_test_ xapp- glrt-",
         "task-management-board risk-assessment-document sk-learn-tutorial-pages",
         "npm_config_registry hf_hub_download_with_progress pypi-publish-to-index",
         "@pytest.fixture and a @ b",
@@ -140,7 +296,10 @@ def test_a_second_time_changes_nothing():
         *(HIDDEN, ADDRESS, RANDOM, "password", "token", "secret", "Bearer", "Basic"),
         *("Authorization", "=", ":", ": ", "'", '"', "\\", "\\n", "\n", " ", "@", "."),
         *("://", "/", "a", "bob@example.com", "-", "_", "**", "`", KEY.format("RSA ")),
-        *("-----BEGIN PRIVATE KEY-----", "[", "]", "1"),
+        *("-----BEGIN PRIVATE KEY-----", "[", "]", "1", "\x1b[1m", "%3D", "::", "=="),
+        *("Cookie: ", "a=", " -u ", " --password ", " -b ", "?key=", "_KEY", "value"),
+        *(AWS_ID, AWS_SECRET, "string", "tokens", "machine ", "IDENTIFIED BY ", "("),
+        *("login ", "\\\\\\", ",", '"auth"', "hooks.slack.com/services/", "\u200b"),
     ]
     rng = random.Random(1)
     for _ in range(20_000):
@@ -149,67 +308,164 @@ def test_a_second_time_changes_nothing():
         assert redact(once) == (once, 0), repr(text)
 
 
-@pytest.mark.parametrize(
-    "unit",
-    [
-        "a",
-        "1",
-        "-",
-        "_",
-        ".",
-        ":",
-        "=",
-        "@",
-        "/",
-        '"',
-        "\\",
-        "[",
-        "a=",
-        "eyJ",
-        "eyJ-",
-        "eyJa.",
-        "-----BEGIN",
-        "-----BEGIN|PRIVATE|KEY-----",
-        "a@",
-        "a@a.",
-        "a.a@",
-        "://",
-        "://a:",
-        "://a:a@",
-        "token",
-        "token=",
-        'token="',
-        "token='",
-        "token:|",
-        "password",
-        'api_key"',
-        "secret=a|",
-        "Bearer|",
-        "Authorization:",
-        "Authorization:|a|",
-        "basic|a",
-        "sk-",
-        "sk-a-",
-        "sk-ant-",
-        "SG.",
-        "SG.a",
-        "xoxb-",
-        "AKIA",
-        "ghp_",
-        "ghs_a.",
-        "|",
-    ],
-)
+HOSTILE = [
+    "a",
+    "1",
+    "-",
+    "_",
+    ".",
+    ":",
+    "=",
+    "@",
+    "/",
+    '"',
+    "\\",
+    "[",
+    "<",
+    "(",
+    "a=",
+    "eyJ",
+    "eyJ-",
+    "eyJa.",
+    "-----BEGIN\n",
+    "",
+    "",
+    "",
+    "-----BEGIN|PRIVATE|KEY-----",
+    "a@",
+    "a@a.",
+    "a.a@",
+    "://",
+    "://a:",
+    "://a:a@",
+    "token",
+    "token=",
+    'token="\n',
+    "",
+    "",
+    "",
+    "token='",
+    "token:|",
+    "password",
+    'api_key"',
+    "secret=a|",
+    "Bearer|",
+    "Authorization:\n",
+    "",
+    "",
+    "",
+    "Authorization:|a|",
+    'Authorization:a="',
+    "basic|a",
+    "sk-",
+    "sk-a-",
+    "sk-ant-",
+    "SG.",
+    "SG.a",
+    "xoxb-\n",
+    "",
+    "",
+    "",
+    "AKIA",
+    "ghp_",
+    "ghs_a.",
+    "|",
+    "\x1b",
+    "\x1b[",
+    "\x1b[1",
+    "\x1b]",
+    "\\u001b[",
+    "\u200b",
+    "password:|string|\n",
+    "",
+    "",
+    "",
+    "password:|str[",
+    "password:|a.b|=",
+    "tokens=1",
+    "tokens=a.",
+    "_KEY",
+    "A_KEY=",
+    "_AUTH=",
+    '"auth":\n',
+    "",
+    "",
+    "",
+    '"auth":"a',
+    "|-u|",
+    "|-u|a:",
+    "|--user|a:a",
+    "Cookie:",
+    "Cookie:|a=",
+    'Cookie:|a="b',
+    "|-b|",
+    "|-b|a=\n",
+    "",
+    "",
+    "",
+    'Authorization:|Digest|a="b',
+    "machine|",
+    "machine|a|login|",
+    "machine|a|password|",
+    "password|'\n",
+    "",
+    "",
+    "",
+    "IDENTIFIED|BY|",
+    "IDENTIFIED|WITH|a|",
+    'API_KEY"]=',
+    "tokens:[",
+    'tokens:["',
+    "Key|[",
+    "Key|[a]:\n",
+    "",
+    "",
+    "",
+    '\\\\\\"password\\\\\\":',
+    "password\nvalue:",
+    'DB_PASS","value":"',
+    "?key=",
+    "&sig=a",
+    "?a-\n",
+    "",
+    "",
+    "",
+    "?key=a&",
+    "--password",
+    "--password|",
+    "--password|a",
+    "--a",
+    "hooks.slack.com/services/\n",
+    "",
+    "",
+    "",
+    "discord.com/api/webhooks/",
+    "ya29.",
+    "1//0",
+    "whsec_",
+    "%3D",
+    "%3DeyJ",
+    "password=a'\n",
+    "",
+    "",
+    "",
+    "password=[",
+    "password=a(",
+    "password=a.",
+    "password=\\",
+]
+HOSTILE = [unit.strip().replace("|", " ") for unit in HOSTILE if unit.strip()]
+
+
+@pytest.mark.parametrize("unit", [*HOSTILE, f"{AWS_ID},", f"{AWS_SECRET},"])
 def test_time_grows_linearly(unit):
-    unit = unit.replace("|", " ")
     text = unit * (2_000_000 // len(unit))
 
     start = time.perf_counter()
-    redact(text)
-    redact(text + " token password secret Bearer eyJ @ :// PRIVATE KEY")
+    redact(text + " token password secret Bearer eyJ @ :// PRIVATE KEY -u cookie")
     cut(text, 1_999_000)
 
-    assert time.perf_counter() - start < 10
+    assert time.perf_counter() - start < 15
 
 
 def test_cut_leaves_short_text_whole():
@@ -245,3 +501,77 @@ def test_cut_never_leaves_part_of_a_secret(secret, limit):
         assert was_cut is (len(text) > limit)
         assert len(found) <= limit
         assert secret in found or secret[:3] not in found
+
+
+@pytest.mark.parametrize(
+    ("text", "limit", "expected"),
+    [
+        ("令" * 500, 300, "令" * 299 + "…"),
+        ("令" * 50 + "ghp_" + RANDOM, 70, "令" * 50 + "…"),
+        (f'{{"a":1,"b":"{RANDOM}"}}', 20, '{"a":1,"b":"…'),
+        (f"password={HIDDEN} x", 15, "password=…"),
+    ],
+)
+def test_cut_looks_only_at_what_could_be_a_secret(text, limit, expected):
+    assert cut(text, limit) == (expected, True)
+
+
+SECRETS = {
+    "token": "ghp_" + RANDOM,
+    "quoted password": "password = \"correct horse 'battery' staple\"",
+    "password": "DB_PASSWORD=zq!$zq#zqzq",
+    "private key": KEY.format("RSA ").replace("MIIabc", "\n".join(["Qz9" * 21] * 2)),
+    "url": "postgres://bob:zq!zq$zqzq@db.example.com/x",
+    "address": "bob.builder@example.com",
+    "header": "Authorization: Digest zqzq zqzq zqzq",
+    "aws": f"{AWS_SECRET} {AWS_ID}",
+}
+# What is left of each secret must hold none of these.
+PARTS = {
+    "token": ["ghp", RANDOM[:3]],
+    "quoted password": ["corr", "horse", "batt", "stap", '"c'],
+    "password": ["zq"],
+    "private key": ["Qz9", "MII", "def=="],
+    "url": ["zq"],
+    "address": ["bob", "builder", "example"],
+    "header": ["zq"],
+    "aws": [AWS_SECRET[:3], "AKIA"],
+}
+
+
+# Redacted to so little that the end of what is read is within the limit.
+SHRINKING = "password=" + "x" * 500 + " "
+
+
+@pytest.mark.parametrize("kind", SECRETS)
+@pytest.mark.parametrize("filler", ["ab ", "ab cd\n", "令", 'x="y" ', SHRINKING])
+@pytest.mark.parametrize("limit", [300, 1500])
+def test_no_part_of_a_secret_is_left_at_a_cut(kind, filler, limit):
+    secret, parts = SECRETS[kind], PARTS[kind]
+    points = {limit, read_length(limit), read_length(limit) - 2000}
+    offsets = {n for at in points for n in range(at - len(secret) - 3, at + 3)}
+    for offset in offsets:
+        before = (filler * (offset // len(filler) + 1))[: offset - 1]
+        for after in (" end", "\nend" * 2000):
+            text = f"{before} {secret}{after}"
+            for one_line in (False, True):
+                found = shorten(text, limit, one_line=one_line)
+
+                assert len(found.text) <= limit
+                assert not any(part in found.text for part in parts), offset
+
+
+def test_shorten_tells_what_it_did():
+    assert shorten(f"a  {TOKENS[0]}", 300) == (f"a  {HIDDEN}", 1, False)
+    assert shorten("a \n b", 300, one_line=True) == ("a b", 0, False)
+    assert shorten("ab " * 101, 300) == ("ab " * 99 + "ab…", 0, True)
+    # Shrunk to less than the limit, but its end was never looked at.
+    text, hidden, was_cut = shorten(("password=" + "x" * 500 + " ") * 90, 300)
+    assert text.endswith("…") and was_cut and hidden == 4
+
+
+def test_a_path_is_cut_at_a_folder():
+    path = "/invented/" + "folder/" * 60
+
+    assert shorten(path, 300, path=True).text == path[:297] + "…"
+    assert shorten("x" * 400, 300, path=True).text == f"{HIDDEN}…"

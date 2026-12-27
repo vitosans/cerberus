@@ -6,10 +6,12 @@ from pathlib import Path
 import pytest
 from fakes import codex_meta, codex_user, write_records
 
+from cerberus.adapters import conversation_reader
 from cerberus.adapters.conversation_reader import ConversationReader
 from cerberus.conversation import (
     MAX_ASSISTANT_TEXT,
     MAX_CALLS,
+    MAX_CWD,
     MAX_ERROR,
     MAX_ID,
     MAX_LINE,
@@ -232,6 +234,16 @@ class TestLimits:
         assert found.shortened
 
 
+def _peak(tool, path):
+    """The conversation, and the most memory that reading it took."""
+    tracemalloc.start()
+    try:
+        found = read_conversation(_session(tool, path))
+        return found, tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+
 def _large_file(path, *records):
     lines = [json.dumps(record) + "\n" for record in records]
     with open(path, "w") as file:
@@ -269,14 +281,9 @@ def test_memory_does_not_grow_with_the_file(tmp_path, tool, records):
     path = _large_file(tmp_path / "s.jsonl", *records)
     assert path.stat().st_size > 60_000_000
 
-    tracemalloc.start()
-    try:
-        found = read_conversation(_session(tool, path))
-        peak = tracemalloc.get_traced_memory()[1]
-    finally:
-        tracemalloc.stop()
+    found, peak = _peak(tool, path)
 
-    assert peak < 25_000_000
+    assert peak < 8_000_000
     assert len(found.turns) == MAX_TURNS + 1
     assert len(found.calls) == MAX_CALLS
 
@@ -525,6 +532,7 @@ def test_codex_local_shell_call(codex):
         ('{"exit_code": "x", "output": "exit code 1"}', True),
         ('Result: {"exit_code": 2}', True),
         ('Result: {"exit_code": 0}', False),
+        ('Result: {"exit_code": -9}', True),
         ("1\n2\n3\n4\nexit code 1", True),
         ("1\n2\n3\n4\n5\nexit code 1", False),
     ],
@@ -570,6 +578,50 @@ def test_long_commands_and_errors_are_cut(claude, codex):
 
 def test_an_answer_that_is_not_kept_shortens_nothing(claude):
     assert not claude(_use({"command": "ls"}), _result("x" * 9999)).shortened
+
+
+def test_a_turn_that_starts_blank_is_kept(claude):
+    assert _texts(claude(_user(" \n" * 5000 + "Hi"))) == ["Hi"]
+
+
+def test_a_turn_of_invisible_characters_only_is_none(claude):
+    assert claude(_user("\u200b\x1b[0m")).turns == ()
+
+
+def test_a_huge_folder_or_id_is_not_used(claude, read):
+    huge = "/" + "x" * MAX_CWD
+    found = claude(_user("a", cwd=huge), _user("b", cwd=huge[:MAX_CWD]))
+    assert found.cwd == Path(huge[:MAX_CWD])
+    assert found.shortened
+
+    named = read(Tool.CODEX, codex_meta("i" * (MAX_ID + 1), cwd=huge))
+    assert (named.session_id, named.cwd) == ("c1", None)
+
+
+@pytest.mark.parametrize("extra", [0, 1])
+def test_memory_stays_bounded_around_each_limit(tmp_path, extra):
+    """Texts as long as are read, and longer by one."""
+    records = [
+        _user("ü " * 8000 + "x" * extra),
+        _assistant(_text("ü " * 3000 + "x" * extra)),
+        _use({"command": "ü " * 2000 + "x" * extra}),
+        _result("ü " * 2000 + "x" * extra, is_error=True),
+    ]
+    path = _large_file(tmp_path / "s.jsonl", *records)
+
+    assert _peak(Tool.CLAUDE, path)[1] < 12_000_000
+
+
+def test_long_texts_that_are_dropped_cost_no_redaction(claude, monkeypatch):
+    calls = []
+    real = conversation_reader.shorten
+    monkeypatch.setattr(
+        conversation_reader, "shorten", lambda *a, **k: calls.append(1) or real(*a, **k)
+    )
+
+    claude(*(_user("fix the token parser " * 2000) for _ in range(MAX_TURNS * 2)))
+
+    assert len(calls) <= MAX_TURNS + 2  # and the first turn, and the title
 
 
 @pytest.mark.parametrize("extra", [0, 3])
@@ -668,7 +720,7 @@ def test_the_summary_is_cut(claude, codex):
 
 def test_paths_are_cut_and_limited(claude):
     found = claude(_use({"command": "ls", "path": "a b/" * 100}))
-    assert found.calls[0].paths == (cut("a b/" * 100, MAX_PATH)[0],)
+    assert found.calls[0].paths == ("a b/" * (MAX_PATH // 4 - 1) + "…",)
     assert found.shortened
 
     reader = ConversationReader()

@@ -354,8 +354,8 @@ class _ClaudeConversation(ConversationReader):
         )
 
     def take(self, record: dict) -> None:
-        if self.cwd is None and (cwd := text_value(record.get("cwd"))):
-            self.cwd = Path(cwd)
+        if self.cwd is None:
+            self.set_cwd(record.get("cwd"))
         if record.get("isSidechain"):
             return
         kind = record.get("type")
