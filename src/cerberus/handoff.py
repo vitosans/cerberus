@@ -20,7 +20,7 @@ from cerberus.brief import BUDGET, Brief, basic_brief
 from cerberus.brief_store import Stored, fits, keep, prompt, replace_text
 from cerberus.conversation import NoConversation, read_conversation
 from cerberus.labels import label_advice, sign_in_command
-from cerberus.launch import as_signed_in, find_program
+from cerberus.launch import as_signed_in, find_program, login_key, read_login
 from cerberus.models import Account, Label, Session, Tool
 from cerberus.policy import Decision, decide_handoff
 from cerberus.repo_state import repo_state
@@ -155,6 +155,19 @@ def check_label(source: Account, found: Found, store: Store, cwd: Path) -> None:
     """Raises CommandError if the session would be labelled otherwise by now."""
     if find_session(source, found.session.id, store, cwd).content is not found.content:
         raise CommandError("The session's label changed meanwhile: try again")
+
+
+def is_current(route: Route, found: Found, store: Store, cwd: Path) -> bool:
+    """Whether the source and the session's label are still as they were."""
+    try:
+        account = find_account(store, route.source.name)
+        logins = {login_key(account): read_login(account, quiet=True)}
+        if as_signed_in(account, store, logins) != route.source:
+            return False
+        check_label(route.source, found, store, cwd)
+    except CommandError:
+        return False
+    return True
 
 
 def can_open(account: Account, session: Session, store: Store, cwd: Path) -> bool:

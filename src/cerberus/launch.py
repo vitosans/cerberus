@@ -53,6 +53,8 @@ class Handoff:
     content: Label  # of the session that it was made from
     source: Account  # this and the destination as whoever was signed in then
     destination: Account
+    # Whether the source and the label of the content are still those above.
+    is_current: Callable[[], bool]
     agreed: bool = False  # whether a yes was given to the crossing
 
 
@@ -282,6 +284,9 @@ def _approved(
         if now != (review.account, review.pin):
             _report("Refused: the login changed while the question was open.")
             return False
+    if handoff and not handoff.is_current():
+        _report("Refused: the session's label or its account changed: try again")
+        return False
     if review.crossing is not None:
         _record_crossing(store, review.account, review.crossing, resume, handoff)
     return True
@@ -348,7 +353,7 @@ def start(
     declined is called after a no to the session, with the account's label now.
     With a handoff its brief is the first prompt. Then the logins are always read
     again, must be those of its review, and a crossing that was agreed to there
-    is not asked about again.
+    is not asked about again. Last of all it must still be current.
     Returns only if refused or the folder cannot be used (1), the program
     cannot be run (126) or it is missing (127). A stand-in exec_ that returns
     gives 0. Raises ValueError for a session of another tool, or with a handoff.

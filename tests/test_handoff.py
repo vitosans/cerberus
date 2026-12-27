@@ -820,6 +820,92 @@ def test_content_relabelled_during_the_review_is_refused(
     assert_nothing_started(home, store)
 
 
+def answered(running, question, change):
+    """The review, with a change made while the question is open, and a yes."""
+    running.until(KEYS)
+    running.type("g")
+    running.until(question)
+    running.until(lambda screen: screen.text.endswith("[N]o"))
+    change()
+    running.type("y\n")
+    return running.ends()
+
+
+def assert_changed(running, home, store):
+    assert "try again" in running.screen.text.splitlines()[-1]
+    assert "Traceback" not in running.screen.everything
+    assert_nothing_started(home, store)
+
+
+def test_content_labelled_during_the_crossing_question_is_refused(
+    work, codex_work, folder, home, store, hand_off
+):
+    """It was asked about as unknown, and its marker would say so."""
+    write(work, folder, "s-1", owner="id-nobody")
+    running = hand_off("codex-work")
+    code = answered(
+        running,
+        "Hand this off?",
+        lambda: store.set_identity_label(Tool.CLAUDE, "id-nobody", Label.WORK),
+    )
+    assert code == 1
+    assert_changed(running, home, store)
+
+
+@pytest.fixture
+def pinned(work, personal, codex, folder, store):
+    """A personal session, between personal accounts, in a folder of work."""
+    store.set_identity_label(Tool.CLAUDE, "id-old", Label.PERSONAL)
+    store.pin(folder, work.name)
+    return write(personal, folder, "s-1", owner="id-old")
+
+
+def test_content_relabelled_during_the_pin_question_is_refused(
+    pinned, home, store, hand_off
+):
+    running = hand_off("codex-home", "--from", "claude-home")
+    code = answered(
+        running,
+        "Start anyway?",
+        lambda: store.set_identity_label(Tool.CLAUDE, "id-old", Label.WORK),
+    )
+    assert code == 1
+    assert_changed(running, home, store)
+
+
+def test_another_login_in_the_source_during_the_pin_question_is_refused(
+    pinned, personal, home, store, hand_off
+):
+    running = hand_off("codex-home", "--from", "claude-home")
+    code = answered(
+        running, "Start anyway?", lambda: sign_in(personal, "id-claude-other")
+    )
+    assert code == 1
+    assert_changed(running, home, store)
+
+
+def test_a_source_relabelled_during_the_pin_question_is_refused(
+    pinned, personal, home, store, hand_off
+):
+    """The log would name its old label."""
+    running = hand_off("codex-home", "--from", "claude-home")
+    code = answered(
+        running,
+        "Start anyway?",
+        lambda: store.label_login(Tool.CLAUDE, personal.identity, Label.WORK),
+    )
+    assert code == 1
+    assert_changed(running, home, store)
+
+
+def test_a_session_that_went_during_the_pin_question_is_refused(
+    pinned, home, store, hand_off
+):
+    running = hand_off("codex-home", "--from", "claude-home")
+    assert answered(running, "Start anyway?", pinned.unlink) == 1
+    assert_changed(running, home, store)
+
+
 @pytest.fixture
 def agy(home, store, folder):
     place = home / ".gemini" / "antigravity-cli"

@@ -24,6 +24,7 @@ from cerberus.handoff import (
     crosses,
     find_route,
     find_session,
+    is_current,
     make_draft,
     with_text,
 )
@@ -274,13 +275,17 @@ def review_handoff(
     if draft is None:
         return None
     check_label(route.source, found, store, cwd)
-    if must_ask and not confirm(_crossing(route, draft, cwd), cancel=True):
-        return None
+    if must_ask:
+        if not confirm(_crossing(route, draft, cwd), cancel=True):
+            return None
+        # The yes covers the label that it was asked about, and no other.
+        check_label(route.source, found, store, cwd)
     return Handoff(
         prompt=draft.prompt,
         brief_id=draft.stored.id,
         content=found.content,
         source=route.source,
         destination=route.destination,
+        is_current=lambda: is_current(route, found, store, cwd),
         agreed=must_ask,
     )

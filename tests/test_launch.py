@@ -594,7 +594,13 @@ PROMPT = "<!-- cerberus-brief id=0123456789abcdef label=work -->\nthe prompt"
 def brief(account, personal):
     """Of work content, for the personal account, with the question answered."""
     return Handoff(
-        PROMPT, "0123456789abcdef", Label.WORK, account, personal, agreed=True
+        PROMPT,
+        "0123456789abcdef",
+        Label.WORK,
+        account,
+        personal,
+        is_current=lambda: True,
+        agreed=True,
     )
 
 
@@ -694,6 +700,30 @@ def test_only_the_pin_is_asked_about_after_the_crossing(
     assert len(lines) == 1 and "is pinned to" in lines[0]
     code, exec_, ask = run(personal, store, folder, handoff=brief, answer=True)
     assert code == 0 and len(ask.calls) == 1 and len(crossings(home)) == 1
+
+
+@pytest.mark.parametrize("pinned", [False, True])
+def test_a_brief_that_is_no_longer_current_is_refused(
+    account, personal, store, folder, brief, home, capsys, pinned
+):
+    """Looked at last, after any question."""
+    if pinned:
+        store.save_account(account)
+        store.pin(folder, account.name)
+    asked = []
+
+    def ask(lines):
+        asked.append(lines)
+        return True
+
+    looked = []
+    brief = replace(brief, is_current=lambda: looked.append(len(asked)))
+    exec_ = Exec()
+    code = start(personal, [], folder, store, exec_=exec_, ask=ask, handoff=brief)
+    assert code == 1 and exec_.calls == [] and crossings(home) == []
+    assert looked == [int(pinned)]
+    err = capsys.readouterr().err
+    assert "try again" in err and err.count("\n") == 1
 
 
 def test_a_brief_is_no_yes_for_the_session(personal, store, folder, brief, session):
