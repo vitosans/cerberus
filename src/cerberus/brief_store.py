@@ -9,19 +9,19 @@ import re
 import secrets
 import stat
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from cerberus.brief import Brief, unmarked
 from cerberus.models import Label, Session
 from cerberus.output import without_controls
 from cerberus.redact import redact
-from cerberus.store import Store, write_private_text
+from cerberus.store import BRIEF_ID, BriefIdTaken, Store, StoreError, write_private_text
 
 PROMPT_BYTES = 100_000  # Linux allows 131,072 for one argument
 KEPT_DAYS = 30
 _SECONDS_PER_DAY = 86_400
-_FILE_NAME = re.compile(r"[0-9a-f]{16}\.md")
+_MOST_TRIES = 5  # to find an ID that is not taken
 
 _INSTRUCTIONS = """\
 You are taking over work from another coding session. The brief below was made by a tool from that session's
@@ -42,6 +42,7 @@ class Stored:
     path: Path  # the brief as a file
     label: Label  # of the session it was made from
     kind: str  # "basic" or "written"
+    text: str  # as it was written, which is what to show and to send
 
 
 def _folder(store: Store) -> Path:
@@ -60,31 +61,55 @@ def _safe(text: str) -> tuple[str, int]:
     return unmarked("".join(cleaned)), hidden
 
 
-def keep(store: Store, brief: Brief, label: Label, source: Session) -> Stored:
-    """Write the brief and record it. Raises StoreError if it cannot.
+def _check_id(brief_id: str) -> None:
+    if not BRIEF_ID.fullmatch(brief_id):
+        raise StoreError(f"{brief_id!r} is not the ID of a brief")
 
-    What is written can differ from the brief's text, as it is made safe again.
-    """
-    brief_id = secrets.token_hex(8)
-    stored = Stored(brief_id, _folder(store) / f"{brief_id}.md", label, brief.kind)
-    # Recorded first, so that there is never a brief whose label is not known.
-    store.record_brief(brief_id, label, brief.kind, source)
-    write_private_text(stored.path, _safe(brief.text)[0])
+
+def _path(store: Store, brief_id: str) -> Path:
+    """Where the brief is written. Raises StoreError if that is not in the
+    state folder."""
+    _check_id(brief_id)
+    folder = _folder(store)
+    if folder.is_symlink():
+        raise StoreError(f"cannot write a brief: {folder} is a link")
+    return folder / f"{brief_id}.md"
+
+
+def keep(
+    store: Store, brief: Brief, label: Label, source: Session
+) -> tuple[Stored, int]:
+    """Write the brief and record it, and tell how many secrets and addresses
+    were still hidden in it. Raises StoreError if it cannot."""
+    safe, hidden = _safe(brief.text)
+    for tries_left in reversed(range(_MOST_TRIES)):
+        brief_id = secrets.token_hex(8)
+        path = _path(store, brief_id)
+        try:
+            # Before it is written, so that no brief is there without its label.
+            store.record_brief(brief_id, label, brief.kind, source)
+            break
+        except BriefIdTaken:
+            if not tries_left:
+                raise
+    write_private_text(path, safe)
     clear_old(store, time.time())
-    return stored
+    return Stored(brief_id, path, label, brief.kind, safe), hidden
 
 
 def replace_text(store: Store, stored: Stored, text: str) -> tuple[Stored, int]:
     """For a brief that the user edited: the same ID and label with new text, and
     how many secrets and addresses were hidden. Raises StoreError."""
+    path = _path(store, stored.id)
     safe, hidden = _safe(text)
-    write_private_text(stored.path, safe)
-    return stored, hidden
+    write_private_text(path, safe)
+    return replace(stored, path=path, text=safe), hidden
 
 
 def prompt(stored: Stored, text: str) -> str:
     """What the next tool is started with: the marker line, the fixed
-    instructions, then the brief."""
+    instructions, then the brief. Raises StoreError if the ID is not one."""
+    _check_id(stored.id)
     marker = f"<!-- cerberus-brief id={stored.id} label={stored.label} -->"
     # Made safe here too: a marker in the text would count for the new session.
     return f"{marker}\n{_INSTRUCTIONS}\n{_safe(text)[0]}"
@@ -92,7 +117,10 @@ def prompt(stored: Stored, text: str) -> str:
 
 def fits(prompt: str) -> bool:
     """Whether it can be given to a tool as one argument."""
-    return len(prompt.encode()) <= PROMPT_BYTES
+    try:
+        return len(prompt.encode()) <= PROMPT_BYTES
+    except UnicodeEncodeError:  # half of a character, which no argument can hold
+        return False
 
 
 def issued(store: Store, brief_id: str) -> Label | None:
@@ -101,7 +129,8 @@ def issued(store: Store, brief_id: str) -> Label | None:
 
 
 def _is_old_brief(entry: os.DirEntry, limit: float) -> bool:
-    if not _FILE_NAME.fullmatch(entry.name):
+    name, extension = os.path.splitext(entry.name)
+    if extension != ".md" or not BRIEF_ID.fullmatch(name):
         return False
     info = entry.stat(follow_symlinks=False)
     return stat.S_ISREG(info.st_mode) and info.st_mtime < limit

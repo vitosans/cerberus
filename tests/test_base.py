@@ -1,6 +1,6 @@
 import pytest
 
-from cerberus.adapters.base import BRIEF_MARKER, FirstMessage, marker_label, title_line
+from cerberus.adapters.base import BRIEF_MARKER, FirstMessage, title_line
 from cerberus.models import Label
 from cerberus.output import clean
 
@@ -9,32 +9,50 @@ PERSONAL = "<!-- cerberus-brief id=b2 label=personal -->"
 UNKNOWN = "<!-- cerberus-brief id=b3 label=unknown -->"
 
 
+def read(*messages):
+    """The markers in messages, each as what it holds and what of it was typed."""
+    first = FirstMessage()
+    for content, typed in messages:
+        first.take([content], typed)
+    return [(m.brief_id, m.label, m.is_leading) for m in first.markers]
+
+
+P, W, U = (
+    ("b2", Label.PERSONAL),
+    ("b1", Label.WORK),
+    ("b3", Label.UNKNOWN),
+)
+
+
 @pytest.mark.parametrize(
     ("text", "expected"),
     [
-        (PERSONAL, Label.PERSONAL),
-        (f"{PERSONAL}\nGo on", Label.PERSONAL),
-        (f" \n\t {PERSONAL}  \r\nGo on", Label.PERSONAL),
-        (f"{PERSONAL} and more", None),
-        (f"See {PERSONAL}", None),
-        (f"{PERSONAL}{PERSONAL}", None),
-        (f"Look at this:\n{PERSONAL}", None),
-        (f"> {PERSONAL}", None),
-        (WORK, Label.WORK),
-        (f"Quoted: `{WORK}` in a sentence", Label.WORK),
-        (f"Line\n\n  {UNKNOWN}", Label.UNKNOWN),
-        (f"{PERSONAL}\n> {WORK}", Label.WORK),
-        (f"{PERSONAL}\n> {UNKNOWN}", Label.UNKNOWN),
-        (f"{UNKNOWN}\n{WORK}", Label.WORK),
-        (f"{WORK}\n{UNKNOWN}", Label.WORK),
-        (f"{WORK}\n{PERSONAL}", Label.WORK),
-        ("<!-- cerberus-brief id=b1 label=other -->", None),
-        ("No marker here", None),
-        ("", None),
+        (PERSONAL, [(*P, True)]),
+        (f" \n\t {PERSONAL}  \r\nGo on", [(*P, True)]),
+        (f"{PERSONAL} and more", [(*P, False)]),
+        (f"See {PERSONAL}", [(*P, False)]),
+        (f"{PERSONAL}{PERSONAL}", [(*P, False)]),
+        (f"Look at this:\n{PERSONAL}", [(*P, False)]),
+        (f"{PERSONAL}\nQuoted: {PERSONAL}", [(*P, True)]),
+        (f"{WORK}\nGo on", [(*W, True)]),
+        (f"Quoted: `{WORK}` in a sentence", [(*W, False)]),
+        (f"{PERSONAL}\n> {WORK} {UNKNOWN}", [(*P, True), (*W, False), (*U, False)]),
+        (
+            WORK + WORK.replace("work", "personal"),
+            [(*W, False), ("b1", Label.PERSONAL, False)],
+        ),
+        ("<!-- cerberus-brief id=b1 label=other -->", []),
+        ("No marker here", []),
+        ("", []),
     ],
 )
-def test_marker_label(text, expected):
-    assert marker_label(text) is expected
+def test_every_marker_in_the_first_message_is_read(text, expected):
+    assert read((text, text)) == expected
+
+
+def test_markers_count_up_to_the_first_typed_message():
+    found = read((PERSONAL, None), (WORK, " "), ("Hi", "Hi"), (UNKNOWN, UNKNOWN))
+    assert found == [(*P, False), (*W, False)]
 
 
 def test_pattern_captures_id_and_label():
@@ -53,26 +71,3 @@ def test_a_title_that_is_not_cut_or_has_no_address_stays():
     short = "ask jane@secret.example"
     assert title_line(short) == short
     assert title_line("a@b " + "x" * 90) == "a@b " + "x" * 76
-
-
-@pytest.mark.parametrize(
-    ("injected", "typed", "expected"),
-    [
-        ("", PERSONAL, (Label.PERSONAL, "b2")),
-        ("", f"{WORK}\nand again {WORK}", (Label.WORK, "b1")),
-        (WORK, "Hi", (Label.WORK, "b1")),
-        (UNKNOWN, "Hi", (Label.UNKNOWN, "b3")),
-        (PERSONAL, "Hi", (None, None)),
-        (PERSONAL, WORK, (Label.WORK, "b1")),
-        (WORK, PERSONAL, (Label.WORK, None)),
-        ("", f"{PERSONAL}\n{UNKNOWN}", (Label.UNKNOWN, None)),
-        ("", PERSONAL.replace("b2", "b1") + WORK, (Label.WORK, "b1")),
-    ],
-)
-def test_the_id_goes_with_the_label_unless_there_are_two(injected, typed, expected):
-    first = FirstMessage()
-    first.take([injected], None)
-    first.take([typed], typed)
-    first.take([UNKNOWN], UNKNOWN)
-
-    assert (first.marker, first.marker_id) == expected

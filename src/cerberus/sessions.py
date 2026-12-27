@@ -6,7 +6,7 @@ import math
 import os
 import time
 from collections.abc import Collection, Iterable, Iterator, Sequence
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -19,12 +19,12 @@ from cerberus.adapters.claude import (
     shares_folder_name,
 )
 from cerberus.ancestry import Ancestry
-from cerberus.models import Account, Label, Session, Tool
+from cerberus.models import Account, BriefMarker, Label, Session, Tool
 from cerberus.past_use import PastUse, labels_in
 from cerberus.policy import content_label
 from cerberus.store import Store, StoreError, write_private
 
-_CACHE_VERSION = 6
+_CACHE_VERSION = 7
 _MOST_LOOKED_AT = 25  # files, by try_newest
 
 
@@ -62,8 +62,10 @@ def _entry_to_json(entry: _Entry) -> dict:
             "updated": session.updated,
             "size": session.size,
             "owners": list(session.owners),
-            "marker": session.marker and session.marker.value,
-            "marker_id": session.marker_id,
+            "markers": [
+                [marker.brief_id, marker.label.value, marker.is_leading]
+                for marker in session.markers
+            ],
             "parents": list(session.parents),
         },
     }
@@ -71,6 +73,15 @@ def _entry_to_json(entry: _Entry) -> dict:
 
 def _are_texts(value: object) -> bool:
     return isinstance(value, list) and all(isinstance(each, str) for each in value)
+
+
+def _are_markers(value: object) -> bool:
+    return isinstance(value, list) and all(
+        isinstance(each, list)
+        and [type(part) for part in each] == [str, str, bool]
+        and each[1] in [label.value for label in Label]
+        for each in value
+    )
 
 
 def _is_int(value: object) -> bool:
@@ -95,7 +106,7 @@ def _valid_session(raw: dict) -> bool:
         and _is_int(raw["size"])
         and _are_texts(raw["owners"])
         and _are_texts(raw["parents"])
-        and isinstance(raw["marker_id"], str | None)
+        and _are_markers(raw["markers"])
     )
 
 
@@ -111,9 +122,11 @@ def _session_from_json(path: str, raw: dict) -> Session:
         updated=raw["updated"],
         size=raw["size"],
         owners=tuple(raw["owners"]),
-        marker=None if raw["marker"] is None else Label(raw["marker"]),
+        markers=tuple(
+            BriefMarker(brief_id, Label(label), is_leading)
+            for brief_id, label, is_leading in raw["markers"]
+        ),
         parents=tuple(raw["parents"]),
-        marker_id=raw["marker_id"],
     )
 
 
@@ -418,31 +431,36 @@ class SessionIndex:
         past = bool(self._uses_for(session.id))
         return (Label.UNKNOWN,) if past and not session.owners else ()
 
-    def _marker_evidence(self, session: Session) -> tuple[Label, ...]:
-        """The label recorded for the brief that the session was started from.
+    def _marker_label(self, marker: BriefMarker) -> Label | None:
+        """What a brief marker says of whose content the session is, if anything.
 
-        Anyone can write a marker, so one that Cerberus did not issue, or of
-        which that cannot be told, never counts as personal.
+        The stronger of what is written and what was recorded for the brief. It
+        is only personal if both are and it leads, as anyone can write or quote
+        a marker.
         """
-        if session.marker is None:
-            return ()
-        recorded = None
-        if session.marker_id is not None:
-            # Doctor reports a record that cannot be read.
-            with suppress(StoreError):
-                recorded = self._store.issued_label(session.marker_id)
-        if recorded is not None:
-            return (recorded,)
-        return (Label.WORK if session.marker is Label.WORK else Label.UNKNOWN,)
+        if marker.label is Label.WORK:
+            return Label.WORK
+        try:
+            recorded = self._store.issued_label(marker.brief_id)
+        except StoreError:  # which doctor reports
+            return Label.UNKNOWN
+        if recorded is Label.WORK:
+            return Label.WORK
+        if Label.UNKNOWN in (marker.label, recorded):
+            return Label.UNKNOWN
+        if not marker.is_leading:
+            return None
+        return Label.PERSONAL if recorded is Label.PERSONAL else Label.UNKNOWN
 
     def _transcript_evidence(self, session: Session) -> tuple[Label, ...]:
-        """What the file itself says: its owners and its marker."""
+        """What the file itself says: its owners and its brief markers."""
         owners = tuple(
             # An empty ID is an owner record that names nobody.
             self._store.identity_label(session.tool, owner) if owner else Label.UNKNOWN
             for owner in session.owners
         )
-        return (*owners, *self._marker_evidence(session))
+        marked = (self._marker_label(marker) for marker in session.markers)
+        return (*owners, *(label for label in marked if label is not None))
 
     def _claude_evidence(self, session: Session) -> tuple[Label, ...]:
         histories = self._history_labels(session.id)

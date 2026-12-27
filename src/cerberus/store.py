@@ -22,7 +22,7 @@ from cerberus.past_use import PastUse
 
 _VERSION = 1
 _NAME = re.compile(r"[a-z0-9][a-z0-9-]*")
-_BRIEF_ID = re.compile("[0-9a-f]{16}")
+BRIEF_ID = re.compile("[0-9a-f]{16}")
 _BRIEF_KINDS = ("basic", "written")
 
 
@@ -32,6 +32,10 @@ class StoreError(Exception):
 
 class HistoryUnreadable(StoreError):
     """A prompt history that has to be kept cannot be read."""
+
+
+class BriefIdTaken(StoreError):
+    """Another brief was issued with this ID."""
 
 
 def check_name(name: str) -> None:
@@ -128,7 +132,7 @@ def _valid_consents(data: dict) -> bool:
 def _is_issued_brief(brief_id: str, raw: object) -> bool:
     """Whether they make an issued brief, both on disk and before saving."""
     return (
-        _BRIEF_ID.fullmatch(brief_id) is not None
+        BRIEF_ID.fullmatch(brief_id) is not None
         and isinstance(raw, dict)
         and raw.get("label") in [label.value for label in Label]
         and raw.get("kind") in _BRIEF_KINDS
@@ -682,7 +686,10 @@ class Store:
     def record_brief(
         self, brief_id: str, label: Label, kind: str, source: Session
     ) -> None:
-        """For good, as the sessions started from it keep its marker."""
+        """For good, as the sessions started from it keep its marker.
+
+        Raises BriefIdTaken if the ID was issued before.
+        """
         entry = {
             "label": str(label),
             "kind": kind,
@@ -694,6 +701,8 @@ class Store:
             raise StoreError(f"invalid brief {brief_id!r}: nothing is saved")
         with self._locked():
             data = self._read_briefs()
+            if brief_id in data["briefs"]:
+                raise BriefIdTaken(f"a brief {brief_id} was already issued")
             briefs = {**data["briefs"], brief_id: entry}
             write_private(self._briefs_file, {**data, "briefs": briefs})
             self._cached_briefs = None

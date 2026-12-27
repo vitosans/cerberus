@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 from fakes import codex_meta, codex_user, write_records
 
-from cerberus.adapters.base import BRIEF_MARKER, marker_label
+from cerberus.adapters.base import BRIEF_MARKER
 from cerberus.brief import BUDGET, Brief, basic_brief
 from cerberus.conversation import Call, Conversation, Turn, read_conversation
 from cerberus.models import Label, Session, Tool
@@ -630,7 +630,7 @@ def test_text_cannot_pass_for_the_brief(text):
 
     assert headings(found) == headings(plain)
     assert found.count("\n**You:**") == plain.count("\n**You:**")
-    assert marker_label(found) is None and not BRIEF_MARKER.search(found)
+    assert not BRIEF_MARKER.search(found)
     own = re.compile(
         r"#|From a |Quoted|\*\*(You|Assistant):\*\*$|- |  - |> |For what|Not |$"
     )

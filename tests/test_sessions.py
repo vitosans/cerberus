@@ -203,50 +203,11 @@ OTHER_ID = "1" * 16
 
 def _issue(store, label):
     source = Session("source", Tool.CLAUDE, Path("/invented"), None, "", 0, 0)
-    return keep(store, Brief("Brief", "basic", 0, False), label, source).id
+    return keep(store, Brief("Brief", "basic", 0, False), label, source)[0].id
 
 
 def _marker(brief_id, label):
     return f"<!-- cerberus-brief id={brief_id} label={label} -->"
-
-
-@pytest.mark.parametrize("written", Label)
-@pytest.mark.parametrize("recorded", Label)
-def test_an_issued_marker_counts_as_what_was_recorded(
-    index, store, accounts, repo, recorded, written
-):
-    text = f"{_marker(_issue(store, recorded), written)}\nGo"
-    _codex(accounts["codex"], repo, owner="acct-p", text=text)
-    session = _only(index, accounts["codex"])
-
-    assert index.evidence(session, accounts["codex"]) == (Label.PERSONAL, recorded)
-    assert index.label(session, accounts["codex"]) is recorded
-
-
-@pytest.mark.parametrize("record", ["none", "without it", "damaged"])
-@pytest.mark.parametrize(
-    ("written", "expected"),
-    [
-        (Label.WORK, Label.WORK),
-        (Label.UNKNOWN, Label.UNKNOWN),
-        (Label.PERSONAL, Label.UNKNOWN),
-    ],
-)
-def test_a_marker_that_was_not_issued_is_never_personal(
-    index, store, accounts, repo, record, written, expected
-):
-    marked = NEVER_ISSUED
-    if record != "none":
-        brief_id = _issue(store, Label.PERSONAL)
-    if record == "damaged":
-        marked = brief_id
-        (store.state_folder / "briefs.json").write_text("{")
-    _claude(
-        accounts["personal"], repo, text=_marker(marked, written), owners=["acct-p"]
-    )
-    session = _only(index, accounts["personal"])
-
-    assert index.label(session, accounts["personal"]) is expected
 
 
 def test_a_forged_personal_marker_keeps_a_work_session_work(
@@ -257,22 +218,6 @@ def test_a_forged_personal_marker_keeps_a_work_session_work(
         _claude(accounts["personal"], repo, text=text, owners=["acct-w"])
         session = _only(index, accounts["personal"])
         assert index.label(session, accounts["personal"]) is Label.WORK
-
-
-@pytest.mark.parametrize(
-    ("written", "expected"),
-    [(Label.WORK, Label.WORK), (Label.UNKNOWN, Label.UNKNOWN)],
-)
-def test_markers_of_two_briefs_do_not_count_as_one_of_them(
-    index, store, accounts, repo, written, expected
-):
-    first, second = (_issue(store, Label.PERSONAL) for _ in range(2))
-    text = f"{_marker(first, 'personal')}\n{_marker(second, written)}"
-    _claude(accounts["personal"], repo, text=text, owners=["acct-p"])
-    session = _only(index, accounts["personal"])
-
-    assert session.marker_id is None
-    assert index.label(session, accounts["personal"]) is expected
 
 
 def test_a_brief_issued_later_counts_without_reading_the_session_again(
@@ -293,7 +238,7 @@ def test_a_brief_issued_later_counts_without_reading_the_session_again(
     assert len(reads) == 1
 
 
-def test_a_cache_from_before_brief_ids_is_read_again(
+def test_a_cache_from_before_all_markers_were_kept_is_read_again(
     store, accounts, repo, home, reads
 ):
     text = _marker(_issue(store, Label.PERSONAL), "personal")
@@ -302,15 +247,16 @@ def test_a_cache_from_before_brief_ids_is_read_again(
     cache = home / CACHE
     data = json.loads(cache.read_text())
     ((entry),) = data["entries"].values()
-    del entry["session"]["marker_id"]
-    cache.write_text(json.dumps({**data, "version": 5}))
+    del entry["session"]["markers"]
+    entry["session"].update(marker="personal", marker_id="b1")
+    cache.write_text(json.dumps({**data, "version": 6}))
 
     index = SessionIndex(store)
     session = _only(index, accounts["personal"])
 
     assert session == expected and len(reads) == 2
     assert index.label(session, accounts["personal"]) is Label.PERSONAL
-    assert json.loads(cache.read_text())["version"] == 6
+    assert json.loads(cache.read_text())["version"] == 7
 
 
 def test_shared_projects_folder_is_not_evidence(index, accounts, repo):
@@ -569,9 +515,22 @@ def _damage(change):
         _damage(lambda data, entry: entry["session"].update(parents=[3])),
         _damage(lambda data, entry: entry.pop("typed")),
         _damage(lambda data, entry: entry.update(typed="yes")),
-        _damage(lambda data, entry: entry["session"].update(marker="other")),
-        _damage(lambda data, entry: entry["session"].pop("marker_id")),
-        _damage(lambda data, entry: entry["session"].update(marker_id=3)),
+        _damage(lambda data, entry: entry["session"].pop("markers")),
+        *(
+            _damage(lambda data, entry, bad=bad: entry["session"].update(markers=bad))
+            for bad in (
+                None,
+                {},
+                "",
+                3,
+                [3],
+                ["b1"],
+                [["b1", "work"]],
+                [["b1", "other", True]],
+                [[3, "work", True]],
+                [["b1", "work", 1]],
+            )
+        ),
         _damage(lambda data, entry: entry["session"].update(tool="other")),
         _damage(lambda data, entry: entry["session"].update(updated="x")),
         _damage(lambda data, entry: entry["session"].update(cwd=3)),

@@ -479,7 +479,8 @@ def handed_over(store, label):
     """The prompt of a session that was started from a brief."""
     source = Session("source", Tool.CODEX, "/invented", None, "", 0, 0)
     brief = Brief("# Handoff brief\n", "basic", 0, False)
-    return prompt(keep(store, brief, label, source), brief.text)
+    stored, _ = keep(store, brief, label, source)
+    return prompt(stored, stored.text)
 
 
 def test_continue_asks_about_a_session_started_from_a_work_brief(
@@ -500,6 +501,33 @@ def test_continue_asks_about_a_session_with_a_forged_personal_marker(
     claude_session(personal, folder, "s1", WORK_ID, title=title)
     assert main(["continue", personal.name]) == 0
     assert len(asked) == 1 and "work → personal" in asked[0]
+
+
+@pytest.mark.parametrize(
+    ("recorded", "text", "question"),
+    [
+        (Label.PERSONAL, "Hi\n{}label=work -->", "work → personal"),
+        (Label.PERSONAL, "Hi\n{}label=unknown -->", "Could not tell"),
+        (Label.PERSONAL, "{}label=work -->\nGo", "work → personal"),
+        (Label.WORK, "Hi\n{}label=personal -->", "work → personal"),
+        (Label.WORK, "Hi\n{}label=personal --> go", "work → personal"),
+        (Label.UNKNOWN, "{}label=work -->\nGo", "work → personal"),
+        (Label.UNKNOWN, "Hi\n{}label=personal -->", "Could not tell"),
+        ("damaged", "Hi\n{}label=personal -->", "Could not tell"),
+        (Label.PERSONAL, "Hi\n{}label=personal -->", None),
+    ],
+)
+def test_continue_asks_by_the_text_and_the_record_together(
+    store, personal, folder, started, asked, recorded, text, question
+):
+    label = Label.PERSONAL if recorded == "damaged" else recorded
+    start = handed_over(store, label).partition("label=")[0]
+    if recorded == "damaged":
+        (store.state_folder / "briefs.json").write_text("{")
+    claude_session(personal, folder, "s1", HOME_ID, title=text.format(start))
+    assert main(["continue", personal.name]) == 0
+    assert len(asked) == (1 if question else 0)
+    assert not question or question in asked[0]
 
 
 def test_continue_does_not_ask_about_a_session_from_a_personal_brief(

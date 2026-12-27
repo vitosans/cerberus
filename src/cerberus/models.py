@@ -28,6 +28,15 @@ class Account:
 
 
 @dataclass(frozen=True)
+class BriefMarker:
+    """A line in a session that says from which brief it was started."""
+
+    brief_id: str
+    label: Label  # as written, which anyone can do
+    is_leading: bool  # alone on the first line of the first typed message
+
+
+@dataclass(frozen=True)
 class Session:
     id: str
     tool: Tool
@@ -37,9 +46,8 @@ class Session:
     updated: float
     size: int
     owners: tuple[str, ...] = ()
-    marker: Label | None = None  # as written in it, which proves nothing
+    markers: tuple[BriefMarker, ...] = ()  # up to and in the first typed message
     parents: tuple[str, ...] = ()  # sessions its content came from. Claude only
-    marker_id: str | None = None  # of the brief, if its markers name just one
 
 
 @dataclass(frozen=True)

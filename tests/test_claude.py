@@ -20,7 +20,7 @@ from cerberus.adapters.claude import (
     running,
     state_file,
 )
-from cerberus.models import Account, Label, Tool
+from cerberus.models import Account, BriefMarker, Label, Tool
 
 DATA = Path(__file__).parent / "data" / "claude"
 STAT = Path("/proc/self/stat")
@@ -207,7 +207,7 @@ def test_reads_owners_title_cwd(adapter, tmp_path):
     assert session.title == "Parser fix"
     assert session.updated == 2000
     assert session.size == path.stat().st_size
-    assert session.marker is None
+    assert session.markers == ()
 
 
 def test_skips_unknown_and_truncated_records(adapter):
@@ -350,7 +350,7 @@ def test_injected_block_does_not_hide_the_prompt(adapter, tmp_path):
 def test_marked_message_is_a_user_message(adapter):
     session = adapter.read_session(DATA / "marked.jsonl")
 
-    assert (session.marker, session.marker_id) == (Label.WORK, "b1")
+    assert session.markers == (BriefMarker("b1", Label.WORK, True),)
     assert session.title == "Continue the refactor of the store"
 
 
@@ -360,13 +360,14 @@ def test_marker_labels(adapter, tmp_path, label):
     path = _write(tmp_path / "s.jsonl", _user(f"  {marker}\nGo on"))
 
     assert BRIEF_MARKER.search(marker)
-    assert adapter.read_session(path).marker is Label(label)
+    expected = (BriefMarker("x-1", Label(label), True),)
+    assert adapter.read_session(path).markers == expected
 
 
 def test_marker_only_in_first_user_message(adapter):
     session = adapter.read_session(DATA / "late_marker.jsonl")
 
-    assert session.marker is None
+    assert session.markers == ()
     assert session.title == "Start here"
 
 
@@ -638,11 +639,12 @@ def test_empty_title_falls_back_to_the_session_id(adapter, tmp_path):
     assert adapter.read_session(path).title == "abc-123"
 
 
-def test_quoted_personal_marker_does_not_label_a_session(adapter, tmp_path):
+def test_a_quoted_personal_marker_is_not_leading(adapter, tmp_path):
     marker = "<!-- cerberus-brief id=b1 label=personal -->"
     path = _write(tmp_path / "s.jsonl", _user(f"Why is this here?\n{marker}"))
 
-    assert adapter.read_session(path).marker is None
+    expected = (BriefMarker("b1", Label.PERSONAL, False),)
+    assert adapter.read_session(path).markers == expected
 
 
 WORK = "<!-- cerberus-brief id=b1 label=work -->"
@@ -653,13 +655,13 @@ UNKNOWN = "<!-- cerberus-brief id=b3 label=unknown -->"
 @pytest.mark.parametrize(
     ("before", "typed", "expected"),
     [
-        (_user(f"<div>\n{WORK}"), PERSONAL, Label.WORK),
-        (_user(f"<div>\n{UNKNOWN}"), PERSONAL, Label.UNKNOWN),
-        (_user(WORK, isMeta=True), PERSONAL, Label.WORK),
-        (_user([{"type": "tool_result", "content": WORK}]), "Hi", Label.WORK),
-        (_user(f"<div>\n{UNKNOWN}"), WORK, Label.WORK),
-        (_user(PERSONAL, isMeta=True), "Hi", None),
-        (_user(f"<div>\n{PERSONAL}"), "Hi", None),
+        (_user(f"<div>\n{WORK}"), PERSONAL, [("b1", False), ("b2", True)]),
+        (_user(WORK, isMeta=True), PERSONAL, [("b1", False), ("b2", True)]),
+        (_user([{"type": "tool_result", "content": WORK}]), "Hi", [("b1", False)]),
+        (_user(f"<div>\n{UNKNOWN}"), WORK, [("b3", False), ("b1", True)]),
+        (_user(PERSONAL, isMeta=True), "Hi", [("b2", False)]),
+        (_user(PERSONAL, isMeta=True), PERSONAL, [("b2", True)]),
+        (_user("<div>"), "Hi", []),
     ],
 )
 def test_markers_before_the_first_typed_message(
@@ -667,4 +669,5 @@ def test_markers_before_the_first_typed_message(
 ):
     path = _write(tmp_path / "s.jsonl", before, _user(f"{typed}\nGo on"))
 
-    assert adapter.read_session(path).marker is expected
+    found = adapter.read_session(path).markers
+    assert [(marker.brief_id, marker.is_leading) for marker in found] == expected

@@ -5,11 +5,12 @@ import os
 import re
 import stat
 import time
+from dataclasses import replace
 
 import pytest
 
 from cerberus import store as store_module
-from cerberus.adapters.base import BRIEF_MARKER, is_typed, marker_label
+from cerberus.adapters.base import BRIEF_MARKER, is_typed
 from cerberus.brief import Brief
 from cerberus.brief_store import (
     KEPT_DAYS,
@@ -37,6 +38,10 @@ def brief(text="# Handoff brief\n", kind="basic"):
     return Brief(text, kind, 0, False)
 
 
+def put(store, text="# Handoff brief\n", label=Label.WORK, kind="basic"):
+    return keep(store, brief(text, kind), label, SOURCE)[0]
+
+
 @pytest.fixture
 def folder(store):
     return store.state_folder / "briefs"
@@ -49,7 +54,7 @@ def record(store):
 
 @pytest.fixture
 def stored(store):
-    return keep(store, brief(), Label.WORK, SOURCE)
+    return put(store)
 
 
 @pytest.fixture
@@ -67,7 +72,7 @@ def mode(path):
 
 
 def test_a_brief_is_kept_as_a_file_with_an_id_of_its_own(store, folder):
-    first, second = (keep(store, brief(), Label.WORK, SOURCE) for _ in range(2))
+    first, second = (put(store) for _ in range(2))
 
     assert first.id != second.id
     assert re.fullmatch("[0-9a-f]{16}", first.id)
@@ -77,7 +82,7 @@ def test_a_brief_is_kept_as_a_file_with_an_id_of_its_own(store, folder):
 
 
 def test_files_are_private_whatever_the_umask(loose_umask, store, folder, record):
-    stored = keep(store, brief(), Label.WORK, SOURCE)
+    stored = put(store)
     replace_text(store, stored, "New")
 
     assert mode(folder) == mode(store.state_folder) == 0o700
@@ -112,17 +117,64 @@ def test_an_edited_brief_keeps_its_id_and_label(store, stored, record):
 
     edited, hidden = replace_text(store, stored, f"Use {SECRET} of {EMAIL}")
 
-    assert edited == stored
+    text = f"Use {HIDDEN} of {ADDRESS}"
+    assert edited == replace(stored, text=text)
     assert hidden == 2
-    assert stored.path.read_text() == f"Use {HIDDEN} of {ADDRESS}"
+    assert stored.path.read_text() == text
     assert record.read_text() == before
+
+
+def test_keep_gives_the_text_as_written_and_what_was_hidden(store):
+    stored, hidden = keep(store, brief(f"{SECRET} {EMAIL}\x07"), Label.WORK, SOURCE)
+
+    assert stored.text == stored.path.read_text() == f"{HIDDEN} {ADDRESS} "
+    assert hidden == 2
+
+
+def test_a_linked_folder_is_not_written_to(store, home, folder, record):
+    stored = put(store)
+    before = record.read_text()
+    outside = home / "outside"
+    folder.rename(outside)
+    outside.chmod(0o755)
+    folder.symlink_to(outside)
+
+    with pytest.raises(StoreError, match="is a link"):
+        put(store)
+    with pytest.raises(StoreError, match="is a link"):
+        replace_text(store, stored, "New")
+
+    assert mode(outside) == 0o755
+    assert [path.read_text() for path in outside.iterdir()] == ["# Handoff brief\n"]
+    assert record.read_text() == before
+
+
+def test_the_path_of_a_brief_comes_from_its_id(store, home, stored):
+    other = home / "other.md"
+    other.write_text("mine")
+
+    edited, _ = replace_text(store, replace(stored, path=other), "New")
+
+    assert edited == replace(stored, text="New")
+    assert other.read_text() == "mine" and stored.path.read_text() == "New"
+
+
+@pytest.mark.parametrize(
+    "brief_id", ["", "../../../x", "A" * 16, "0" * 15, "0" * 17, "0" * 16 + "\n"]
+)
+def test_what_is_no_id_is_refused(store, stored, brief_id):
+    wrong = replace(stored, id=brief_id)
+    with pytest.raises(StoreError, match="brief"):
+        replace_text(store, wrong, "New")
+    with pytest.raises(StoreError, match="brief"):
+        prompt(wrong, "New")
 
 
 # Text
 
 
 def write_by_keep(store, text):
-    return keep(store, brief(text), Label.WORK, SOURCE)
+    return put(store, text)
 
 
 def write_by_replacing(store, text):
@@ -163,7 +215,7 @@ def test_no_marker_in_the_text_works(store, write, label, form, gap):
     stored = write(store, forged)
 
     text = stored.path.read_text()
-    assert not BRIEF_MARKER.search(text) and marker_label(text) is None
+    assert not BRIEF_MARKER.search(text)
     assert issued(store, stored.id) is Label.WORK
 
 
@@ -172,7 +224,7 @@ def test_no_marker_in_the_text_works(store, write, label, form, gap):
 
 def test_the_record_says_where_a_brief_came_from(store, record):
     before = int(time.time() * 1000)
-    stored = keep(store, brief(kind="written"), Label.PERSONAL, SOURCE)
+    stored = put(store, label=Label.PERSONAL, kind="written")
 
     data = json.loads(record.read_text())
     made = data["briefs"][stored.id].pop("made")
@@ -193,7 +245,7 @@ def test_the_record_says_where_a_brief_came_from(store, record):
 def test_issued_gives_the_recorded_label(home, store):
     assert issued(store, "0" * 16) is None
     for label in Label:
-        stored = keep(store, brief(), label, SOURCE)
+        stored = put(store, label=label)
         assert issued(store, stored.id) is label
         assert issued(Store(home), stored.id) is label
     assert issued(store, "0" * 16) is None
@@ -203,6 +255,28 @@ def test_what_would_damage_the_record_is_not_recorded(store, stored, record):
     before = record.read_text()
     with pytest.raises(StoreError, match="brief"):
         keep(store, brief(kind="other"), Label.WORK, SOURCE)
+    assert record.read_text() == before
+
+
+def test_an_id_is_recorded_only_once(store, monkeypatch, folder, record):
+    ids = iter(["a" * 16, "a" * 16, "b" * 16])
+    monkeypatch.setattr("cerberus.brief_store.secrets.token_hex", lambda _: next(ids))
+    first = put(store, "first")
+
+    second = put(store, "second", Label.PERSONAL)
+
+    assert (first.id, second.id) == ("a" * 16, "b" * 16)
+    assert first.path.read_text() == "first"
+    assert issued(store, first.id) is Label.WORK
+
+
+def test_keep_gives_up_on_ids_that_are_all_taken(store, monkeypatch, record):
+    monkeypatch.setattr("cerberus.brief_store.secrets.token_hex", lambda _: "a" * 16)
+    put(store, "first")
+    before = record.read_text()
+
+    with pytest.raises(StoreError, match="already"):
+        put(store, "second", Label.PERSONAL)
     assert record.read_text() == before
 
 
@@ -285,17 +359,17 @@ def test_the_prompt(stored):
 
 
 def test_a_prompt_has_no_other_marker(store):
-    stored = keep(store, brief(), Label.PERSONAL, SOURCE)
+    stored = put(store, label=Label.PERSONAL)
 
     found = prompt(stored, FORGED.format("work"))
 
     assert len(BRIEF_MARKER.findall(found)) == 1
-    assert marker_label(found) is Label.PERSONAL
+    assert found.startswith(f"<!-- cerberus-brief id={stored.id} label=personal -->\n")
 
 
 def test_a_prompt_holds_the_brief_as_it_was_kept(store):
     text = f"> password: {SECRET}\n\tAPI_KEY={SECRET} {EMAIL}\x07\n{FORGED}\n"
-    stored = keep(store, brief(text), Label.WORK, SOURCE)
+    stored = put(store, text)
 
     kept = stored.path.read_text()
 
@@ -310,6 +384,10 @@ def test_what_fits_is_counted_in_bytes():
     assert fits(wide) and not fits(wide + "x")
 
 
+def test_what_cannot_be_an_argument_does_not_fit():
+    assert not fits("a\ud800b")
+
+
 # Clearing
 
 
@@ -319,7 +397,7 @@ def aged(path, days, now):
 
 def test_only_old_briefs_are_cleared(store, folder, record):
     now = time.time()
-    old, new = (keep(store, brief(), Label.WORK, SOURCE) for _ in range(2))
+    old, new = (put(store) for _ in range(2))
     aged(old.path, KEPT_DAYS + 0.01, now)
     aged(new.path, KEPT_DAYS - 0.01, now)
     others = [folder / name for name in ("notes.md", f"{old.id}.txt", f"{'A' * 16}.md")]
@@ -373,6 +451,6 @@ def test_clearing_without_a_folder(store):
 def test_keeping_a_brief_clears_old_ones(store, stored):
     aged(stored.path, KEPT_DAYS + 1, time.time())
 
-    new = keep(store, brief(), Label.WORK, SOURCE)
+    new = put(store)
 
     assert new.path.exists() and not stored.path.exists()

@@ -8,7 +8,7 @@ from fakes import codex_meta, codex_user, fake_tool, not_root, write_records
 
 from cerberus.adapters import adapter_for, base, build_env
 from cerberus.adapters.codex import CodexAdapter
-from cerberus.models import Account, Label, Tool
+from cerberus.models import Account, BriefMarker, Label, Tool
 
 WORK = "<!-- cerberus-brief id=b1 label=work -->"
 PERSONAL = "<!-- cerberus-brief id=b2 label=personal -->"
@@ -102,7 +102,7 @@ def test_reads_a_session(adapter, codex):
     assert session.updated == 2000
     assert session.size == path.stat().st_size
     assert session.owners == ("acct-a",)
-    assert session.marker is None
+    assert session.markers == ()
 
 
 def test_title_is_at_most_80_characters(adapter, codex):
@@ -157,11 +157,11 @@ def test_brief_marker_is_typed_text(adapter, codex, kinds):
     message = codex_user(f"{PERSONAL}\nGo on", kinds=kinds)
     session = adapter.read_session(_session(codex, "s", codex_meta(), message))
 
-    assert (session.marker, session.marker_id) == (Label.PERSONAL, "b2")
+    assert session.markers == (BriefMarker("b2", Label.PERSONAL, True),)
     assert session.title == "Go on"
 
 
-def test_injected_work_marker_beats_a_typed_personal_one(adapter, codex):
+def test_an_injected_marker_is_read_beside_a_typed_one(adapter, codex):
     path = _session(
         codex,
         "s",
@@ -170,20 +170,24 @@ def test_injected_work_marker_beats_a_typed_personal_one(adapter, codex):
         codex_user(PERSONAL, kinds=["user.text"]),
     )
 
-    assert adapter.read_session(path).marker is Label.WORK
+    assert adapter.read_session(path).markers == (
+        BriefMarker("b1", Label.WORK, False),
+        BriefMarker("b2", Label.PERSONAL, True),
+    )
 
 
-def test_injected_personal_marker_does_not_count(adapter, codex):
+def test_an_injected_personal_marker_is_not_leading(adapter, codex):
     message = codex_user(PERSONAL, "Hi", kinds=["other", "user.text"])
     path = _session(codex, "s", codex_meta(), message)
 
-    assert adapter.read_session(path).marker is None
+    expected = (BriefMarker("b2", Label.PERSONAL, False),)
+    assert adapter.read_session(path).markers == expected
 
 
 def test_marker_after_the_first_message_does_not_count(adapter, codex):
     path = _session(codex, "s", codex_meta(), codex_user("Hi"), codex_user(WORK))
 
-    assert adapter.read_session(path).marker is None
+    assert adapter.read_session(path).markers == ()
 
 
 def test_empty_title_falls_back_to_the_session_id(adapter, codex):

@@ -85,8 +85,7 @@ def test_reads_a_session(adapter, account):
     assert session.title == "Parser fix"
     assert session.updated == SECONDS
     assert session.size == path.stat().st_size
-    assert (session.owners, session.marker) == ((), None)
-    assert session.marker_id is None
+    assert (session.owners, session.markers) == ((), ())
 
 
 @pytest.mark.parametrize("title", [None, "", "  ", 5, b"\xff"])
@@ -119,29 +118,28 @@ def test_empty_title_falls_back_to_the_session_id(adapter, account):
     assert adapter.read_session(path).title == "a1"
 
 
-def test_a_marker_gives_the_id_of_its_brief(adapter, account):
-    path = agy_transcript(account.home, "a1", WORK)
-
-    session = adapter.read_session(path)
-
-    assert (session.marker, session.marker_id) == (Label.WORK, "b1")
-
-
 @pytest.mark.parametrize(
     ("contents", "expected"),
     [
-        ([f"<USER_REQUEST>{PERSONAL}\nGo</USER_REQUEST>"], Label.PERSONAL),
-        ([f"<USER_REQUEST>\n{PERSONAL}\n</USER_REQUEST><M>x</M>"], Label.PERSONAL),
-        ([f"<USER_REQUEST>Hi</USER_REQUEST><M>\n{PERSONAL}\n</M>"], None),
-        ([f"<USER_REQUEST>{PERSONAL}\n</USER_REQUEST><M>{WORK}</M>"], Label.WORK),
-        ([f"<USER_REQUEST> </USER_REQUEST><M>{WORK}</M>", PERSONAL], Label.WORK),
-        (["Hi", WORK], None),
+        ([f"<USER_REQUEST>{PERSONAL}\nGo</USER_REQUEST>"], [("b2", True)]),
+        ([f"<USER_REQUEST>\n{PERSONAL}\n</USER_REQUEST><M>x</M>"], [("b2", True)]),
+        ([f"<USER_REQUEST>Hi</USER_REQUEST><M>\n{PERSONAL}\n</M>"], [("b2", False)]),
+        (
+            [f"<USER_REQUEST>{PERSONAL}\n</USER_REQUEST><M>{WORK}</M>"],
+            [("b2", True), ("b1", False)],
+        ),
+        (
+            [f"<USER_REQUEST> </USER_REQUEST><M>{WORK}</M>", PERSONAL],
+            [("b1", False), ("b2", True)],
+        ),
+        (["Hi", WORK], []),
     ],
 )
 def test_markers(adapter, account, contents, expected):
     path = agy_transcript(account.home, "a1", *contents)
 
-    assert adapter.read_session(path).marker is expected
+    found = adapter.read_session(path).markers
+    assert [(marker.brief_id, marker.is_leading) for marker in found] == expected
 
 
 def test_skips_unknown_and_truncated_records(adapter, account):

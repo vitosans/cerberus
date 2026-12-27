@@ -14,49 +14,15 @@ from pathlib import Path
 from typing import Protocol
 
 from cerberus.adapters.query import USAGE_TIMEOUT, UsageError, run_tool
-from cerberus.models import Account, Label, Session, Tool, Usage
+from cerberus.models import Account, BriefMarker, Label, Session, Tool, Usage
 from cerberus.output import HIDDEN
 
 BRIEF_MARKER = re.compile(
     r"<!-- cerberus-brief id=([^\s>]+) label=(work|personal|unknown) -->"
 )
-_STRONGEST_FIRST = (Label.WORK, Label.UNKNOWN, Label.PERSONAL)
 _SIGNED_IN_TIMEOUT = 10
 _TITLE_LENGTH = 80
 _LINES_LOOKED_AT = 200
-
-
-@dataclass(frozen=True)
-class _Marker:
-    label: Label  # as written, which anyone can do
-    brief_id: str
-
-
-def _markers(text: str) -> set[_Marker]:
-    """The brief markers that count in a message, so quoted text cannot lower
-    its label.
-
-    A work or unknown marker counts anywhere. A personal one counts only when it
-    is alone on the first line.
-    """
-    found = {_Marker(Label(m[2]), m[1]) for m in BRIEF_MARKER.finditer(text)}
-    first = text.lstrip().split("\n", 1)[0].rstrip()
-    alone = BRIEF_MARKER.fullmatch(first)
-    return {
-        marker
-        for marker in found
-        if marker.label is not Label.PERSONAL or (alone and alone[1] == marker.brief_id)
-    }
-
-
-def _strongest(markers: Iterable[_Marker]) -> Label | None:
-    found = {marker.label for marker in markers}
-    return next((label for label in _STRONGEST_FIRST if label in found), None)
-
-
-def marker_label(text: str) -> Label | None:
-    """The label that the brief markers in a message give it, work first."""
-    return _strongest(_markers(text))
 
 
 def _strings(value: object) -> Iterator[str]:
@@ -74,41 +40,35 @@ def _strings(value: object) -> Iterator[str]:
 
 @dataclass
 class FirstMessage:
-    """The first thing the person typed, and what brief markers say of a session.
+    """The first thing the person typed, and the brief markers up to there.
 
-    A work or unknown marker counts in anything a user record holds, up to and
-    including the first typed one. A personal marker counts only at the start
-    of what was typed, so injected or quoted text cannot lower the label.
+    Those are in anything that a user record holds. Anyone can write one, so
+    SessionIndex decides what each says.
     """
 
     text: str | None = None
-    _found: set[_Marker] = field(default_factory=set)
+    # By ID and written label, whether it leads.
+    _found: dict[tuple[str, Label], bool] = field(default_factory=dict)
 
     @property
-    def marker(self) -> Label | None:
-        """The label, work first."""
-        return _strongest(self._found)
-
-    @property
-    def marker_id(self) -> str | None:
-        """The ID of the brief. None if there are several, so that the label of
-        one cannot stand for the others."""
-        ids = {marker.brief_id for marker in self._found}
-        return ids.pop() if len(ids) == 1 else None
+    def markers(self) -> tuple[BriefMarker, ...]:
+        return tuple(
+            BriefMarker(brief_id, label, leads)
+            for (brief_id, label), leads in self._found.items()
+        )
 
     def take(self, content: object, typed: str | None) -> None:
         """Add a user record: all it holds, and what of that was typed."""
         if self.text is not None:
             return
         for text in _strings(content):
-            self._found |= {
-                marker
-                for marker in _markers(text)
-                if marker.label is not Label.PERSONAL
-            }
+            for match in BRIEF_MARKER.finditer(text):
+                self._found.setdefault((match[1], Label(match[2])), False)
         if typed and typed.strip():
             self.text = typed
-            self._found |= _markers(typed)
+            first_line = typed.lstrip().split("\n", 1)[0].rstrip()
+            if alone := BRIEF_MARKER.fullmatch(first_line):
+                self._found[alone[1], Label(alone[2])] = True
 
 
 def is_typed(text: object) -> bool:
@@ -243,8 +203,7 @@ class Transcript:
             updated=self.modified,
             size=self.size,
             owners=tuple(self.owners),
-            marker=self.first.marker,
-            marker_id=self.first.marker_id,
+            markers=self.first.markers,
             parents=tuple(name for name in self.parents if name != session_id),
         )
 
