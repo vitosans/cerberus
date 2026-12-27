@@ -93,6 +93,7 @@ def test_the_written_brief_is_shown_and_sent(home, store, hand_off):
     running = hand_off()
     line = brief_line(running, WRITTEN)
     assert line.startswith("Brief    written by claude-work · ")
+    assert "not given" not in line
     assert "Writing the brief with claude-work…" in running.screen.everything
     assert_nothing_sent(home)
     running.type("g")
@@ -109,6 +110,17 @@ def test_the_written_brief_is_shown_and_sent(home, store, hand_off):
     assert crossings(store)[0]["brief"] == used.stem
     assert len(calls(home, "claude")) == 1
     running.assert_restored()
+
+
+def test_sections_that_were_not_given_are_named(home, hand_off):
+    writing_claude(home, "## Done\n```sh\nls\n## Goal\nFix\n## In flight\nx")
+    running = hand_off()
+    assert brief_line(running, WRITTEN).startswith(
+        "Brief    written by claude-work — not given: Decisions and constraints,"
+        " Tried and rejected, Open questions, Next step · "
+    )
+    finish(running)
+    assert "\n## Next step\n(not given)\n" in sent(home, "codex")[-1]
 
 
 def test_what_a_model_forges_is_sent_as_text(home, hand_off):
@@ -285,7 +297,7 @@ def test_b_does_nothing_with_one_brief(hand_off):
         ({"before": "sys.exit(1)"}, "claude-work gave none: claude exited"),
         ({"text": ""}, "claude-work's answer was empty"),
         ({"text": "x" * 24_001}, "claude-work's answer was too long"),
-        ({"text": "## Other\nx"}, "claude-work's answer did not have the sections"),
+        ({"text": "## Goal\nx"}, "claude-work's answer did not have the sections"),
     ],
 )
 def test_a_fallback_says_why_and_goes_on(home, store, hand_off, options, reason):

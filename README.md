@@ -142,7 +142,8 @@ There are two kinds of brief:
 - **Written.** The account you are leaving writes it with its own model, which
   uses a little of its limits. This happens only if the session has the same
   label as that account and the folder is not pinned to one with another label.
-  Codex is not asked to write one for now.
+  Codex is not asked to write one for now. A section that the model left out says
+  `(not given)`, and the review names it.
 
 The basic brief is always made. It is used when there is no written one, `b`
 switches between the two, and `--basic` leaves the model out.

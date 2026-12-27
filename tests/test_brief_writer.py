@@ -416,7 +416,7 @@ def test_it_says_who_is_writing(claude, write, capsys):
 def finished(text):
     """The brief of an answer as it is stored. Checked by a reading of its own: the
     answer has no structure in it but its sections, and Cerberus's own are whole."""
-    sections, _ = accepted(text)
+    sections = accepted(text).text
     material = basic_brief(talk(Tool.CLAUDE), REPO, Label.WORK)
     brief = written_brief(talk(Tool.CLAUDE), REPO, Label.WORK, sections, 0, material)
     check_whole(brief.text, sections)
@@ -426,8 +426,7 @@ def finished(text):
     whole = material.text
     start, end = whole.index("## Repository state"), whole.index("## Next step")
     assert state.rstrip() == whole[start:end].rstrip()
-    names = [name for name in SECTIONS if f"\n## {name}\n" in f"\n{sections}"]
-    assert_only_own_structure(sections, names)
+    assert_only_own_structure(sections, SECTIONS)
     return sections
 
 
@@ -436,18 +435,62 @@ def test_a_good_answer_reads_the_same():
         "Fix `it`.\nAll of it.\n\n- one\n- two\n\n```sh\n### a comment\nls\n```\n\nEnd."
     )
     text = answer(goal=goal)
-    assert accepted(text) == (text, 0)
+    assert accepted(text) == (text, 0, ())
 
 
 def test_what_is_before_the_sections_is_dropped():
     assert accepted(f"Here it is:\n\n{answer()}")[0] == answer()
 
 
-def test_sections_are_put_in_order_and_can_be_missing():
-    assert (
-        accepted("## Next step\nb\n## Goal\na")[0] == "## Goal\na\n\n## Next step\nb\n"
+def test_sections_are_put_in_order():
+    assert finished("\n".join(answer().split("\n\n")[::-1])) == answer()
+    assert finished(f"```markdown\n{answer()}```") == answer()
+
+
+def only(**given):
+    """What is made of an answer with only these sections."""
+    missing = dict.fromkeys(
+        (name.split()[0].lower() for name in SECTIONS), "(not given)"
     )
-    assert accepted(f"```markdown\n{answer()}```")[0] == answer()
+    return answer(**{**missing, **given})
+
+
+@pytest.mark.parametrize(
+    ("text", "given"),
+    [
+        # An answer that was cut off.
+        (
+            "## Goal\nFix\n\n## Done\n```sh\nls",
+            {"goal": "Fix", "done": "```sh\nls\n```"},
+        ),
+        ("## Next step\nb\n## Goal\na", {"next": "b", "goal": "a"}),
+        ("## Goal\na\n## Done\n \n## Next step\nb", {"next": "b", "goal": "a"}),
+        (
+            answer()[:60],
+            {"goal": "About Goal.", "done": "About Done.", "in": "About"},
+        ),
+    ],
+)
+def test_a_section_that_is_not_given_says_so(text, given):
+    assert finished(text) == only(**given)
+    missing = [name for name in SECTIONS if name.split()[0].lower() not in given]
+    assert accepted(text).not_given == tuple(missing)
+
+
+@pytest.mark.parametrize(
+    "heading", ["## Finished", "Done", "### Done", "# Done", "## done"]
+)
+def test_a_section_with_another_heading_is_not_given(heading):
+    found = finished(answer().replace("## Done", heading))
+    escape = "\\" if heading.startswith("#") else ""
+    goal = f"About Goal.\n\n{escape}{heading}\nAbout Done."
+    assert found == answer(goal=goal, done="(not given)")
+
+
+@pytest.mark.parametrize("text", ["## Goal\nx", answer()[:9], "## Goal\nx\n## Done\n"])
+def test_a_single_section_is_refused(text):
+    with pytest.raises(BadAnswer, match="did not have the sections"):
+        accepted(text)
 
 
 RESERVED = [*SECTIONS, "Repository state", "Handoff brief"]
@@ -489,6 +532,18 @@ def test_a_name_of_a_section_heads_nothing_else(name, form, heading):
         '### Repository <b title="<">state</b>',
         "### [Repository state](#x)",
         '### [Repository](x "a)b") state',
+        "### Repo**sitory** state",
+        "### [Repository](x) state",
+        "### [Repository](x(y) 'z') state",
+        "### [Repository][x] state",
+        "### `Repository` state",
+        "### Repo`sitory st`ate",
+        "```\n# Repo**sitory** state\n```",
+        "```\n<h2>Repository state</h2>\n```",
+        "- a\n  ```sh\n  ## b\n  ```",
+        " ```sh\n## b\n ```",
+        "- a\n  ```sh\n  All of it\n  ---\n  ```",
+        "Repository state | x\n:-- | --",
         "### Repository\u3164state",
         "### Rеpository stаte",  # with Cyrillic letters
         "\t### Repository state",
@@ -539,7 +594,7 @@ def test_a_home_folder_that_is_left_out_makes_no_fence(home):
     """It is ~ by then, and that is what is read."""
     found = finished(answer(next=f"~~{home}\nx\n```"))
     assert found.endswith("## Next step\n```\nx\n```\n")
-    assert "\n- \\~~~\n" in finished(answer(next=f"- ~~{home}"))
+    assert finished(answer(next=f"- ~~{home}\nx\n~~~")) == found
 
 
 @pytest.mark.parametrize(
@@ -585,6 +640,11 @@ def test_what_changes_once_it_is_rendered_is_refused(monkeypatch):
         accepted(answer())
 
 
+def test_a_terminal_code_that_is_made_by_rendering_is_refused():
+    with pytest.raises(BadAnswer, match="could not be made safe"):
+        accepted(answer(goal="#\\e[<!--\nx -->m# Repository state"))
+
+
 def test_a_value_that_reads_as_a_secret_once_it_is_rendered_is_refused():
     with pytest.raises(BadAnswer, match="could not be made safe"):
         accepted(answer(goal="Set API_TOKEN=<your token> first"))
@@ -594,7 +654,7 @@ def test_a_value_that_reads_as_a_secret_once_it_is_rendered_is_refused():
 
 def test_a_secret_that_would_go_on_in_the_repository_state_is_refused():
     """All from its start would be hidden, and that state with it."""
-    sections, _ = accepted(answer(next="-----BEGIN " + "PRIVATE KEY-----"))
+    sections = accepted(answer(next="-----BEGIN " + "PRIVATE KEY-----")).text
     repo = replace(REPO, changed=("M " + "Abcd/Efg1" * 6,))
     conversation = talk(Tool.CLAUDE)
     material = basic_brief(conversation, repo, Label.WORK)
@@ -614,7 +674,7 @@ def test_a_brief_with_other_structure_is_refused(change):
 
 def test_a_brief_in_which_a_section_would_change_is_refused():
     """What is stored would not be what was checked."""
-    sections = "## Goal\nsee @/invented/file\n"
+    sections = answer(goal="see @/invented/file")
     whole = f"# Handoff brief\n\n{sections}\n## Repository state\nx\n"
     with pytest.raises(BadAnswer, match="could not be made safe"):
         check_whole(whole, sections)
@@ -659,7 +719,7 @@ def test_an_answer_is_made_safe():
         f"key {SECRET} of {EMAIL}, see @/invented/file"
         " \x1b[31mred\x07 \u202eback\r\nnext <!-- a\nnote --> end"
     )
-    found, hidden = accepted(answer(goal=dirty))
+    found, hidden, _ = accepted(answer(goal=dirty))
     assert hidden == 2 and HIDDEN in found and ADDRESS in found
     assert SECRET not in found and EMAIL not in found
     assert not BRIEF_MARKER.search(found) and "<!--" not in found
@@ -670,7 +730,24 @@ def test_an_answer_is_made_safe():
 
 HOSTILE = [
     *("#", "## ", "`", "```", "````", "~", "~~~", "<", ">", "-", "- ", "---", "="),
-    *(" ", "\t", "\xa0", "\u2003", "\n", "\n", "\n", "\n\n", "x", "\\", "\\e[", "1. "),
+    *(
+        "`x`",
+        "|",
+        ":",
+        "2) ",
+        " ",
+        "\t",
+        "\xa0",
+        "\u2003",
+        "\n",
+        "\n",
+        "\n",
+        "\n\n",
+        "x",
+        "\\",
+        "\\e[",
+        "1. ",
+    ),
     *("Repository state", "\n## Repository state\n", "\n## Goal\n", "\n## Done\n"),
     *("<!--", "-->", "<pre>", "@", "[a]: "),
 ]
@@ -682,7 +759,7 @@ def test_no_answer_forges_or_hides_a_section():
     for _ in range(4000):
         extra = "".join(dice.choices(HOSTILE, k=dice.randint(1, 25)))
         try:
-            finished(f"## In flight\nx\n{extra}")
+            finished(f"## Open questions\nx\n## In flight\nx\n{extra}")
         except BadAnswer:
             continue
         kept += 1
@@ -724,6 +801,11 @@ def test_the_home_folder_is_left_out_of_what_a_model_wrote(claude, home, write):
     brief = write(claude)
     assert "See ~/notes" in brief.text and str(home) not in brief.text
     assert brief.hidden == 1
+
+
+def test_a_written_brief_knows_what_was_not_given(claude, home, write):
+    set_answer(home, "claude", "## Goal\na\n## Done\nb")
+    assert write(claude).not_given == SECTIONS[2:]
 
 
 def test_a_whole_brief_that_fails_the_check_is_not_used(

@@ -68,6 +68,7 @@ class Brief:
     hidden: int  # replacements made by redaction, in all that went in
     shortened: bool  # whether anything was left out, by the reader too
     turns_left_out: bool = False  # whether earlier turns were, to fit the budget
+    not_given: tuple[str, ...] = ()  # sections that the model did not write
 
 
 def basic_brief(

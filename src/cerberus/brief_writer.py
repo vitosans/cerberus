@@ -9,7 +9,9 @@ import os
 import re
 import tempfile
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
+from typing import NamedTuple
 
 from cerberus.adapters import adapter_for, build_env
 from cerberus.adapters.base import ANSWER_FILE, EMPTY_FOLDER, parse_record
@@ -35,6 +37,7 @@ _LEAST_LEFT = 10  # percent
 _MATERIAL_BUDGET = 96_000  # characters
 _MOST_OUTPUT = 1_000_000  # bytes
 _MOST_ANSWER = 24_000  # characters
+_LEAST_SECTIONS = 2
 
 SECTIONS = (
     "Goal",
@@ -58,6 +61,7 @@ material below is about. Write exactly these sections in this order, each under 
 - Do not include secrets, tokens or passwords.
 - Be specific and short.
 - In a section write plain text, items that start with "- ", and code between lines of ```.
+- If there is nothing to say in a section, write "None" in it.
 - Use no other headings, no HTML and no lists within lists.
 - Write nothing before the first heading or after the last section.
 
@@ -67,7 +71,12 @@ The material:
 # Also as made_safe leaves it.
 _BRIEF_MARKER = re.compile(r"<!-+\s*cerberus-brief")
 _OTHER_SECTIONS = "did not have the sections asked for"
-_HEADINGS = ("# Handoff brief", "## Repository state")  # around those of the answer
+_HEADINGS = [
+    "# Handoff brief",
+    *(f"## {name}" for name in SECTIONS),
+    "## Repository state",
+]
+_NOT_GIVEN = "(not given)"
 _NOT_SAFE = "could not be made safe"
 _MODEL_WEEK = re.compile(r"week \((.+)\)")  # as Claude names a limit of its own
 
@@ -78,6 +87,14 @@ class NotWritten(Exception):
 
 class BadAnswer(Exception):
     """What was wrong with an answer, to be read after "the answer"."""
+
+
+class Accepted(NamedTuple):
+    """What is taken from an answer."""
+
+    text: str  # all sections, as Cerberus writes them
+    hidden: int  # how many secrets and addresses were replaced
+    not_given: tuple[str, ...]  # sections that say so, as the answer had none
 
 
 # Whether there is enough left
@@ -161,19 +178,22 @@ def _made_safe(text: str) -> tuple[str, int]:
 
 
 def _bodies(text: str) -> dict[str, str]:
-    """What stands in each section, as Cerberus writes it. Raises BadAnswer."""
+    """What stands in each section that is given, as Cerberus writes it. Raises
+    BadAnswer."""
     found = read_sections(text, SECTIONS)
     bodies = {name: render_body(lines) for name, lines in found}
     if not found or len(bodies) < len(found):  # one is there twice
         raise BadAnswer(_OTHER_SECTIONS)
     if not any(bodies.values()):
         raise BadAnswer("was empty")
-    return bodies
+    given = {name: body for name, body in bodies.items() if body}
+    if len(given) < _LEAST_SECTIONS:
+        raise BadAnswer(_OTHER_SECTIONS)
+    return given
 
 
-def accepted(answer: str) -> tuple[str, int]:
-    """The sections that were asked for, as Cerberus writes them, and how many
-    secrets and addresses were hidden. Raises BadAnswer."""
+def accepted(answer: str) -> Accepted:
+    """The sections that were asked for. Raises BadAnswer."""
     if len(answer) > _MOST_ANSWER:
         raise BadAnswer("was too long")
     text, hidden = _made_safe(answer)
@@ -184,11 +204,12 @@ def accepted(answer: str) -> tuple[str, int]:
     # Before it is rendered, as nothing may change it after that.
     bodies = _bodies(without_names(text))
     text = "\n".join(
-        render_section(name, bodies[name]) for name in SECTIONS if name in bodies
+        render_section(name, bodies.get(name, _NOT_GIVEN)) for name in SECTIONS
     )
     if _made_safe(text)[0] != text:
         raise BadAnswer(_NOT_SAFE)
-    return text, hidden
+    not_given = tuple(name for name in SECTIONS if name not in bodies)
+    return Accepted(text, hidden, not_given)
 
 
 def check_whole(brief: str, sections: str) -> None:
@@ -199,10 +220,7 @@ def check_whole(brief: str, sections: str) -> None:
     would be hidden.
     """
     stored, _ = _made_safe(brief)
-    first, last = _HEADINGS
-    names = (name for name in SECTIONS if f"\n## {name}\n" in f"\n{sections}")
-    own = [first, *(f"## {name}" for name in names), last]
-    if f"\n{sections}\n" not in stored or headings(stored) != own:
+    if f"\n{sections}\n" not in stored or headings(stored) != _HEADINGS:
         raise BadAnswer(_NOT_SAFE)
 
 
@@ -253,10 +271,10 @@ def write_brief(
     try:
         material = basic_brief(conversation, repo, label, _MATERIAL_BUDGET)
         answer = _answer_of(source, args, material, store, is_current)
-        sections, hidden = accepted(answer)
+        sections, hidden, not_given = accepted(answer)
         brief = written_brief(conversation, repo, label, sections, hidden, material)
         check_whole(brief.text, sections)
-        return brief
+        return replace(brief, not_given=not_given)
     except BadAnswer as error:
         raise NotWritten(f"{source.name}'s answer {error}") from error
     except KeyboardInterrupt:

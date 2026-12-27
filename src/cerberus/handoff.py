@@ -224,6 +224,11 @@ def _stored(brief: Brief, found: Found, store: Store, origin: str) -> Draft:
     return Draft(stored, hidden, brief.shortened, brief.turns_left_out, origin)
 
 
+def _written_by(source: Account, brief: Brief) -> str:
+    missing = f" — not given: {', '.join(brief.not_given)}" if brief.not_given else ""
+    return f"written by {source.name}{missing}"
+
+
 def _why_not_shown(route: Route, found: Found, store: Store, cwd: Path) -> str | None:
     """Why the source's own model may not see the session or the folder, if so."""
     source, content = route.source, found.content
@@ -280,7 +285,7 @@ def make_drafts(
         )
         if not _fits_as_prompt(written, content):
             raise NotWritten("the written one is too long to start a tool with")
-        return _stored(written, found, store, f"written by {source.name}"), basic
+        return _stored(written, found, store, _written_by(source, written)), basic
     except NotWritten as error:
         reason = str(error)
     except StoreError:
