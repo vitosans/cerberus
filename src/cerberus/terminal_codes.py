@@ -31,10 +31,7 @@ def without_codes_up_to(text: str, end: int) -> tuple[str, int]:
     if not INVISIBLE.search(text):
         return text, end
     before, behind = (_NO_WIDTH.sub("", part) for part in (text[:end], text[end:]))
-    # What an escape character stood between can be a code without it, but by then
-    # none is left.
-    for _ in range(2):
-        before, behind = _scanned(before, behind)
+    before, behind = _scanned(before, behind)
     return before + behind, len(before)
 
 
@@ -101,7 +98,8 @@ def _scanned(before: str, behind: str) -> tuple[str, str]:
     """Both parts of a text, without codes. One across them is out of both.
 
     Read from the end, so that what follows a character has no code any more: only
-    one that starts with that character can be there.
+    one that starts with that character can be there. So once is enough, also for
+    what an escape character stood between: that is left out as it is read.
     """
     after = _After()
     _read(behind, after)
