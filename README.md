@@ -122,8 +122,8 @@ selected for you.
 A handoff needs a terminal. Both accounts must have a label, and the one you leave
 must be signed in with the login that Cerberus recorded. Without `--from`, the
 session is one of the account that is pinned or the default here. If the other
-account shares that session, Cerberus first offers to resume it there as it is,
-without a brief.
+account has that very session too, Cerberus first prints the command that shows it
+there, `cerberus sessions NAME`, and asks if it should make a brief anyway.
 
 Cerberus writes a brief of the session and of the state of the repository, and
 shows you what it is about to do:
