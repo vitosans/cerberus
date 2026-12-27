@@ -12,7 +12,7 @@ import shutil
 import sqlite3
 import tempfile
 import time
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Sequence
 from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -303,7 +303,7 @@ class AgyAdapter:
     def resume_args(self, session_id: str) -> tuple[str, ...]:
         return ("--conversation", check_session_id(session_id))
 
-    def prompt_args(self, prompt: str) -> tuple[str, ...]:
+    def prompt_args(self, prompt: str, before: Sequence[str]) -> tuple[str, ...]:
         raise NotImplementedError("agy cannot be started with a prompt yet")
 
     def conversations(

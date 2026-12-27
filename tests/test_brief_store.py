@@ -200,6 +200,33 @@ def test_text_is_cleaned_before_it_is_written(store, write, text, expected):
 
 
 @pytest.mark.parametrize("write", [write_by_keep, write_by_replacing])
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("@~/file", "@ ~/file"),
+        ("see @./file\n@/abs", "see @ ./file\n@ /abs"),
+        ('> @"file with spaces"', '> @ "file with spaces"'),
+        ("\x07@file \u200b@file", " @ file @ file"),
+        ("`@file` (@file) '@file'", "`@ file` (@ file) '@ file'"),
+        ("@@file", "@ @ file"),
+        (f"{EMAIL} @a", f"{ADDRESS} @ a"),
+    ],
+)
+def test_no_word_names_a_file_to_attach(store, write, text, expected):
+    stored = write(store, text)
+
+    assert stored.text == expected
+    assert prompt(stored, stored.text).endswith(f"\n{expected}")
+
+
+@pytest.mark.parametrize(
+    "text", ["[address] a@b", "HEAD@{1} icon@2x.png", "a @ b", "@@ -1,3 +1,3 @@", "x@"]
+)
+def test_an_at_sign_that_attaches_nothing_stays(store, text):
+    assert write_by_keep(store, text).text == text
+
+
+@pytest.mark.parametrize("write", [write_by_keep, write_by_replacing])
 @pytest.mark.parametrize("char", ["\x1b[31m", "\u202e", "\u2066", "\u200b"])
 def test_characters_that_mislead_are_not_written(store, write, char):
     assert char not in write(store, f"a{char}b").path.read_text()

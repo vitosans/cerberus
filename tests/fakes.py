@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 
+from cerberus.adapters.base import after_options
 from cerberus.models import Tool
 
 not_root = pytest.mark.skipif(os.geteuid() == 0, reason="root ignores permissions")
@@ -91,8 +92,8 @@ class FakeAdapter:
     def resume_args(self, session_id):
         return ("--resume", session_id)
 
-    def prompt_args(self, prompt):
-        return (prompt,)
+    def prompt_args(self, prompt, before):
+        return after_options(prompt, before)
 
 
 def fail_open_once(monkeypatch, path: Path) -> None:

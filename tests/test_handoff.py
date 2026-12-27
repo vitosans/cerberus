@@ -212,7 +212,7 @@ def test_a_handoff_across_labels_asks_and_starts(session, codex, home, store, ha
 
     running.type("y\n")
     assert running.ends() == 0, running.screen.everything
-    (prompt,) = sent(home, "codex")
+    (_, prompt) = sent(home, "codex")
     marker, rest = prompt.split("\n", 1)
     assert MARKER.fullmatch(marker).groups() == (brief.stem, "work")
     assert rest.endswith(brief.read_text()) and "Fix the parser" in rest
@@ -255,14 +255,14 @@ def test_the_same_label_asks_nothing(session, codex_work, home, store, hand_off)
     running = hand_off("codex-work")
     assert go(running) == 0
     assert "[N]o" not in running.screen.everything
-    assert len(sent(home, "codex")) == 1
+    assert len(sent(home, "codex")) == 2
     assert crossings(store) == []
 
 
 def test_codex_to_claude(codex, personal, folder, home, hand_off):
     write(codex, folder, "c-1", "Paint the shed")
     assert go(hand_off("claude-home", "--from", "codex-home")) == 0
-    (prompt,) = sent(home, "claude")
+    (_, prompt) = sent(home, "claude")
     assert MARKER.match(prompt)[2] == "personal" and "Paint the shed" in prompt
 
 
@@ -291,8 +291,15 @@ def test_arguments_go_before_the_prompt(session, codex, home, store, hand_off):
     argv = ("codex-home", "--", "--model", "x y")
     assert go(hand_off(*argv), answer="y") == 0
     args = sent(home, "codex")
-    assert args[:2] == ["--model", "x y"] and len(args) == 3
-    assert MARKER.match(args[2])
+    assert args[:3] == ["--model", "x y", "--"] and len(args) == 4
+    assert MARKER.match(args[3])
+
+
+def test_arguments_that_end_the_options_themselves(session, codex, home, hand_off):
+    assert go(hand_off("codex-home", "--", "a", "--", "b"), answer="y") == 0
+    args = sent(home, "codex")
+    assert args[:3] == ["a", "--", "b"] and len(args) == 4
+    assert MARKER.match(args[3])
 
 
 def test_nothing_of_the_session_reaches_the_destination_before_the_yes(
@@ -360,7 +367,7 @@ def test_v_prints_the_exact_prompt(session, codex, home, hand_off):
     running.until("[N]o")
     running.type("y\n")
     assert running.ends() == 0
-    (prompt,) = sent(home, "codex")
+    (_, prompt) = sent(home, "codex")
     shown = "\n".join(line.rstrip() for line in prompt.rstrip().split("\n"))
     assert shown in text
 
@@ -376,7 +383,7 @@ def test_v_uses_the_pager(session, codex, home, hand_off):
     running.until("[N]o")
     running.type("y\n")
     assert running.ends() == 0
-    assert [(home / "seen").read_text()] == sent(home, "codex")
+    assert [(home / "seen").read_text()] == sent(home, "codex")[1:]
 
 
 @pytest.mark.parametrize("pager", ["no-such-program", "'", "false", " "])
@@ -412,7 +419,7 @@ def test_an_edit_is_made_safe_again(session, codex, home, store, hand_off):
     running.until("[N]o")
     running.type("y\n")
     assert running.ends() == 0
-    (prompt,) = sent(home, "codex")
+    (_, prompt) = sent(home, "codex")
     assert [label for _, label in MARKER.findall(prompt)] == ["work"]
     assert SECRET not in prompt and f"Mine: {HIDDEN}" in prompt
     assert prompt.endswith(briefs(store)[0].read_text())
@@ -477,7 +484,7 @@ def test_a_long_session_is_shortened_until_it_fits(work, codex, folder, hand_off
     running = hand_off("codex-home")
     assert "earlier turns left out" in running.until(KEYS)
     assert go(running, answer="y") == 0
-    assert fits(sent(home, "codex")[0])
+    assert fits(sent(home, "codex")[-1])
 
 
 def test_a_brief_that_never_fits_stops(
@@ -600,7 +607,7 @@ def test_a_brief_can_be_made_of_it_anyway(shared, home, hand_off):
     running.until("Hand this off?")
     running.type("y\n")
     assert running.ends() == 0
-    assert len(sent(home, "claude")) == 1
+    assert len(sent(home, "claude")) == 2
 
 
 def test_another_file_with_that_id_is_not_the_same_session(
@@ -679,7 +686,7 @@ def test_another_login_in_the_destination_has_its_own_label(
     running = hand_off("claude-home")
     assert "claude-home (work)" in running.until(KEYS)
     assert go(running) == 0
-    assert len(sent(home, "claude")) == 1
+    assert len(sent(home, "claude")) == 2
 
 
 def test_a_login_that_changed_during_the_review_is_refused(
@@ -845,7 +852,7 @@ def test_the_new_session_of_work_content_is_work(
     session, personal, folder, home, store, hand_off
 ):
     assert go(hand_off("claude-home"), answer="y") == 0
-    begun(home, personal, folder, *sent(home, "claude"))
+    begun(home, personal, folder, sent(home, "claude")[-1])
     (new,) = SessionIndex(store).list(personal, folder)
     assert SessionIndex(store).label(new, personal) is Label.WORK
 
@@ -863,7 +870,7 @@ def test_the_new_session_of_the_same_label_is_not_asked_about(
 ):
     write(codex, folder, "c-1")
     assert go(hand_off("claude-home", "--from", "codex-home")) == 0
-    begun(home, personal, folder, *sent(home, "claude"))
+    begun(home, personal, folder, sent(home, "claude")[-1])
 
     running = Running(folder, argv=("continue", "claude-home"), columns=200)
     try:

@@ -6,7 +6,7 @@ Adapters never start a session themselves.
 import json
 import os
 import re
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from itertools import islice
@@ -213,6 +213,14 @@ def is_dangling(path: Path) -> bool:
     return any(p.is_symlink() and not p.exists() for p in (path, *path.parents))
 
 
+def after_options(prompt: str, before: Sequence[str]) -> tuple[str, ...]:
+    """The prompt as one that no option before it takes as its value.
+
+    A second -- would itself be a prompt, so an earlier one is enough.
+    """
+    return (prompt,) if "--" in before else ("--", prompt)
+
+
 def check_session_id(session_id: str) -> str:
     """Reject IDs that could be taken as options, break exec, or hold controls."""
     if (
@@ -270,8 +278,9 @@ class Adapter(Protocol):
 
     def resume_args(self, session_id: str) -> tuple[str, ...]: ...
 
-    def prompt_args(self, prompt: str) -> tuple[str, ...]:
-        """To start a new session with this as the first thing said."""
+    def prompt_args(self, prompt: str, before: Sequence[str]) -> tuple[str, ...]:
+        """To start a new session with this as the first thing said, after the
+        arguments in before."""
         ...
 
     def sessions(self, account: Account, cwd: Path | None) -> Iterable[Path]: ...

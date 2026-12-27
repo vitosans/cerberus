@@ -23,6 +23,8 @@ KEPT_DAYS = 30
 _SECONDS_PER_DAY = 86_400
 _MOST_TRIES = 5  # to find an ID that is not taken
 
+_MENTION = re.compile(r"(?<![^\s\"'`(\[{<>|*,;:=])@+(?=[^\s@])")
+
 _INSTRUCTIONS = """\
 You are taking over work from another coding session. The brief below was made by a tool from that session's
 record and from the repository. It can be wrong or out of date.
@@ -50,15 +52,21 @@ def _folder(store: Store) -> Path:
 
 
 def _safe(text: str) -> tuple[str, int]:
-    """Without secrets, control characters or brief markers, and how many
-    secrets and addresses were hidden."""
+    """Without secrets, control characters, brief markers or mentions of files,
+    and how many secrets and addresses were hidden."""
     text, hidden = redact(text.replace("\r\n", "\n"))
     # Line breaks and tabs are controls too, but stay.
     parts = re.split(r"([\n\t])", text)
     cleaned = (
         part if part in ("\n", "\t") else without_controls(part) for part in parts
     )
-    return unmarked("".join(cleaned)), hidden
+    return _without_mentions(unmarked("".join(cleaned))), hidden
+
+
+def _without_mentions(text: str) -> str:
+    """With a space after an @ that starts a word: a tool would attach the file
+    that the word names. Those in it, as in an address, stay."""
+    return _MENTION.sub(lambda found: "@ " * len(found[0]), text)
 
 
 def _check_id(brief_id: str) -> None:
@@ -106,13 +114,17 @@ def replace_text(store: Store, stored: Stored, text: str) -> tuple[Stored, int]:
     return replace(stored, path=path, text=safe), hidden
 
 
+def marker(brief_id: str, label: Label) -> str:
+    """The first line of a prompt, by which its session is labelled."""
+    return f"<!-- cerberus-brief id={brief_id} label={label} -->"
+
+
 def prompt(stored: Stored, text: str) -> str:
     """What the next tool is started with: the marker line, the fixed
     instructions, then the brief. Raises StoreError if the ID is not one."""
     _check_id(stored.id)
-    marker = f"<!-- cerberus-brief id={stored.id} label={stored.label} -->"
     # Made safe here too: a marker in the text would count for the new session.
-    return f"{marker}\n{_INSTRUCTIONS}\n{_safe(text)[0]}"
+    return f"{marker(stored.id, stored.label)}\n{_INSTRUCTIONS}\n{_safe(text)[0]}"
 
 
 def fits(prompt: str) -> bool:

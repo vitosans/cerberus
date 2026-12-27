@@ -74,13 +74,20 @@ def test_a_title_that_is_not_cut_or_has_no_address_stays():
     assert title_line("a@b " + "x" * 90) == "a@b " + "x" * 76
 
 
-def test_the_first_prompt_is_one_argument_of_claude_and_codex():
-    for tool in (Tool.CLAUDE, Tool.CODEX):
-        assert adapter_for(tool).prompt_args("<!-- a -->\nb  c") == (
-            "<!-- a -->\nb  c",
-        )
+@pytest.mark.parametrize("tool", [Tool.CLAUDE, Tool.CODEX])
+def test_the_first_prompt_is_one_argument_and_no_option(tool):
+    prompt = "<!-- a -->\nb  c"
+    for before in ((), ("--model", "x")):
+        assert adapter_for(tool).prompt_args(prompt, before) == ("--", prompt)
+
+
+@pytest.mark.parametrize("tool", [Tool.CLAUDE, Tool.CODEX])
+def test_options_are_ended_only_once(tool):
+    """A second -- would itself be a prompt."""
+    args = adapter_for(tool).prompt_args("hello", ("a", "--", "b"))
+    assert args == ("hello",)
 
 
 def test_agy_takes_no_first_prompt_yet():
     with pytest.raises(NotImplementedError):
-        adapter_for(Tool.AGY).prompt_args("hello")
+        adapter_for(Tool.AGY).prompt_args("hello", ())

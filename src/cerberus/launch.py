@@ -11,6 +11,7 @@ from pathlib import Path
 from types import MappingProxyType
 
 from cerberus.adapters import adapter_for, build_env
+from cerberus.brief_store import marker
 from cerberus.confirm import confirm
 from cerberus.models import Account, Label, Session, Tool
 from cerberus.policy import (
@@ -286,6 +287,12 @@ def _approved(
     return True
 
 
+def _is_marked(handoff: Handoff) -> bool:
+    """Whether the new session will count as one of the brief's label."""
+    first, line_break, _ = handoff.prompt.partition("\n")
+    return bool(line_break) and first == marker(handoff.brief_id, handoff.content)
+
+
 def _report(message: str) -> None:
     print(_one_line(message), file=sys.stderr, flush=True)
 
@@ -354,13 +361,17 @@ def start(
         )
     adapter = adapter_for(account.tool)
     resumed = adapter.resume_args(resume.id) if resume else ()
-    prompted = adapter.prompt_args(handoff.prompt) if handoff else ()
+    before = (*account.extra_args, *args)
+    prompted = adapter.prompt_args(handoff.prompt, before) if handoff else ()
     command = build(account, (*resumed, *args, *prompted), os.environ)
     try:
         program = find_program(adapter.binary, command.env)
     except ToolMissing as error:
         _report(str(error))
         return _MISSING
+    if handoff and not _is_marked(handoff):
+        _report("Refused: the brief does not start with its own marker.")
+        return _REFUSED
     content = handoff.content if handoff else content
     if not _approved(
         account, cwd, store, resume, content, handoff, ask, seen, declined

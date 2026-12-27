@@ -7,12 +7,13 @@ folder are looked at, never a login file, and nothing is written.
 import os
 import re
 import time
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 
 from cerberus.adapters.base import (
     Part,
     Transcript,
+    after_options,
     build_env,
     check_session_id,
     folder_entries,
@@ -530,8 +531,8 @@ class ClaudeAdapter:
     def resume_args(self, session_id: str) -> tuple[str, ...]:
         return ("--resume", check_session_id(session_id))
 
-    def prompt_args(self, prompt: str) -> tuple[str, ...]:
-        return (prompt,)
+    def prompt_args(self, prompt: str, before: Sequence[str]) -> tuple[str, ...]:
+        return after_options(prompt, before)
 
     def sessions(self, account: Account, cwd: Path | None) -> Iterable[Path]:
         """Raises OSError if a folder is there but cannot be listed."""

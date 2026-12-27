@@ -587,11 +587,14 @@ def test_a_slow_check_is_announced_once_on_a_terminal(
 # Started from a brief
 
 
+PROMPT = "<!-- cerberus-brief id=0123456789abcdef label=work -->\nthe prompt"
+
+
 @pytest.fixture
 def brief(account, personal):
     """Of work content, for the personal account, with the question answered."""
     return Handoff(
-        "the prompt", "0123456789abcdef", Label.WORK, account, personal, agreed=True
+        PROMPT, "0123456789abcdef", Label.WORK, account, personal, agreed=True
     )
 
 
@@ -602,10 +605,44 @@ def test_a_brief_is_the_last_argument_and_is_logged(
     brief = replace(brief, destination=started)
     code, exec_, ask = run(started, store, folder, args=["--y"], handoff=brief)
     assert code == 0 and ask.calls == []
-    assert exec_.calls[0][1] == ["claude", "--x", "--y", "the prompt"]
+    assert exec_.calls[0][1] == ["claude", "--x", "--y", "--", PROMPT]
     (line,) = crossings(home)
     assert (line["kind"], line["brief"]) == ("handoff", brief.brief_id)
     assert "the prompt" not in json.dumps(line)
+
+
+@pytest.mark.parametrize("extra", [(), ("--x", "--", "y")])
+def test_a_brief_after_arguments_that_end_the_options(
+    personal, store, folder, brief, extra
+):
+    started = replace(personal, extra_args=extra)
+    brief = replace(brief, destination=started)
+    args = [] if extra else ["a", "--", "b"]
+    _, exec_, _ = run(started, store, folder, args=args, handoff=brief)
+    argv = exec_.calls[0][1]
+    assert argv[1:] == [*extra, *args, PROMPT] and argv.count("--") == 1
+
+
+@pytest.mark.parametrize(
+    "prompt",
+    [
+        "",
+        "the prompt",
+        f"Hello\n{PROMPT}",
+        f" {PROMPT}",
+        PROMPT.replace("work", "personal"),
+        PROMPT.replace("0123", "3210"),
+        PROMPT.replace(" -->\n", " --> "),
+    ],
+)
+def test_a_prompt_without_its_marker_is_refused(
+    personal, store, folder, brief, home, capsys, prompt
+):
+    brief = replace(brief, prompt=prompt)
+    code, exec_, ask = run(personal, store, folder, handoff=brief, answer=True)
+    assert code == 1 and exec_.calls == [] and ask.calls == []
+    assert crossings(home) == []
+    assert capsys.readouterr().err.count("\n") == 1
 
 
 def test_a_crossing_that_nobody_agreed_to_is_asked_about(
