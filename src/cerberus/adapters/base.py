@@ -88,7 +88,7 @@ def is_typed(text: object) -> bool:
     return bool(start)
 
 
-def parse_record(line: bytes) -> dict | None:
+def parse_record(line: bytes | str) -> dict | None:
     """The line as a JSON object, or None if it is not a whole one."""
     try:
         record = json.loads(line)

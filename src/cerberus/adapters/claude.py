@@ -26,6 +26,13 @@ from cerberus.adapters.base import (
     title_line,
     usage_between_identities,
 )
+from cerberus.adapters.conversation_reader import (
+    PATH_KEYS,
+    ConversationReader,
+    block_texts,
+    named_paths,
+    record_time,
+)
 from cerberus.adapters.query import (
     USAGE_TIMEOUT,
     UsageError,
@@ -33,6 +40,7 @@ from cerberus.adapters.query import (
     percent,
     run_tool,
 )
+from cerberus.conversation import Conversation
 from cerberus.models import Account, Session, Tool, Usage, Window
 
 # By session, when it was prompted, in milliseconds. None if a line does not say.
@@ -310,6 +318,86 @@ def untyped_session(path: Path) -> Session:
     return read_transcript(path)[0]
 
 
+# What says most about a call, best first.
+_TELLING_KEYS = (
+    "command",
+    *PATH_KEYS,
+    "pattern",
+    "url",
+    "query",
+    "prompt",
+    "description",
+)
+
+
+def _what(inputs: dict) -> str:
+    values = (*(inputs.get(key) for key in _TELLING_KEYS), *inputs.values())
+    return next(filter(None, map(text_value, values)), "")
+
+
+class _ClaudeConversation(ConversationReader):
+    tool = Tool.CLAUDE
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._has_own_title = False  # one the person gave
+
+    def wants(self, line: bytes) -> bool:
+        return (
+            b'"user"' in line
+            or b'"assistant"' in line
+            or b'-title"' in line
+            or (self.cwd is None and b'"cwd"' in line)
+        )
+
+    def take(self, record: dict) -> None:
+        if self.cwd is None and (cwd := text_value(record.get("cwd"))):
+            self.cwd = Path(cwd)
+        if record.get("isSidechain"):
+            return
+        kind = record.get("type")
+        if kind == "user":
+            self._take_user(record)
+        elif kind == "assistant":
+            self._take_assistant(record)
+        elif kind == "custom-title":
+            self._take_title(record.get("customTitle"), own=True)
+        elif kind == "ai-title":
+            self._take_title(record.get("aiTitle"), own=False)
+
+    def _take_title(self, value: object, own: bool) -> None:
+        title = title_line(text_value(value) or "")
+        if title and (own or not self._has_own_title):
+            self.title, self._has_own_title = title, own
+
+    def _take_user(self, record: dict) -> None:
+        content = _content(record)
+        if record.get("isCompactSummary") is True:
+            self.summary = "\n".join(block_texts(content)) or self.summary
+            return
+        self.add_turn("user", _user_text(record), record_time(record))
+        for block in content if isinstance(content, list) else ():
+            if isinstance(block, dict) and block.get("type") == "tool_result":
+                text = "\n".join(block_texts(block.get("content")))
+                failed = block.get("is_error") is True
+                self.add_result(block.get("tool_use_id"), text, failed)
+
+    def _take_assistant(self, record: dict) -> None:
+        content = _content(record)
+        text = "\n\n".join(block_texts(content))
+        self.add_turn("assistant", text, record_time(record))
+        for block in content if isinstance(content, list) else ():
+            if isinstance(block, dict) and block.get("type") == "tool_use":
+                found = block.get("input")
+                inputs = found if isinstance(found, dict) else {}
+                self.add_call(
+                    block.get("id"),
+                    block.get("name"),
+                    _what(inputs),
+                    named_paths(inputs),
+                )
+
+
 _BESIDE_MESSAGES = (
     "session-owner",
     "derived-from",
@@ -452,6 +540,12 @@ class ClaudeAdapter:
         """None if nobody typed anything in it. Raises OSError if unreadable."""
         session, typed = read_transcript(path)
         return session if typed else None
+
+    def read_conversation(self, path: Path) -> Conversation:
+        """Raises OSError if the file cannot be read."""
+        reader = _ClaudeConversation()
+        reader.read(path)
+        return reader.conversation(path.stem)
 
     def is_untyped(self, path: Path) -> bool:
         return only_untyped(path, _part)

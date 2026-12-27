@@ -26,12 +26,21 @@ from cerberus.adapters.base import (
     text_value,
 )
 from cerberus.adapters.codex_server import Answer, ServerError, ask
+from cerberus.adapters.conversation_reader import (
+    ConversationReader,
+    block_texts,
+    named_paths,
+    record_time,
+)
 from cerberus.adapters.query import USAGE_TIMEOUT, number, percent, reset_text
+from cerberus.conversation import Conversation
 from cerberus.models import Account, Session, Tool, Usage, Window
 
 _DATE_FOLDERS = 3  # year, month, day
 _IDENTITY_TIMEOUT = 15.0
 _NAMED_MINUTES = {300: "5h", 10080: "week"}
+# For text in lower case: ignoring case in the pattern is ten times as slow.
+_FAILED = re.compile(r"exit(ed)? (with )?(code|status):? [1-9]")
 _FILE_NAME = re.compile(r"rollout-\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-(.+)")
 
 
@@ -204,6 +213,76 @@ class _CodexTranscript(Transcript):
             self.first.take(message.get("content"), _user_text(message))
 
 
+def _command(inputs: dict) -> str | None:
+    """The command in a call's input, which can be a list of its words."""
+    found = inputs.get("command") or inputs.get("cmd")
+    if isinstance(found, list):
+        return " ".join(word for word in found if isinstance(word, str)) or None
+    return text_value(found)
+
+
+class _CodexConversation(ConversationReader):
+    tool = Tool.CODEX
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.id: str | None = None
+
+    def wants(self, line: bytes) -> bool:
+        return (
+            self.at_start  # later metadata is that of a session it continues
+            or b'"response_item"' in line
+            or b'"compacted"' in line
+        )
+
+    def take(self, record: dict) -> None:
+        if self.at_start:
+            meta = _payload(record, "session_meta")
+            self.id = text_value(meta.get("id"))
+            if cwd := text_value(meta.get("cwd")):
+                self.cwd = Path(cwd)
+        self._take_summary(_payload(record, "compacted").get("message"))
+        item = _payload(record, "response_item")
+        kind = text_value(item.get("type")) or ""
+        if kind == "message":
+            self._take_message(item, record_time(record))
+        elif kind in ("custom_tool_call_output", "function_call_output"):
+            text = "\n".join(block_texts(item.get("output"), "input_text"))
+            failed = _FAILED.search(text.lower()) is not None
+            self.add_result(item.get("call_id"), text, failed)
+        elif kind in ("custom_tool_call", "function_call", "local_shell_call"):
+            self._take_call(kind, item)
+        elif "compact" in kind:
+            self._take_summary(item.get("summary"))
+            self._take_summary(item.get("message"))
+
+    def _take_summary(self, value: object) -> None:
+        self.summary = text_value(value) or self.summary
+
+    def _take_message(self, item: dict, when: float | None) -> None:
+        role = item.get("role")
+        if role == "user":
+            self.add_turn("user", _user_text(item), when)
+        elif role == "assistant":
+            texts = block_texts(item.get("content"), "output_text")
+            self.add_turn("assistant", "\n\n".join(texts), when)
+
+    def _take_call(self, kind: str, item: dict) -> None:
+        name, paths = item.get("name"), ()
+        if kind == "custom_tool_call":
+            what = text_value(item.get("input"))
+        elif kind == "function_call":
+            what = text_value(item.get("arguments"))
+            inputs = parse_record(what or "") or {}
+            what, paths = _command(inputs) or what, named_paths(inputs)
+        else:
+            action = item.get("action")
+            name = "local_shell"  # the record gives none
+            what = _command(action) if isinstance(action, dict) else None
+        failed = item.get("status") not in (None, "completed")
+        self.add_call(item.get("call_id"), name, what or "", paths, failed)
+
+
 def _identity(answer: Answer) -> str | None:
     return (answer.account_id or "") if answer.signed_in else None
 
@@ -294,6 +373,12 @@ class CodexAdapter:
             transcript.cwd = Path(cwd)
         session_id = text_value(meta.get("id")) or _file_id(path)
         return transcript.session(self.tool, path, session_id)
+
+    def read_conversation(self, path: Path) -> Conversation:
+        """Raises OSError if the file cannot be read."""
+        reader = _CodexConversation()
+        reader.read(path)
+        return reader.conversation(reader.id or _file_id(path))
 
     def is_untyped(self, path: Path) -> bool:
         """Also for one that ran by itself, which is not a session to list."""
