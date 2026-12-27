@@ -65,17 +65,16 @@ _HEADING = re.compile(r" {0,3}(#{1,2})(?=[ \t]|$)")
 # After backticks there is no other one, or it is not a fence.
 _FENCE = re.compile(r" {0,3}(?:(`{3,})([^`]*)|(~{3,})(.*))")
 _UNDERLINE = re.compile(r"[ \t]*(?:=+|-+)[ \t]*")
-# What Cerberus or the instructions name a section, in lower case.
-_RESERVED = {name.lower() for name in (*SECTIONS, "Repository state", "Handoff brief")}
 # What stands before the text of a line: indentation and the markers of lists.
 _BEFORE_TEXT = re.compile(r"(?:[ \t]*+(?:[-*+]|[0-9]{1,9}+[.)])(?=[ \t]))*+[ \t]*+")
 _ANY_HEADING = re.compile(r"#{1,6}(?!#)")
-_WORD = re.compile(r"[^\W_]+")
-_NO_TEXT = re.compile(r"<[^<>]*>|\]\([^()]*\)")  # tags, and where a link leads
+_SEPARATORS = re.compile(r"[\W_]+")
+# Tags, and where a link leads.
+_NO_TEXT = re.compile(r"<[^<>]*>|\]\((?:[^()]|\([^()]*+\))*+\)|(?<=\])\[[^\[\]]*+\]")
 _HTML_HEADING = re.compile(r"<h[1-6](?![\w-])", re.IGNORECASE)
-# Such a block goes on until its own end, and takes in what comes after the answer.
+# Of any kind, as what follows is a part of it: up to an empty line or its own end.
 _HTML_BLOCK = re.compile(
-    r"<(?:(?:script|style|pre|textarea)(?![\w-])|\?|![a-z]|!\[CDATA\[)", re.IGNORECASE
+    r"</?[a-z][a-z0-9-]*+(?=[\s/>]|\Z)|<(?:\?|![a-z]|!\[CDATA\[)", re.IGNORECASE
 )
 # Also as made_safe leaves it.
 _BRIEF_MARKER = re.compile(r"<!-+\s*cerberus-brief")
@@ -197,10 +196,18 @@ def _bare(line: str) -> str:
     return line[_BEFORE_TEXT.match(line).end() :]
 
 
+def _squeezed(text: str) -> str:
+    """Only its letters and digits, as marks in a word can hide what it reads as."""
+    return _SEPARATORS.sub("", unicodedata.normalize("NFKC", text)).casefold()
+
+
+# What Cerberus or the instructions name a section.
+_RESERVED = frozenset(map(_squeezed, (*SECTIONS, "Repository state", "Handoff brief")))
+
+
 def _is_reserved(text: str) -> bool:
     """Whether a heading with this text would read as one of a section."""
-    shown = unicodedata.normalize("NFKC", html.unescape(_NO_TEXT.sub("", text)))
-    return " ".join(_WORD.findall(shown)).lower() in _RESERVED
+    return _squeezed(html.unescape(_NO_TEXT.sub("", text))) in _RESERVED
 
 
 def _names_a_section(line: str, before: str) -> bool:
@@ -244,7 +251,7 @@ def _sections(text: str) -> list[tuple[str, list[str]]]:
             before = ""
             continue
         is_underline = bool(before.strip() and _UNDERLINE.fullmatch(line))
-        if not opened and _has_html(line):
+        if (not opened or is_indented) and _has_html(line):
             raise BadAnswer(_HTML)
         is_other = heading is not None and (not opened or is_indented)
         if is_other or _names_a_section(line, before):

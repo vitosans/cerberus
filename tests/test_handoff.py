@@ -492,7 +492,7 @@ def test_an_edit_that_gives_nothing_changes_nothing(
 
 # Python for terminal codes of which each one shows when the one within it goes.
 CODES = "'\\\\e' * {0} + '[31m' * {0}"
-NOT_SETTLING = "from cerberus import brief_store; brief_store._MOST_PASSES = 2"
+NOT_SETTLING = "from cerberus import brief_store; brief_store._MOST_PASSES = 1"
 
 
 @pytest.mark.parametrize("depth", [6, 11, 5_000])
@@ -512,8 +512,9 @@ def test_codes_within_codes_are_shown_and_sent_as_they_were_stored(
     assert go(running, answer="y") == 0
     prompt = sent(home, "codex")[-1]
     assert (home / "seen").read_text() == prompt
-    assert prompt.endswith(f"\n\n{stored}") and SECRET[20:] in stored
-    assert SECRET not in prompt
+    assert prompt.endswith(f"\n\n{stored}") and stored == HIDDEN
+    for part in (SECRET[:20], SECRET[20:]):
+        assert part not in prompt + running.screen.everything
 
 
 def test_an_edit_that_cannot_be_made_safe_changes_nothing(

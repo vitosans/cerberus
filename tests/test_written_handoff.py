@@ -303,7 +303,7 @@ def test_a_written_brief_that_cannot_be_stored(home, hand_off):
 
 def test_an_answer_that_cannot_be_made_safe(home, hand_off):
     writing_claude(home, answer(goal="\\e" * 6 + "[31m" * 6))
-    setup = "from cerberus import brief_store; brief_store._MOST_PASSES = 2"
+    setup = "from cerberus import brief_store; brief_store._MOST_PASSES = 1"
     line = brief_line(hand_off(setup=setup), ONE)
     assert "basic · claude-work's answer could not be made safe" in line
 

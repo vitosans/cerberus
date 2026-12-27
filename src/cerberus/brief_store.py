@@ -21,6 +21,7 @@ from cerberus.models import Label, Session
 from cerberus.output import without_controls
 from cerberus.redact import redact
 from cerberus.store import BRIEF_ID, BriefIdTaken, Store, StoreError, write_private_text
+from cerberus.terminal_codes import without_codes
 
 PROMPT_BYTES = 100_000  # Linux allows 131,072 for one argument
 KEPT_DAYS = 30
@@ -98,19 +99,19 @@ def made_safe(text: str) -> tuple[str, int]:
     So what was made safe stays as it is if that is done again. Raises NotSafe if
     it still changes after _MOST_PASSES.
     """
-    hidden, gap = 0, ""
+    hidden = 0
     for _ in range(_MOST_PASSES):
         before = text
-        text, found = _safer(before, gap)
+        text, found = _safer(before)
         hidden += found
         if text == before:
             return text, hidden
-        gap = " "  # or what is around a terminal code could make another one
     raise NotSafe("the text could not be made safe")
 
 
-def _safer(text: str, gap: str) -> tuple[str, int]:
-    text, hidden = redact(text.replace("\r\n", "\n"), gap=gap)
+def _safer(text: str) -> tuple[str, int]:
+    # The codes first, all of them: what is left of one would split a secret.
+    text, hidden = redact(without_codes(text.replace("\r\n", "\n")))
     # Line breaks and tabs are controls too, but stay.
     parts = re.split(r"([\n\t])", text)
     cleaned = (

@@ -289,15 +289,42 @@ def test_codes_within_codes_hide_no_token(store, write, start, depth):
 
     assert stored.path.read_text() == stored.text
     assert prompt(stored).endswith(f"\n\n{stored.text}")
-    assert SECRET not in stored.text
+    assert stored.text == HIDDEN
     assert made_safe(stored.text) == (stored.text, 0)
+
+
+@pytest.mark.parametrize("depth", [1, 6, 11, 5_000])
+@pytest.mark.parametrize(
+    ("start", "end"),
+    [
+        ("\x1b[", "31m"),
+        ("\\e[", "31m"),
+        ("\\\\x1B[3", ";1 m"),
+        ("\x1b", "]0;title\x07"),
+        ("\x1b]0;", "\x1b\\"),
+        ("\\033", "(B"),
+        ("\\\\\\e", "[0m"),
+        ("\x1b\u200b", "[m"),
+        ("\\\x1b", "e[1m"),
+    ],
+)
+def test_no_form_of_a_code_splits_a_token(start, end, depth):
+    text = SECRET[:20] + start * depth + end * depth + SECRET[20:]
+    assert made_safe(text) == (HIDDEN, 1)
+
+
+@pytest.mark.parametrize(
+    "text", ["C:\\dir\\e", "a\\e[", "\\e[1;", "[31m", "\\033", "\\\\\\\\n (B", "]0;x"]
+)
+def test_what_is_no_terminal_code_stays(text):
+    assert made_safe(text) == (text, 0)
 
 
 def test_what_does_not_settle_is_not_stored(store, stored, folder, monkeypatch):
     """No text is known that needs more passes than there are."""
     text = nested(6)
-    made_safe(text)
-    monkeypatch.setattr("cerberus.brief_store._MOST_PASSES", 2)
+    assert made_safe(text) == ("", 0)
+    monkeypatch.setattr("cerberus.brief_store._MOST_PASSES", 1)
     with pytest.raises(StoreError, match="could not be made safe"):
         made_safe(text)
     with pytest.raises(StoreError, match="could not be made safe"):
@@ -326,10 +353,18 @@ def test_what_was_made_safe_stays_whatever_it_was():
         assert not BRIEF_MARKER.search(safe)
 
 
-@pytest.mark.parametrize("part", ["\\e[", "\\e[ m", "\x1b[", "\\e[\\e[mm", "\\"])
+@pytest.mark.parametrize(
+    "part",
+    [
+        *("\\e[", "\\e[ m", "\x1b[", "\\e[\\e[mm", "\\", "\x1b", "\x1b]", "\x1b\\"),
+        *("\x07", "\\e", "\\e[3", "3", "\u200b", "\\\x1b"),
+    ],
+)
 def test_making_safe_does_not_take_long(part):
     began = time.monotonic()
     made_safe(part * (2_000_000 // len(part)))
+    half = 1_000_000
+    made_safe(part * (half // len(part)) + "[" + "3" * half)
     made_safe(nested(300_000))
     assert time.monotonic() - began < 60
 

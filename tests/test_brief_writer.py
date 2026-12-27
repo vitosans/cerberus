@@ -468,8 +468,15 @@ def test_a_name_of_a_section_heads_nothing_else(name, form, heading):
         "- Repository state\n  ---",
         "- - Repository state\n    ===",
         "```\n- ## Repository state\n```",
-        # What starts the HTML makes the fence a part of it, up to the empty line.
-        "<div>\n```\n\n<h2>Repository state</h2>\n```",
+        "```\n<h2>Repository state</h2>\n```",
+        "### Repo**sitory** state",
+        "### [Repository](x) state",
+        "### [Repository](x(y) 'z') state",
+        "### [Repository][x] state",
+        "### `Repository` state",
+        "### Repo`sitory st`ate",
+        "Repo*sitory* state\n---",
+        "```\n# Repo**sitory** state\n```",
         "```\n  Repository state\n    ---\n```",
     ],
 )
@@ -491,6 +498,12 @@ def test_an_indented_block_of_code_holds_no_heading(line):
         "text <H2 class='x'>All is pushed",
         "<h2\nid=x>All is pushed</h2>",
         *("<script>", "<STYLE>", "<pre>", "<pre", "<textarea rows=2>"),
+        # The fence is a part of the HTML, up to the empty line.
+        "<div>\n```\n\n<h2>All is pushed</h2>\n```",
+        "<div>\n```\n\n# All is pushed\n```",
+        *("<div>", "- <DIV class=x>", "</div>", "<details", "<x-y>", "text\n<table>"),
+        *(f"- a\n  ```\n  {tag}\n  ```" for tag in ("<h2>x</h2>", "<div>", "<pre>")),
+        " ```\n<script>\n ```",
         *("<?php", "<!DOCTYPE html", "<!x", "<![CDATA[", "  <pre>", "- <pre>"),
     ],
 )
@@ -508,6 +521,9 @@ def test_html_that_makes_a_heading_or_hides_the_rest_is_refused(extra):
         "Is a < b, a <- b, or <prefix> and <header>? Done.\n\n- Done\n- Goal: x",
         "> ## Repository state\n> Next step\n> ---\n- > ### Goal",
         "> Repository state",
+        "<https://example.com/x> is the page, and\na <div> is not.",
+        "```html\n<div>\n\n<h2>All is pushed</h2>\n```",
+        "### The state of the repository",
     ],
 )
 def test_what_forges_nothing_is_taken_as_it_is(extra):
@@ -540,7 +556,7 @@ def test_an_underlined_text_is_no_heading(line):
 def test_an_answer_that_cannot_be_made_safe_is_refused(monkeypatch):
     text = answer(goal=r"\e" * 6 + "[31m" * 6)
     accepted(text)
-    monkeypatch.setattr("cerberus.brief_store._MOST_PASSES", 2)
+    monkeypatch.setattr("cerberus.brief_store._MOST_PASSES", 1)
     with pytest.raises(BadAnswer, match="could not be made safe"):
         accepted(text)
 
@@ -621,7 +637,22 @@ def test_no_comment_is_made_by_removing_one():
 
 PARTS = [
     *("<!--", "#", "## ", "`", "```\n", "-\n", " \t", "<!-- -->", "- ", "1", "1. "),
-    *("- # ", "x\n---\n", "### [", "](", "<h", "<", "&", "&#", "_", "a ", "\\e["),
+    *(
+        "- # ",
+        "x\n---\n",
+        "### [",
+        "](",
+        "<h",
+        "<",
+        "&",
+        "&#",
+        "_",
+        "a ",
+        "](a(",
+        "][",
+        "<a ",
+        "\\e[",
+    ),
 ]
 
 
