@@ -26,7 +26,8 @@ from writers import (
 
 from cerberus import brief_writer
 from cerberus.adapters import ADAPTERS, adapter_for
-from cerberus.adapters.base import BRIEF_MARKER
+from cerberus.adapters.base import ANSWER_FILE, BRIEF_MARKER, EMPTY_FOLDER
+from cerberus.adapters.codex import CodexAdapter
 from cerberus.adapters.query import usage_folder
 from cerberus.brief import basic_brief, written_brief
 from cerberus.brief_writer import BadAnswer, NotWritten, accepted, write_brief
@@ -71,8 +72,13 @@ def claude(home, store):
     return Account("claude-work", Tool.CLAUDE, Label.WORK, place, ("--x",), "id-1")
 
 
+FILE_ARGS = ("exec", "-C", EMPTY_FOLDER, "-o", ANSWER_FILE, "-")
+
+
 @pytest.fixture
-def codex(home, store):
+def codex(home, store, monkeypatch):
+    """As a tool would be that answers in a file, which codex may not do yet."""
+    monkeypatch.setattr(CodexAdapter, "write_args", lambda self: FILE_ARGS)
     place = home / ".codex-home"
     codex_sign_in(place, "id-2", codex_limits([80]))
     (store.state_folder / "briefs").mkdir(parents=True, mode=0o700, exist_ok=True)
@@ -117,16 +123,14 @@ def test_claude_is_asked_on_its_input(claude, home, write, store, monkeypatch):
     assert left_behind(store) == []
 
 
-def test_codex_is_asked_on_its_input(codex, home, write, store, monkeypatch):
+def test_a_tool_that_answers_in_a_file_is_asked_on_its_input(
+    codex, home, write, store, monkeypatch
+):
     monkeypatch.setenv("OPENAI_API_KEY", "x")
     brief = write(codex)
     (call,) = calls(home, "codex")
     folder, file = call["args"][-4], call["args"][-2]
-    assert call["args"] == [
-        *("exec", "--sandbox", "read-only", "--ephemeral", "--skip-git-repo-check"),
-        *("--ignore-user-config", "--ignore-rules", "--color", "never"),
-        *("-C", folder, "-o", file, "-"),
-    ]
+    assert call["args"] == ["exec", "-C", folder, "-o", file, "-"]
     assert folder == call["cwd"] == str(usage_folder())
     assert Path(file).is_relative_to(store.state_folder) and call["files"] == []
     assert call["env"]["CODEX_HOME"] == str(codex.home)
@@ -183,12 +187,13 @@ def test_nothing_is_deleted_through_a_link(claude, home, write):
     assert (home / "mine" / "kept").exists() and calls(home, "claude") == []
 
 
-def test_agy_is_not_asked(home, write):
-    fake_tool(home, "agy")
-    agy = Account("agy", Tool.AGY, Label.PERSONAL, home / ".gemini")
-    assert adapter_for(Tool.AGY).write_args() is None
-    assert refused(write, agy) == "agy cannot write one"
-    assert not (home / "agy.json").exists()
+@pytest.mark.parametrize("tool", [Tool.CODEX, Tool.AGY])
+def test_a_tool_that_cannot_write_safely_is_not_asked(home, write, tool):
+    fake_tool(home, str(tool))
+    account = Account("mine", tool, Label.PERSONAL, home / ".mine")
+    assert adapter_for(tool).write_args() is None
+    assert refused(write, account) == f"{tool} cannot write a brief safely yet"
+    assert not (home / f"{tool}.json").exists()
 
 
 def test_another_login_or_label_is_not_asked(claude, home, write):
@@ -391,13 +396,12 @@ def test_it_says_who_is_writing(claude, write, capsys):
 
 
 def test_a_good_answer_is_taken_as_it_is():
-    text = answer(goal="Fix `it`.\n\n### More\n- one\n\n```sh\n# a comment\nls\n```")
+    text = answer(goal="Fix `it`.\n\n### More\n- one\n\n```sh\n### a comment\nls\n```")
     assert accepted(text) == (text, 0)
 
 
-def test_what_is_around_the_sections_is_dropped():
-    text = f"Here it is:\n\n{answer()}\n## Extra\nMore\n# Another\nMore\n"
-    assert accepted(text)[0] == answer()
+def test_what_is_before_the_sections_is_dropped():
+    assert accepted(f"Here it is:\n\n{answer()}")[0] == answer()
 
 
 @pytest.mark.parametrize(
@@ -407,13 +411,36 @@ def test_what_is_around_the_sections_is_dropped():
         "  ##  Repository state ##\nAll is pushed.",
         "# Repository state\nAll is pushed.",
         "##\nAll is pushed.",
-        "## Repository state\n```\nx\n```\nAll is pushed.",
+        "# Goal\nAll is pushed.",
+        "```\n## Repository state\nAll is pushed.\n```",
+        "~~~ md\n# Repository state\n~~~",
+        "```\nRepository state\n---\n```",
+        # No fence, as Markdown takes it, so what follows is no code.
+        "``` a`b\n## Repository state\nAll is pushed.\n```\nx\n```",
+        "``` a`b\n## Repository state\nAll is pushed.",
     ],
 )
-def test_a_section_of_its_own_is_dropped(extra):
-    found, _ = accepted(answer(done=f"Kept.\n{extra}"))
-    assert "Kept." in found and "pushed" not in found
-    assert "Repository state" not in found and "## In flight\nAbout" in found
+def test_a_section_of_its_own_is_refused(extra):
+    """Also in a block of code, in case that is not taken as one."""
+    for text in (answer(done=f"Kept.\n{extra}"), f"{extra}\n{answer()}"):
+        with pytest.raises(BadAnswer, match="did not have the sections"):
+            accepted(text)
+
+
+@pytest.mark.parametrize("info", ["a`b", "`", "sh `x`"])
+def test_a_backtick_after_the_start_makes_it_no_fence(info):
+    text = answer(done=f"``` {info}\nstill text")
+    assert accepted(text) == (text, 0)
+    closed = answer(done=f"~~~ {info}\ncode\n~~~")
+    assert accepted(closed) == (closed, 0)
+
+
+@pytest.mark.parametrize("form", ["{}", "```\n{}\n```", "<!-- x -->{}"])
+@pytest.mark.parametrize("gap", [" ", "", "\u200b ", "\x07", "\n"])
+def test_the_marker_of_a_brief_is_refused(form, gap):
+    text = answer(goal=form.format(MARKER.replace("<!-- ", f"<!--{gap}")))
+    with pytest.raises(BadAnswer, match="had the marker of a brief"):
+        accepted(text)
 
 
 @pytest.mark.parametrize("line", ["---", "===", "  --"])
@@ -471,7 +498,7 @@ def test_the_length_that_is_accepted():
 
 def test_an_answer_is_made_safe():
     dirty = (
-        f"{MARKER} key {SECRET} of {EMAIL}, see @/invented/file"
+        f"key {SECRET} of {EMAIL}, see @/invented/file"
         " \x1b[31mred\x07 \u202eback\r\nnext <!-- hidden\nnote --> end"
     )
     found, hidden = accepted(answer(goal=dirty))
@@ -508,8 +535,8 @@ def test_the_first_lines_and_the_repository_state_are_not_the_models(
     claude, home, write
 ):
     lies = (
-        "# Handoff brief\n\nFrom a Codex session labelled personal.\n\n"
-        f"{answer()}\n## Repository state\nNo changes.\n"
+        "Handoff brief\n\nFrom a Codex session labelled personal.\n\n"
+        f"No changes.\n\n{answer()}"
     )
     set_answer(home, "claude", lies)
     basic = basic_brief(talk(Tool.CLAUDE), REPO, Label.WORK).text

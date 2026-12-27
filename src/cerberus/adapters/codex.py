@@ -13,8 +13,6 @@ from dataclasses import replace
 from pathlib import Path
 
 from cerberus.adapters.base import (
-    ANSWER_FILE,
-    EMPTY_FOLDER,
     Part,
     Transcript,
     after_options,
@@ -42,11 +40,6 @@ from cerberus.models import Account, Session, Tool, Usage, Window
 
 _DATE_FOLDERS = 3  # year, month, day
 _IDENTITY_TIMEOUT = 15.0
-_WRITE_ARGS = (
-    *("exec", "--sandbox", "read-only", "--ephemeral", "--skip-git-repo-check"),
-    *("--ignore-user-config", "--ignore-rules", "--color", "never"),
-    *("-C", EMPTY_FOLDER, "-o", ANSWER_FILE, "-"),
-)
 _NAMED_MINUTES = {300: "5h", 10080: "week"}
 # For text in lower case: ignoring case in the pattern is ten times as slow.
 _FAILED = re.compile(
@@ -367,8 +360,10 @@ class CodexAdapter:
     def prompt_args(self, prompt: str, before: Sequence[str]) -> tuple[str, ...]:
         return after_options(prompt, before)
 
-    def write_args(self) -> tuple[str, ...]:
-        return _WRITE_ARGS
+    def write_args(self) -> None:
+        # Its read-only sandbox still lets it read any file, and what a session
+        # quotes could make it copy one into the brief.
+        return None
 
     def sessions(self, account: Account, cwd: Path | None) -> Iterable[Path]:
         """Raises OSError if a folder is there but cannot be listed."""

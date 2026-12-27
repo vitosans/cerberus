@@ -287,7 +287,7 @@ class Adapter(Protocol):
 
     def write_args(self) -> tuple[str, ...] | None:
         """To answer the text on its input once, without tools and with nothing
-        saved. None if the tool cannot.
+        saved. None if the tool cannot do that safely.
 
         EMPTY_FOLDER and ANSWER_FILE stand for paths. Without ANSWER_FILE it
         prints a JSON object with the answer in "result".

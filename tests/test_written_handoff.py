@@ -118,13 +118,102 @@ def assert_nothing_sent(home):
     assert "parser" not in asked and "cerberus-brief" not in asked
 
 
-def test_codex_writes_and_claude_is_started(home, target, app, hand_off):
+def test_codex_never_writes(home, target, app, hand_off):
+    """It could be made to read files, by what a session quotes."""
     write(target, app, "c-1", "Paint the shed")
     running = hand_off("claude-work", "--from", "codex-home")
-    assert "written by codex-home" in brief_line(running, WRITTEN)
-    assert calls(home, "claude") == [] and not (home / "claude.json").exists()
+    line = brief_line(running, ONE)
+    assert line.startswith("Brief    basic · codex cannot write a brief safely yet · ")
+    assert calls(home, "codex") == [] and calls(home, "claude") == []
     finish(running)
-    assert "About Goal." in sent(home, "claude")[-1]
+    assert "> Paint the shed" in sent(home, "claude")[-1]
+
+
+@pytest.mark.parametrize(
+    ("owner", "label"), [("id-claude-work", "work"), ("id-nobody", "unknown")]
+)
+def test_a_personal_account_is_not_shown_other_content(
+    home, store, app, hand_off, owner, label
+):
+    personal = add(home, store, "claude-home", Tool.CLAUDE, Label.PERSONAL)
+    write(personal, app, "s-1", owner=owner)
+    running = hand_off("codex-home", "--from", "claude-home")
+    line = brief_line(running, ONE)
+    reason = f"this session is labelled {label}, claude-home is personal"
+    assert line.startswith(f"Brief    basic · {reason} · ")
+    assert not (home / "claude.json").exists()
+
+
+def test_a_work_account_is_not_shown_content_that_cannot_be_told(
+    home, source, app, hand_off
+):
+    write(source, app, "s-new", owner="id-nobody", age=60)
+    line = brief_line(hand_off(), ONE)
+    assert "this session is labelled unknown, claude-work is work" in line
+    assert not (home / "claude.json").exists()
+
+
+def pin_to(home, store, app, label, login=None):
+    account = add(home, store, "claude-pin", Tool.CLAUDE, label)
+    if login:
+        sign_in(account, login)
+    store.pin(app.parent, account.name)
+
+
+@pytest.mark.parametrize(
+    ("label", "login"),
+    [
+        (Label.PERSONAL, None),
+        (Label.UNKNOWN, None),
+        (Label.PERSONAL, "id-claude-work"),
+        (Label.WORK, "id-codex-home"),
+    ],
+)
+def test_a_folder_pinned_to_another_label_asks_no_model(
+    home, store, app, hand_off, label, login
+):
+    """By its record or by who is signed in."""
+    pin_to(home, store, app, label, login)
+    line = brief_line(hand_off("codex-home", "--from", "claude-work"), ONE)
+    reason = "this folder is pinned to claude-pin, which is not known to be work"
+    assert line.startswith(f"Brief    basic · {reason} · ")
+    assert not (home / "claude.json").exists()
+
+
+def test_a_folder_pinned_to_a_missing_account_asks_no_model(home, store, app, hand_off):
+    pin_to(home, store, app, Label.WORK)
+    pins = store.state_folder / "pins.json"
+    pins.write_text(pins.read_text().replace("claude-pin", "claude-gone"))
+    line = brief_line(hand_off("codex-home", "--from", "claude-work"), ONE)
+    assert "this folder is pinned to claude-gone" in line
+    assert not (home / "claude.json").exists()
+
+
+@pytest.mark.parametrize("own", [False, True])
+def test_a_folder_pinned_to_the_same_label_is_no_reason(
+    home, store, app, hand_off, own
+):
+    if own:
+        store.pin(app, "claude-work")
+    else:
+        pin_to(home, store, app, Label.WORK)
+    brief_line(hand_off("codex-home", "--from", "claude-work"), WRITTEN)
+    assert len(calls(home, "claude")) == 1
+
+
+def test_a_pin_that_changed_before_the_call_asks_no_model(home, store, app, hand_off):
+    pin_to(home, store, app, Label.WORK)
+    other = home / ".claude-pin" / ".claude.json"
+    login = json.dumps({"oauthAccount": {"accountUuid": "id-codex-home"}})
+    path = home / "bin" / "claude"
+    path.write_text(
+        path.read_text().replace(
+            "if '/usage' in sys.argv:\n",
+            f"if '/usage' in sys.argv:\n    open({str(other)!r}, 'w').write({login!r})\n",
+        )
+    )
+    line = brief_line(hand_off("codex-home", "--from", "claude-work"), ONE)
+    assert "changed" in line and calls(home, "claude") == []
 
 
 def test_basic_asks_no_model(home, hand_off):

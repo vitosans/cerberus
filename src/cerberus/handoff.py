@@ -23,7 +23,7 @@ from cerberus.conversation import NoConversation, read_conversation
 from cerberus.labels import label_advice, sign_in_command
 from cerberus.launch import as_signed_in, find_program, login_key, read_login
 from cerberus.models import Account, Label, Session, Tool
-from cerberus.policy import Decision, decide_handoff
+from cerberus.policy import Decision, decide_handoff, decide_resume
 from cerberus.repo_state import repo_state
 from cerberus.sessions import SessionIndex
 from cerberus.sessions_command import cannot_list
@@ -230,11 +230,28 @@ def _stored(brief: Brief, found: Found, store: Store, origin: str) -> Draft:
     return Draft(stored, hidden, brief.shortened, brief.turns_left_out, origin)
 
 
+def _why_not_shown(route: Route, found: Found, store: Store, cwd: Path) -> str | None:
+    """Why the source's own model may not see the session or the folder, if so."""
+    source, content = route.source, found.content
+    if decide_resume(content, source.label, consented=False) is not Decision.ALLOW:
+        return f"this session is labelled {content}, {source.name} is {source.label}"
+    pin = store.pin_for(cwd)
+    if pin is None or pin[1] == source.name:
+        return None
+    pinned = store.accounts().get(pin[1])
+    # Both its own label and that of who is signed in to it.
+    if pinned is not None and pinned.label is source.label:
+        logins = {login_key(pinned): read_login(pinned)}
+        if as_signed_in(pinned, store, logins).label is source.label:
+            return None
+    return f"this folder is pinned to {pin[1]}, which is not known to be {source.label}"
+
+
 def make_drafts(
     route: Route, found: Found, store: Store, cwd: Path, *, only_basic: bool = False
 ) -> tuple[Draft, ...]:
     """Read the session and the repository, and store the briefs of them: the one
-    that the source writes, if it can, and always the basic one."""
+    that the source writes, if it can and may, and always the basic one."""
     session, content = found.session, found.content
     try:
         conversation = read_conversation(session)
@@ -253,6 +270,8 @@ def make_drafts(
         return (basic,)
     source = route.source
     try:
+        if reason := _why_not_shown(route, found, store, cwd):
+            raise NotWritten(reason)
         written = write_brief(
             source,
             conversation,
@@ -261,6 +280,7 @@ def make_drafts(
             store,
             lambda: (
                 is_source_current(route, store)
+                and _why_not_shown(route, found, store, cwd) is None
                 and is_content_current(route, found, store, cwd)
             ),
         )

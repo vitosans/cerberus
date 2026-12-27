@@ -435,7 +435,7 @@ def _add_handoff_command(commands: argparse._SubParsersAction) -> None:
         "handoff",
         help=about,
         description=f"{about}. The brief is shown first, to view, edit or send. "
-        "The account being left writes it if it has enough left. The other one is "
+        "The account being left writes it if it can and may. The other one is "
         f"sent nothing before you say so. {_NOT_CHECKED}",
         usage="cerberus handoff ACCOUNT [--from SOURCE] [--session ID] [--basic] "
         "[-- ARGS]",
