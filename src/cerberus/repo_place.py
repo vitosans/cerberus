@@ -8,20 +8,24 @@ write in the repository that it finds.
 
 import os
 import stat
+import time
 from collections.abc import Callable, Iterator
+from itertools import count
 from pathlib import Path
 
 ELSEWHERE = "the repository's files are elsewhere"
 BORROWED = "it uses another repository's objects"
+TOO_MANY = "it has too many files to check"
 
 _MAX_SIZE = 64 * 1024  # bytes of a file that only names folders
-_MAX_ENTRIES = 4096  # right under a folder of git's; usually at most 258
+_MAX_ENTRIES = 50_000  # that are looked at in all
 # What git reads of a repository, and of a worktree of one.
 _PARTS = (
     *("HEAD", "index", "logs", "config", "config.worktree", "commondir"),
     *("objects", "refs", "packed-refs", "reftable", "info", "shallow"),
 )
-_LISTED = ("objects", "refs", "reftable")
+# Of these, all that is in them.
+_WALKED = ("refs", "reftable", "objects/pack", "objects/info")
 
 # Gives the values of a setting in the config file of a folder of git's: the
 # folder, the file's name and the setting.
@@ -78,53 +82,69 @@ def _place(root: str, files: str, shared: str, settings: Settings) -> str | None
     return None
 
 
-def _leads_out(folder: str, place: str) -> bool:
-    """Whether a part of a folder of git's is a link to outside of the place."""
+def _entries(folder: str, seen: Iterator[int], deadline: float) -> list[os.DirEntry]:
+    """What is in the folder. Nothing if there is none, as git makes and deletes some
+    while others look. Raises NotItsOwn once too many were seen in all."""
+    try:
+        with os.scandir(folder) as entries:
+            found = []
+            for entry in entries:
+                if next(seen) >= _MAX_ENTRIES:
+                    raise NotItsOwn(TOO_MANY)
+                if time.monotonic() >= deadline:
+                    raise TimeoutError
+                found.append(entry)
+            return found
+    except FileNotFoundError:
+        return []
+
+
+def _leads_out(folder: str, place: str, seen: Iterator[int], deadline: float) -> bool:
+    """Whether a part of a folder of git's is a link to outside of the place.
+
+    The files in the folders of single objects are not looked at: there are too many.
+    """
     if not all(_is_within(os.path.join(folder, part), place) for part in _PARTS):
         return True
-    for part in _LISTED:
-        listed = os.path.join(folder, part)
-        if not os.path.isdir(listed):
-            continue
-        with os.scandir(listed) as entries:
-            for number, entry in enumerate(entries):
-                if number >= _MAX_ENTRIES:
-                    return True
-                if entry.is_symlink() and not _is_within(entry.path, place):
-                    return True
-    return False
-
-
-def _lenders(objects: str) -> Iterator[str]:
-    """The other folders in which git looks for what is not in this one."""
-    file = os.path.join(objects, "info", "alternates")
-    if not os.path.lexists(file):
-        return
-    for line in _content(file).split(b"\n"):
-        if line and not line.startswith(b"#"):
-            if line.startswith(b'"'):  # git's own quoting, for odd names only
-                raise ValueError("quoted")
-            yield _real(objects, line)
-
-
-def _borrows(objects: str, place: str) -> bool:
-    """Whether objects can come from outside of the place, or from a lender of a
-    lender of a lender, which is not followed."""
-    try:
-        for lender in _lenders(objects):
-            if not _is_within(lender, place):
+    objects = os.path.join(folder, "objects")
+    for entry in _entries(objects, seen, deadline):
+        is_single = len(entry.name) == 2  # by the start of their names
+        if entry.is_symlink() and (is_single or not _is_within(entry.path, place)):
+            return True
+    waiting = [os.path.join(folder, part) for part in _WALKED]
+    while waiting:
+        for entry in _entries(waiting.pop(), seen, deadline):
+            if entry.is_dir(follow_symlinks=False):
+                waiting.append(entry.path)
+            # What is in a folder behind a link would not be looked at.
+            elif entry.is_symlink() and (
+                entry.is_dir() or not _is_within(entry.path, place)
+            ):
                 return True
-            for next_one in _lenders(lender):
-                if not _is_within(next_one, place) or any(_lenders(next_one)):
-                    return True
-    except (OSError, ValueError):
-        return True
     return False
 
 
-def check_repository(root: str, settings: Settings) -> str | None:
+def _borrows(objects: str) -> bool:
+    """Whether git is told to look for objects in other folders too. Which ones does
+    not matter: each of them can name more."""
+    for name in ("alternates", "http-alternates"):
+        file = os.path.join(objects, "info", name)
+        if not os.path.lexists(file):
+            continue
+        try:
+            found = os.stat(file)
+        except OSError:
+            return True
+        if found.st_size or not stat.S_ISREG(found.st_mode):
+            return True
+    return False
+
+
+def check_repository(root: str, settings: Settings, deadline: float) -> str | None:
     """The folder with git's files for the root, which holds a .git, or None if git
-    does not take that .git either. Raises NotItsOwn."""
+    does not take that .git either.
+
+    Raises NotItsOwn, or TimeoutError once it is later than the deadline."""
     dot_git = os.path.join(root, ".git")
     try:
         if os.path.isdir(dot_git):
@@ -137,14 +157,19 @@ def check_repository(root: str, settings: Settings) -> str | None:
         if os.path.lexists(common):
             shared = _named_in(common, files)
         place = _place(root, files, shared, settings)
-        if place is None or any(_leads_out(each, place) for each in {files, shared}):
+        seen = count()
+        if place is None or any(
+            _leads_out(each, place, seen, deadline) for each in {files, shared}
+        ):
             raise NotItsOwn(ELSEWHERE)
+    except TimeoutError:
+        raise
     except (OSError, ValueError):
         raise NotItsOwn(ELSEWHERE) from None
     # It can name a place too, and not only a format.
     formats = settings(shared, "config", "extensions.refStorage")
     if any(set(each) & set("/\\:") for each in formats):
         raise NotItsOwn(ELSEWHERE)
-    if _borrows(os.path.join(shared, "objects"), place):
+    if _borrows(os.path.join(shared, "objects")):
         raise NotItsOwn(BORROWED)
     return files

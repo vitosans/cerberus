@@ -104,7 +104,7 @@ def _read(folder: str, deadline: float) -> RepoState | Unreadable | None:
     git = partial(_run_git, folder, deadline)
     root = _repository_folder(folder)
     try:
-        files = root and check_repository(root, partial(_settings, git))
+        files = root and check_repository(root, partial(_settings, git), deadline)
         used = git(_environment(), "rev-parse", "--absolute-git-dir")
         found = git(_environment(), "rev-parse", "--show-toplevel")
     except NotItsOwn as error:

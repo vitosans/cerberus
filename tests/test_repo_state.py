@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 from fakes import assert_stops, fake_tool, read_pids
 
+from cerberus import repo_place
 from cerberus import repo_state as repo_state_module
 from cerberus.redact import ADDRESS, HIDDEN
 from cerberus.repo_state import RepoState, Unreadable, repo_state
@@ -460,37 +461,103 @@ def test_a_worktree_of_a_repository_that_borrows(private, repo, home):
     assert repo_state(home / "linked") == repo_state(repo) == BORROWS
 
 
-def test_objects_that_are_borrowed_from_within(private, repo):
+@pytest.mark.parametrize("name", ["alternates", "http-alternates"])
+@pytest.mark.parametrize("line", ["# only a note", "../../inner/.git/objects", "x\0"])
+def test_any_list_of_other_objects_is_refused(repo, home, name, line):
+    """Also of folders within the repository, as git follows them further."""
     commit(repo, "first")
-    inner, third = repo / "inner", repo / "third"
-    for each in (inner, third):
-        each.mkdir()
-        git(each, "init")
-    lend(repo, "", "# none", "../../inner/.git/objects")
-    assert repo_state(repo).branch == "main"
+    git(repo, "worktree", "add", "-b", "other", home / "linked")
+    list_file = lend(repo)
+    list_file = list_file.rename(list_file.with_name(name))
+    assert repo_state(repo).branch == "main"  # an empty one lists nothing
 
-    lend(inner, third / ".git/objects")
-    assert repo_state(repo).branch == "main"
-
-    lend(third, inner / ".git/objects")  # too deep to follow
-    assert repo_state(repo) == BORROWS
-
-    (third / ".git/objects/info/alternates").unlink()
-    lend(inner, private / ".git/objects")
-    assert repo_state(repo) == BORROWS
+    list_file.write_text(line)
+    assert repo_state(home / "linked") == repo_state(repo) == BORROWS
 
 
-@pytest.mark.parametrize("odd", ["large", "pipe", "nul"])
-def test_a_list_of_borrowed_objects_that_cannot_be_read(repo, odd):
+@pytest.mark.parametrize("odd", ["pipe", "link", "folder"])
+def test_a_list_of_other_objects_that_is_no_file(repo, home, odd):
     commit(repo, "first")
     file = lend(repo)
     file.unlink()
-    if odd == "pipe":
-        os.mkfifo(file)
-    else:
-        file.write_text("# x\n" * 50_000 if odd == "large" else "a\0b\n")
+    {
+        "pipe": lambda: os.mkfifo(file),
+        "link": lambda: file.symlink_to(repo / "missing"),
+        "folder": file.mkdir,
+    }[odd]()
 
     assert repo_state(repo) == BORROWS
+
+
+# Under .git: links that lead out, however deep.
+DEEP = ("refs/heads/a/b/c", "refs/tags/x", "objects/pack/x.pack", "objects/info/packs")
+
+
+@pytest.mark.parametrize("name", [*DEEP, "reftable/x.ref", "refs/remotes"])
+@pytest.mark.parametrize("target", ["private/.git/HEAD", "private/.git", "missing"])
+@pytest.mark.parametrize("which", ["main", "worktree"])
+def test_a_link_at_any_depth(private, repo, home, name, target, which):
+    commit(repo, "first")
+    git(repo, "worktree", "add", "-b", "other", home / "linked")
+    folder = {"main": repo, "worktree": home / "linked"}[which]
+    assert isinstance(repo_state(folder), RepoState)
+    link = repo / ".git" / name
+    link.parent.mkdir(parents=True, exist_ok=True)
+    link.symlink_to(home / target)
+
+    assert repo_state(folder) == ELSEWHERE
+
+
+def test_a_link_within_the_references_is_no_reason(repo):
+    commit(repo, "first")
+    (repo / ".git/refs/heads/same").symlink_to("main")
+
+    assert repo_state(repo).branch == "main"
+
+
+@pytest.mark.parametrize("name", ["refs/heads/x", "objects/pack/x"])
+def test_a_link_to_a_folder_that_has_one_out_is_refused(private, repo, name):
+    commit(repo, "first")
+    (repo / "kept").mkdir()
+    (repo / "kept/y").symlink_to(private / ".git/refs/heads")
+    (repo / ".git" / name).symlink_to(repo / "kept")
+
+    assert repo_state(repo) == ELSEWHERE
+
+
+def test_a_folder_of_objects_is_never_a_link(repo):
+    commit(repo, "first")
+    objects = repo / ".git/objects"
+    fan_out = next(each for each in objects.iterdir() if len(each.name) == 2)
+    fan_out.rename(repo / "kept")
+    fan_out.symlink_to(repo / "kept")
+
+    assert repo_state(repo) == ELSEWHERE
+
+
+def test_only_so_many_entries_are_looked_at(repo, monkeypatch):
+    commit(repo, "first")
+    for number in range(30):
+        folder = repo / f".git/refs/heads/{number}"
+        folder.mkdir()
+        for name in range(3):
+            (folder / str(name)).write_text("")
+    assert isinstance(repo_state(repo), RepoState)
+
+    monkeypatch.setattr(repo_place, "_MAX_ENTRIES", 100)
+    assert repo_state(repo) == Unreadable("it has too many files to check")
+
+
+def test_looking_at_the_entries_ends_in_time(repo, monkeypatch):
+    commit(repo, "first")
+    real = os.scandir
+
+    def slow(path):
+        time.sleep(0.2)
+        return real(path)
+
+    monkeypatch.setattr(repo_place.os, "scandir", slow)
+    assert repo_state(repo, 0.3) == Unreadable("git did not answer in time")
 
 
 @pytest.mark.parametrize("value", ["reftable:///x", "/x", "files://../x", "a/b"])
