@@ -250,18 +250,15 @@ def test_at_most_40_files_and_8_failures():
     [
         ("/home/invented/code/app/src/a.py", "src/a.py"),
         ("/home/invented/code/app", "."),
-        ("/home/invented/code/apple/a.py", "~/code/apple/a.py"),
-        ("/Users/invented/a.py", "~/a.py"),
-        ("/var/home/invented/a.py", "~/a.py"),
-        ("/root/a.py", "~/a.py"),
+        ("/home/invented/code/apple/a.py", "/home/invented/code/apple/a.py"),
+        ("/Users/somelogin/a.py", "~/a.py"),
         ("/etc/hosts", "/etc/hosts"),
         ("/srv/home/api/x.py", "/srv/home/api/x.py"),
         ("/etc/root/x", "/etc/root/x"),
         ("/mnt/c/Users/bob/a", "/mnt/c/Users/bob/a"),
         ("/data/people/somebody/a.py", "~/a.py"),
         ("/data/people/somebodyelse/a.py", "/data/people/somebodyelse/a.py"),
-        ("/mnt/data/people/somebody/a.py", "/mnt/data/people/~/a.py"),
-        ("/srv/somelogin/a.py", "/srv/~/a.py"),
+        ("/srv/somelogin/a.py", "/srv/somelogin/a.py"),
         ("a`b", "a'b"),
         ("src/a.py", "src/a.py"),
     ],
@@ -277,6 +274,9 @@ def test_files_do_not_name_the_user(path, shown):
     [
         (failure("make", ""), "- `make`"),
         (failure("", "bad"), "- `Bash` — `bad`"),
+        (failure("", "a `` b"), "- `Bash` — ``` a `` b ```"),
+        (Call("", "", True, "a `` b", ()), "- `(nothing)` — ``` a `` b ```"),
+        (failure("\x07", "\n"), "- `(nothing)` — `(nothing)`"),
         (failure("make\nx", "a\n## Forged\nb"), "- `make x` — `a ## Forged b`"),
     ],
 )
@@ -292,14 +292,15 @@ def test_failures(call, line):
         ("/x/app", ", in the folder `app`"),
         ("/", ""),
         (None, ""),
-        ("/home/invented", ", in the home folder"),
+        ("/home/invented", ", in the folder `invented`"),
+        ("/home/somelogin", ", in the home folder"),
         (f"/x/{EMAIL}", f", in the folder `{ADDRESS}`"),
         (f"/x/key-{SECRET}", f", in the folder `key-{HIDDEN}`"),
         ("/x/a`b\n## Forged\x07", ", in the folder `a'b ## Forged`"),
         ("/data/people/somebody", ", in the home folder"),
         ("/srv/somebody", ", in the home folder"),
         ("/srv/somelogin", ", in the home folder"),
-        ("/home/invented/code/somebody", ""),
+        ("/home/somelogin/code/somebody", ""),
         ("/x/-data-people-somebody-code-app", ", in the folder `-~-code-app`"),
         ("/x/a\udcffb", ", in the folder `a\ufffdb`"),
     ],
@@ -313,7 +314,7 @@ def test_the_folder(cwd, where):
 OWN_FILE = "(a file in the tool's own folder)"
 
 
-@pytest.mark.parametrize("home", ["/data/people/somebody", "/home/invented"])
+@pytest.mark.parametrize("home", ["/data/people/somebody", "/home/somelogin"])
 def test_files_of_the_tools_themselves_are_not_named(home):
     names = [
         *(".claude/x/y.md", ".claude-work/x", ".claude.json", ".codex/a", ".codex-b/a"),
@@ -328,9 +329,9 @@ def test_files_of_the_tools_themselves_are_not_named(home):
 
 
 def test_files_of_the_tools_in_a_session_held_in_the_home():
-    call = touch("/home/invented/.claude/x", ".codex/x", "/home/invented/a")
+    call = touch("/home/somelogin/.claude/x", ".codex/x", "/home/somelogin/a")
 
-    text = text_of(talk("goal", cwd="/home/invented", calls=(call,)))
+    text = text_of(talk("goal", cwd="/home/somelogin", calls=(call,)))
 
     assert section(text, "Files touched") == f"- {OWN_FILE}\n- `a`\n"
 
@@ -339,17 +340,34 @@ def test_files_of_the_tools_in_a_session_held_in_the_home():
     ("text", "shown"),
     [
         ("cd /data/people/somebody/x && ls", "cd ~/x && ls"),
-        ("cd /home/bob and '/Users/bob' (/root)", "cd ~ and '~' (~)"),
-        ("see /home/bob.", "see ~."),
-        ("PATH=/home/bob/bin:/root/bin", "PATH=~/bin:~/bin"),
-        ("/srv/home/bob/x /etc/root/x", "/srv/home/bob/x /etc/root/x"),
-        ("/data/people/somebody-else", "/data/people/somebody-else"),
+        ("cd /home/somelogin and '/Users/somelogin'", "cd ~ and '~'"),
+        ("see /home/somelogin.", "see ~."),
+        ("PATH=/home/somelogin/bin:/home/somelogin", "PATH=~/bin:~"),
+        # Inside a longer path
+        ("file:///home/somelogin/a", "file://~/a"),
+        ("-I/data/people/somebody/include", "-I~/include"),
+        ("/mnt/c/Users/somelogin/a", "~/a"),
+        ("../../home/somelogin/a", "../..~/a"),
+        ("/System/Volumes/Data/Users/somelogin", "/System/Volumes/Data~"),
+        ("/media/somelogin/disk", "~/disk"),
+        ("/run/media/somelogin/disk", "~/disk"),
         ("p/-data-people-somebody-code-x/s.jsonl", "p/-~-code-x/s.jsonl"),
-        ("https://host.invalid/somelogin/x", "https://host.invalid/~/x"),
-        ("/srv/somelogin", "/srv/~"),
-        ("somelogin/x", "~/x"),
-        ("somelogin said /somelogin.txt", "somelogin said /somelogin.txt"),
-        ("the home is /home/", "the home is /home/"),
+        *(
+            (text, text)
+            for text in (
+                # Other names
+                "/home/linuxbrew/.linuxbrew /Users/Shared/x /home/about",
+                "GET /home/dashboard and /home/alice/x and /root/x",
+                "/home/somelogin-2/x /home/somelogin.old /home/somelogins",
+                "/data/people/somebody-else",
+                "x-data-people-somebodyelse",
+                # The login name elsewhere
+                "/usr/lib/somelogin github.com/somelogin/repo",
+                "origin/somelogin/fix somelogin/x /somelogin",
+                "/srv/somebody/x",
+                "the home is /home/",
+            )
+        ),
     ],
 )
 def test_no_text_names_the_home(text, shown):
@@ -384,13 +402,23 @@ def test_a_home_that_names_nobody(home, monkeypatch):
     assert section(text_of(talk(goal)), "Goal") == f"> {goal}\n"
 
 
+def test_a_folder_named_root_is_not_taken_for_the_home(monkeypatch):
+    monkeypatch.setenv("HOME", "/root")
+    monkeypatch.setenv("LOGNAME", "root")
+
+    assert ", in the folder `root`." in text_of(talk("goal", cwd="/srv/root"))
+    assert ", in the home folder." in text_of(talk("goal", cwd="/root"))
+
+
 def test_no_name_for_the_user(monkeypatch):
     def unknown():
         raise KeyError("no such user")
 
     monkeypatch.setattr("getpass.getuser", unknown)
 
-    assert section(text_of(talk("/srv/somelogin")), "Goal") == "> /srv/somelogin\n"
+    text = text_of(talk("/data/people/somebody/a /home/somebody/a"))
+
+    assert section(text, "Goal") == "> ~/a ~/a\n"
 
 
 def test_agy():

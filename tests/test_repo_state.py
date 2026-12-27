@@ -415,7 +415,19 @@ def test_a_repository_inside_cannot_make_git_run_anything(home, repo):
     assert not mark.exists()
 
 
-def test_an_older_git_cannot_be_made_to_fetch(home, repo, monkeypatch):
+@pytest.mark.parametrize(
+    ("settings", "program"),
+    [
+        ({"remote.origin.url": "ssh://host.invalid/x"}, "core.sshCommand"),
+        # Protocols that git looks up as its own commands, and so as aliases
+        ({"remote.origin.url": "::x"}, "alias.remote-"),
+        ({"remote.origin.url": "x", "remote.origin.vcs": ""}, "alias.remote-"),
+        ({"remote.origin.url": "x", "remote.origin.vcs": "none"}, "alias.remote-none"),
+    ],
+)
+def test_an_older_git_cannot_be_made_to_fetch(
+    home, repo, monkeypatch, settings, program
+):
     """One that does not know the variable against fetching what is missing."""
     (repo / "file").touch()
     git(repo, "add", ".")
@@ -429,8 +441,8 @@ def test_an_older_git_cannot_be_made_to_fetch(home, repo, monkeypatch):
         "core.repositoryFormatVersion": "1",
         "extensions.partialClone": "origin",
         "remote.origin.promisor": "true",
-        "remote.origin.url": "ssh://host.invalid/x",
-        "core.sshCommand": _runs(repo, mark),
+        program: "!" * program.startswith("alias") + _runs(repo, mark),
+        **settings,
     }.items():
         git(repo, "config", name, value)
     older = home / "bin" / "git"
@@ -459,6 +471,28 @@ def test_a_huge_subject_is_not_held(home, repo):
     assert commits[0].endswith(" short")
     assert commits[1].endswith("word…")
     assert peak < 2_000_000
+
+
+def test_very_many_changes_are_counted(home, repo, monkeypatch):
+    """More than what other commands may print."""
+    name = " word" * 48
+    script = (
+        "if 'rev-parse' in sys.argv:\n"
+        f"    print({str(repo)!r})\n"
+        "if 'log' in sys.argv:\n"
+        "    print('abc1234\\tfirst', end='')\n"
+        "if 'status' in sys.argv:\n"
+        "    print('# branch.oid abc', '# branch.head main', sep='\\0', end='\\0')\n"
+        f"    print(*(f'? {{n:05}}{name}' for n in range(45_000)), sep='\\0', end='\\0')"
+    )
+    fake_tool(home, "git", script)
+    monkeypatch.setenv("PATH", f"{home / 'bin'}:/usr/bin:/bin")
+
+    state = repo_state(repo)
+
+    assert (state.branch, state.commits) == ("main", ("abc1234 first",))
+    assert [line[:7] for line in state.changed] == [f"? {n:05}" for n in range(25)]
+    assert state.more_changed == 45_000 - 25
 
 
 def test_far_too_much_output_is_not_held(home, repo, monkeypatch):

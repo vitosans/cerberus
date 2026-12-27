@@ -6,6 +6,7 @@ import subprocess
 import sys
 import threading
 import time
+import tracemalloc
 import unicodedata
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -1091,6 +1092,31 @@ def test_run_tool_stops_a_program_that_prints_too_much(home, path):
 
     assert time.monotonic() - start < 3
     assert_stops(*read_pids(home / "pids"))
+
+
+def test_run_tool_reads_no_more_after_the_limit(home, path):
+    """Not even from a child that left the group and goes on printing."""
+    child = (
+        "import sys, time\n"
+        "end = time.time() + 5\n"
+        "while time.time() < end:\n"
+        "    sys.stdout.write('x' * 1_000_000)\n"
+        "    time.sleep(0.01)\n"
+    )
+    script = (
+        "import subprocess, time\n"
+        f"subprocess.Popen([sys.executable, '-c', {child!r}], start_new_session=True)\n"
+        "time.sleep(20)"
+    )
+    fake_tool(home, "talker", script)
+
+    tracemalloc.start()
+    with pytest.raises(UsageError, match="printed too much"):
+        run_tool(("talker",), dict(os.environ), 10, most_output=1_000_000)
+    peak = tracemalloc.get_traced_memory()[1]
+    tracemalloc.stop()
+
+    assert peak < 5_000_000
 
 
 def test_run_tool_with_a_limit_still_times_out(home, path):

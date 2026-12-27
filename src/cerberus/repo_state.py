@@ -5,6 +5,7 @@ a program, and nothing that uses the network.
 """
 
 import os
+import secrets
 import shutil
 import time
 from collections.abc import Callable
@@ -22,6 +23,8 @@ _MAX_NAME = 200  # of a branch
 _MAX_PATH = 200
 _MAX_SUBJECT = 120
 _MAX_OUTPUT = 8 * 1024 * 1024  # bytes of one command
+_MAX_STATUS = 64 * 1024 * 1024  # which has a line for each change
+_MAX_HEADERS = 10  # of the status, which has at most five
 
 _NOT_INSTALLED = "git is not installed"
 _TOO_SLOW = "git did not answer in time"
@@ -128,18 +131,25 @@ def _environment() -> dict[str, str]:
         "GIT_TERMINAL_PROMPT": "0",
         "GIT_PAGER": "cat",
         # What a partial clone lacks stays missing. A git before 2.44 does not
-        # know the first, but may then use no protocol to fetch it.
+        # know the first, but may then use no protocol to fetch it. Any name that
+        # a repository can guess, even an empty one, it could make an alias of.
         "GIT_NO_LAZY_FETCH": "1",
-        "GIT_ALLOW_PROTOCOL": "",
+        "GIT_ALLOW_PROTOCOL": secrets.token_hex(16),
         "LC_ALL": "C",
     }
 
 
-def _run_git(folder: str, deadline: float, env: dict[str, str], *args: str) -> bytes:
+def _run_git(
+    folder: str,
+    deadline: float,
+    env: dict[str, str],
+    *args: str,
+    most_output: int = _MAX_OUTPUT,
+) -> bytes:
     left = deadline - time.monotonic()
     if left <= 0:
         raise UsageError("timed out")
-    return run_tool(("git", *_READ_ONLY, "-C", folder, *args), env, left, _MAX_OUTPUT)
+    return run_tool(("git", *_READ_ONLY, "-C", folder, *args), env, left, most_output)
 
 
 def _without_filters(config: bytes) -> dict[str, str]:
@@ -162,13 +172,16 @@ def _without_filters(config: bytes) -> dict[str, str]:
 
 
 def _read_state(git: _Git) -> RepoState:
-    entries = [entry for entry in git(*_STATUS).split(b"\0") if entry]
+    status = git(*_STATUS, most_output=_MAX_STATUS)
+    # The rest stays unread. It is only counted: a NUL ends each entry.
+    entries = status.split(b"\0", _MAX_HEADERS + _MAX_CHANGED)[:-1]
     headers = dict(
         entry.removeprefix(b"# branch.").split(b" ", 1)
         for entry in entries
         if entry.startswith(b"# branch.")
     )
     changes = [entry for entry in entries if not entry.startswith(b"#")]
+    all_changes = status.count(b"\0") - (len(entries) - len(changes))
     ahead, behind = _counts(headers.get(b"ab"))
     branch, upstream = headers[b"head"], headers.get(b"upstream")
     return RepoState(
@@ -177,7 +190,7 @@ def _read_state(git: _Git) -> RepoState:
         ahead=ahead,
         behind=behind,
         changed=tuple(_change(entry) for entry in changes[:_MAX_CHANGED]),
-        more_changed=max(0, len(changes) - _MAX_CHANGED),
+        more_changed=max(0, all_changes - _MAX_CHANGED),
         commits=() if headers[b"oid"] == b"(initial)" else _commits(git(*_LOG)),
     )
 

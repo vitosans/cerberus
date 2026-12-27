@@ -7,7 +7,7 @@ or for a brief marker.
 import getpass
 import re
 from bisect import bisect_left
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -28,12 +28,14 @@ _SPEAKERS = {"user": "**You:**", "assistant": "**Assistant:**"}
 _MARKER_START = "<!-- cerberus-brief"
 # Where a path starts: not inside another one.
 _PATH_START = r"(?<![^\s\"'`=:(,;<>\[{|&])"
-_PART_END = r"(?![\w-]|\.\w)"
-_HOME_FOLDER = rf"(?:/var)?/(?:home|Users)/\w(?:[\w.+@-]*\w)?{_PART_END}"
+_PART_END = r"(?![\w@+-]|\.\w)"
+# What holds a folder named after the user's login, on this computer or a disk.
+_HOME_PARENTS = r"(?:/mnt/[A-Za-z]/Users|/run/media|/media|/home|/Users)"
 _TOOL_FOLDER = re.compile(
     r"~/(?:\.claude[^/]*|\.codex[^/]*|\.gemini|\.config/cerberus"
     r"|\.local/state/cerberus)(?:/|$)"
 )
+_NOTHING = "(nothing)"  # an empty code span would be no span
 _TOOL_FILE = "(a file in the tool's own folder)"
 _NO_GOAL = "Not stated: the session has no message from you."
 _NOTICE = (
@@ -143,31 +145,31 @@ def _left_out(heading: str, note: str, body: str) -> str:
 class _Person:
     """What names the user of this computer in a text."""
 
-    names: frozenset[str]  # of the login and the home folder
+    names: frozenset[str]  # of the login and the home folder, unless root
     patterns: tuple[tuple[re.Pattern, str], ...]  # each with what replaces it
 
     @classmethod
     def current(cls) -> "_Person":
         home = Path.home()
         homes = {path for path in (home, home.resolve()) if path.name}
-        names = {path.name for path in homes}
+        # The longest first, as one can be the start of another.
+        longest_first = sorted(homes, key=lambda path: (-len(str(path)), str(path)))
         try:
-            names.add(getpass.getuser())
+            login = getpass.getuser() or home.name
         except (OSError, LookupError, ImportError):
-            pass  # the home's name has to do
-        names -= {"", "root"}  # which name nobody
-        written = "|".join(re.escape(str(path)) for path in _longest_first(homes))
-        own = f"(?:{written}){_PART_END}|" if written else ""
-        patterns = [(f"{_PATH_START}(?:{own}{_HOME_FOLDER}|/root{_PART_END})", "~")]
+            login = home.name
+        written = [_home_pattern(path) for path in longest_first]
+        if login:
+            written.append(f"{_HOME_PARENTS}/{re.escape(login)}")
+        patterns = [(f"(?:{'|'.join(written)}){_PART_END}", "~")] if written else []
         # As Claude names its folder for a project. "-root" can be an option.
-        for path in _longest_first(path for path in homes if len(path.parts) > 2):
-            encoded = re.sub("[^A-Za-z0-9]", "-", str(path))
-            patterns.append((f"{encoded}(?![A-Za-z0-9])", "-~"))
-        for name in map(re.escape, sorted(names)):
-            part = f"{_PATH_START}{name}(?=/)|(?<=/){name}{_PART_END}"
-            patterns.append((part, "~"))
+        for path in longest_first:
+            if len(path.parts) > 2:
+                encoded = re.sub("[^A-Za-z0-9]", "-", str(path))
+                patterns.append((f"{encoded}(?![A-Za-z0-9])", "-~"))
+        names = {path.name for path in homes} | {login}
         compiled = tuple((re.compile(pattern), new) for pattern, new in patterns)
-        return cls(frozenset(names), compiled)
+        return cls(frozenset(names - {"", "root"}), compiled)
 
     def left_out(self, text: str) -> str:
         """The text with ~ for what names the user. It never gets longer."""
@@ -176,8 +178,11 @@ class _Person:
         return text
 
 
-def _longest_first(paths: Iterable[Path]) -> list[Path]:
-    return sorted(paths, key=lambda path: (-len(str(path)), str(path)))
+def _home_pattern(home: Path) -> str:
+    """Matches it inside a longer path too, unless it is one part, such as /root:
+    that can be a part of any path."""
+    start = _PATH_START if len(home.parts) == 2 else ""
+    return start + re.escape(str(home))
 
 
 def _conversation_without(person: _Person, conversation: Conversation) -> Conversation:
@@ -213,23 +218,23 @@ def _repo_without(
 # Untrusted text
 
 
-def _unmarked(text: str) -> str:
+def unmarked(text: str) -> str:
     """Without a brief marker, which could change a session's label."""
     return text.replace(_MARKER_START, _MARKER_START.replace("<!--", "<!-"))
 
 
 def _quoted(text: str) -> str:
     lines = text.replace("\r\n", "\n").split("\n")
-    return "\n".join(f"> {_unmarked(without_controls(line))}" for line in lines)
+    return "\n".join(f"> {unmarked(without_controls(line))}" for line in lines)
 
 
 def _plain(text: str) -> str:
-    return _unmarked(one_line(text))
+    return unmarked(one_line(text))
 
 
 def _code(text: str) -> str:
     """A code span that no backtick in the text can end."""
-    text = _plain(text)
+    text = _plain(text) or _NOTHING
     longest = max((len(run) for run in re.findall("`+", text)), default=0)
     fence = "`" * (longest + 1)
     space = " " if longest else ""

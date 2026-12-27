@@ -140,6 +140,19 @@ def _kill_group(process: subprocess.Popen) -> None:
         process.kill()
 
 
+def _stop_reading(process: subprocess.Popen) -> None:
+    """Kill the group without reading the rest of what it prints.
+
+    Something that left the group could print without end.
+    """
+    signal_group(process)
+    process.stdout.close()
+    try:
+        process.wait(_DRAIN_WAIT)
+    except subprocess.TimeoutExpired:
+        process.kill()
+
+
 def _spawn(
     argv: Sequence[str], env: Mapping[str, str], pipes: dict
 ) -> subprocess.Popen:
@@ -214,6 +227,7 @@ def run_tool(
     It is killed once it has printed more than most_output bytes, if given.
     """
     pipes = {"stdin": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+    kill = _kill_group if most_output is None else _stop_reading
     with started(argv, env, **pipes) as process:
         try:
             if most_output is None:
@@ -221,10 +235,10 @@ def run_tool(
             else:
                 output = _read_at_most(process, most_output, timeout)
         except subprocess.TimeoutExpired:
-            _kill_group(process)
+            kill(process)
             raise UsageError("timed out") from None
         except BaseException:
-            _kill_group(process)
+            kill(process)
             raise
     if process.returncode != 0:
         raise UsageError(f"{argv[0]} exited with status {process.returncode}")

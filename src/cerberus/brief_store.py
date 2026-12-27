@@ -12,8 +12,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-# _unmarked is private, but there is to be only one way to break a marker.
-from cerberus.brief import Brief, _unmarked
+from cerberus.brief import Brief, unmarked
 from cerberus.models import Label, Session
 from cerberus.output import without_controls
 from cerberus.redact import redact
@@ -58,7 +57,7 @@ def _safe(text: str) -> tuple[str, int]:
     cleaned = (
         part if part in ("\n", "\t") else without_controls(part) for part in parts
     )
-    return _unmarked("".join(cleaned)), hidden
+    return unmarked("".join(cleaned)), hidden
 
 
 def keep(store: Store, brief: Brief, label: Label, source: Session) -> Stored:
