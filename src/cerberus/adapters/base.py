@@ -270,6 +270,10 @@ class Adapter(Protocol):
 
     def resume_args(self, session_id: str) -> tuple[str, ...]: ...
 
+    def prompt_args(self, prompt: str) -> tuple[str, ...]:
+        """To start a new session with this as the first thing said."""
+        ...
+
     def sessions(self, account: Account, cwd: Path | None) -> Iterable[Path]: ...
 
     def read_session(self, path: Path) -> Session | None:

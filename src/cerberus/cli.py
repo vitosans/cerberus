@@ -23,6 +23,8 @@ from cerberus.account_commands import (
 from cerberus.adapters import NoAdapter
 from cerberus.confirm import confirm
 from cerberus.doctor import doctor
+from cerberus.handoff import can_hand_off
+from cerberus.handoff_command import review_handoff
 from cerberus.labels import label_now
 from cerberus.launch import Seen, ToolMissing, login_key, start
 from cerberus.marks import look_for
@@ -103,14 +105,19 @@ def _as_it_is_now(listed: Sequence[Session], wanted: Session) -> Session:
     raise CommandError("That session is no longer in this folder: try again")
 
 
-def _mention_newer(newer: tuple[Account, Session] | None) -> None:
+def _mention_newer(newer: tuple[Account, Session] | None, chosen: Account) -> None:
     if newer is None:
         return
     other, found = newer
     age = age_text(max(0, time.time() - found.updated))
+    hint = (
+        f". To hand it off: cerberus handoff {chosen.name} --from {other.name}"
+        if can_hand_off(other, chosen)
+        else ""
+    )
     warn(
         f"Newer session here: {other.tool}, account {other.name}, {age} ago. To "
-        f"pick it: cerberus sessions {other.name}"
+        f"pick it: cerberus sessions {other.name}{hint}"
     )
 
 
@@ -140,7 +147,7 @@ def _resume(
         raise cannot_list(chosen, error) from error
     if session is None:
         warn(f"No session of {chosen.name} in this folder. Starting a new one.")
-    _mention_newer(newer)
+    _mention_newer(newer, chosen)
     needed = session is not None or store.pin_for(cwd) is not None
     account, seen = recognise(chosen, store, needed=needed)
     if login_key(account) != login_key(chosen):  # the session is not in its folder
@@ -173,6 +180,17 @@ def _sessions(args: argparse.Namespace, store: Store) -> int:
         return 0
     # The account can have changed while the list was open.
     return _resume(find_account(store, account.name), args, cwd, store, wanted)
+
+
+def _handoff(args: argparse.Namespace, store: Store) -> int:
+    cwd = _here()
+    agreed = review_handoff(args.account, args.source, args.session, store, cwd)
+    if agreed is None:
+        say("Not started.")
+        return _FAILED
+    # The account can have changed while the review was open.
+    account = find_account(store, agreed.destination.name)
+    return _start(account, args, cwd, store, {}, handoff=agreed)
 
 
 def _usage_json(account: Account, usage: Usage) -> dict:
@@ -396,6 +414,31 @@ def _add_sessions_command(commands: argparse._SubParsersAction) -> None:
     sessions.set_defaults(handler=_sessions)
 
 
+def _add_handoff_command(commands: argparse._SubParsersAction) -> None:
+    about = "start another account from a brief of where a session here left off"
+    handoff = commands.add_parser(
+        "handoff",
+        help=about,
+        description=f"{about}. The brief is shown first, to view, edit or send. "
+        f"Nothing is sent before that. {_NOT_CHECKED}",
+        usage="cerberus handoff ACCOUNT [--from SOURCE] [--session ID] [-- ARGS]",
+        allow_abbrev=False,
+    )
+    handoff.add_argument("account", metavar="ACCOUNT", help="the account to start")
+    handoff.add_argument(
+        "--from",
+        dest="source",
+        metavar="SOURCE",
+        help="the account whose session it is, if not the pinned or default one",
+    )
+    handoff.add_argument(
+        "--session",
+        metavar="ID",
+        help="the session, or the start of its ID, if not the newest here",
+    )
+    handoff.set_defaults(handler=_handoff, takes_rest=True)
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="cerberus",
@@ -419,6 +462,7 @@ def _parser() -> argparse.ArgumentParser:
         command.add_argument("account", metavar="ACCOUNT", nargs="?")
         command.set_defaults(handler=handler, takes_rest=True)
     _add_sessions_command(commands)
+    _add_handoff_command(commands)
     usage = commands.add_parser(
         "usage", help="limits for every account", allow_abbrev=False
     )

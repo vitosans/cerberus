@@ -11,7 +11,7 @@ import pytest
 from fakes import FakeAdapter, fake_tool
 
 from cerberus.adapters import ADAPTERS, NoAdapter, adapter_for
-from cerberus.launch import build, login_key, start
+from cerberus.launch import Handoff, build, login_key, start
 from cerberus.models import Account, Label, Session, Tool
 from cerberus.policy import Decision
 
@@ -582,3 +582,83 @@ def test_a_slow_check_is_announced_once_on_a_terminal(
     run(account, store, folder, resume=session, content=Label.PERSONAL, answer=True)
     message = f"Checking who is signed in to {account.name}…"
     assert capsys.readouterr().err.count(message) == slow * terminal
+
+
+# Started from a brief
+
+
+@pytest.fixture
+def brief(account, personal):
+    """Of work content, for the personal account, with the question answered."""
+    return Handoff(
+        "the prompt", "0123456789abcdef", Label.WORK, account, personal, agreed=True
+    )
+
+
+def test_a_brief_is_the_last_argument_and_is_logged(
+    account, personal, store, folder, brief, home
+):
+    started = replace(personal, extra_args=("--x",))
+    brief = replace(brief, destination=started)
+    code, exec_, ask = run(started, store, folder, args=["--y"], handoff=brief)
+    assert code == 0 and ask.calls == []
+    assert exec_.calls[0][1] == ["claude", "--x", "--y", "the prompt"]
+    (line,) = crossings(home)
+    assert (line["kind"], line["brief"]) == ("handoff", brief.brief_id)
+    assert "the prompt" not in json.dumps(line)
+
+
+def test_a_crossing_that_nobody_agreed_to_is_asked_about(
+    personal, store, folder, brief, home
+):
+    brief = replace(brief, agreed=False)
+    code, exec_, ask = run(personal, store, folder, handoff=brief)
+    assert code == 1 and exec_.calls == [] and crossings(home) == []
+    assert "work → personal" in "\n".join(ask.calls[0])
+
+
+@pytest.mark.parametrize("unlabelled", ["source", "destination"])
+def test_a_brief_from_or_for_an_unlabelled_account_is_refused(
+    personal, store, folder, brief, home, adapter, unlabelled
+):
+    adapter.identities[personal.name] = (
+        "nobody" if unlabelled == "destination" else personal.identity
+    )
+    account = getattr(brief, unlabelled)
+    identity = "nobody" if unlabelled == "destination" else account.identity
+    unknown = replace(account, label=Label.UNKNOWN, identity=identity)
+    brief = replace(brief, **{unlabelled: unknown})
+    code, exec_, ask = run(personal, store, folder, handoff=brief, answer=True)
+    assert code == 1 and exec_.calls == [] and ask.calls == []
+    assert crossings(home) == []
+
+
+def test_a_login_that_is_not_the_reviewed_one_is_refused(
+    personal, store, folder, brief, home, adapter, capsys
+):
+    """Even if it was seen before, and has the same label."""
+    store.set_identity_label(Tool.CLAUDE, "id-3", Label.PERSONAL)
+    adapter.identities[personal.name] = "id-3"
+    seen = {login_key(personal): personal.identity}
+    code, exec_, ask = run(personal, store, folder, handoff=brief, seen=seen)
+    assert code == 1 and exec_.calls == [] and ask.calls == []
+    assert crossings(home) == []
+    assert "changed" in capsys.readouterr().err
+
+
+def test_only_the_pin_is_asked_about_after_the_crossing(
+    account, personal, store, folder, brief, home
+):
+    store.save_account(account)
+    store.pin(folder, account.name)
+    code, exec_, ask = run(personal, store, folder, handoff=brief)
+    assert code == 1 and exec_.calls == [] and crossings(home) == []
+    ((*lines, _),) = ask.calls
+    assert len(lines) == 1 and "is pinned to" in lines[0]
+    code, exec_, ask = run(personal, store, folder, handoff=brief, answer=True)
+    assert code == 0 and len(ask.calls) == 1 and len(crossings(home)) == 1
+
+
+def test_a_brief_is_no_yes_for_the_session(personal, store, folder, brief, session):
+    assert run(personal, store, folder, handoff=brief)[0] == 0
+    assert not store.has_consent(session.id, personal)

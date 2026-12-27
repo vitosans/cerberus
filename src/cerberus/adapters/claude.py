@@ -530,6 +530,9 @@ class ClaudeAdapter:
     def resume_args(self, session_id: str) -> tuple[str, ...]:
         return ("--resume", check_session_id(session_id))
 
+    def prompt_args(self, prompt: str) -> tuple[str, ...]:
+        return (prompt,)
+
     def sessions(self, account: Account, cwd: Path | None) -> Iterable[Path]:
         """Raises OSError if a folder is there but cannot be listed."""
         projects = account.home / "projects"

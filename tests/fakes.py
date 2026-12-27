@@ -91,6 +91,9 @@ class FakeAdapter:
     def resume_args(self, session_id):
         return ("--resume", session_id)
 
+    def prompt_args(self, prompt):
+        return (prompt,)
+
 
 def fail_open_once(monkeypatch, path: Path) -> None:
     """The next open of path fails as if too many files were open."""

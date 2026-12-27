@@ -13,7 +13,13 @@ from types import MappingProxyType
 from cerberus.adapters import adapter_for, build_env
 from cerberus.confirm import confirm
 from cerberus.models import Account, Label, Session, Tool
-from cerberus.policy import Decision, account_label, decide_resume, decide_start
+from cerberus.policy import (
+    Decision,
+    account_label,
+    decide_handoff,
+    decide_resume,
+    decide_start,
+)
 from cerberus.store import Store
 
 # Logins already read, by login_key.
@@ -35,6 +41,18 @@ class Command:
 
 class ToolMissing(Exception):
     """The tool's program cannot be found."""
+
+
+@dataclass(frozen=True)
+class Handoff:
+    """A brief to start a tool from, as it was reviewed."""
+
+    prompt: str
+    brief_id: str
+    content: Label  # of the session that it was made from
+    source: Account  # this and the destination as whoever was signed in then
+    destination: Account
+    agreed: bool = False  # whether a yes was given to the crossing
 
 
 @dataclass(frozen=True)
@@ -94,8 +112,8 @@ def _read_logins(
     return found
 
 
-def _current(account: Account, store: Store, logins: Seen) -> Account:
-    """The account as whoever is signed in to it."""
+def as_signed_in(account: Account, store: Store, logins: Seen) -> Account:
+    """The account as whoever is signed in to it, who must be in logins."""
     identity = logins[login_key(account)]
     label = account_label(
         account, identity, lambda found: store.identity_label(account.tool, found)
@@ -110,12 +128,12 @@ def _look(
     found = store.pin_for(folder)
     pinned = store.accounts().get(found[1]) if found else None
     logins = _read_logins(account, pinned, seen, quiet=quiet)
-    current = _current(account, store, logins)
+    current = as_signed_in(account, store, logins)
     if found is None:
         return current, None
     if pinned is None:
         return current, _Pin(*found, Label.UNKNOWN, None, exists=False)
-    now = _current(pinned, store, logins)
+    now = as_signed_in(pinned, store, logins)
     return current, _Pin(*found, now.label, now.identity, exists=True)
 
 
@@ -160,20 +178,31 @@ def _pin_line(account: Account, pin: _Pin) -> str:
 
 
 def _record_crossing(
-    store: Store, account: Account, content: Label, resume: Session | None
+    store: Store,
+    account: Account,
+    content: Label,
+    resume: Session | None,
+    handoff: Handoff | None,
 ) -> None:
     """Log a confirmed crossing and, for a session, remember the yes.
 
     A yes is not remembered for a login that could not be read, as it could be
     anyone's.
     """
-    session = {"session": resume.id} if resume else {}
+    what = {"session": resume.id} if resume else {}
+    if handoff:
+        what = {
+            "kind": "handoff",
+            "brief": handoff.brief_id,
+            "source_account": handoff.source.name,
+            "source_account_label": handoff.source.label.value,
+        }
     store.log_crossing(
         source=content.value,
         destination=account.label.value,
         account=account.name,
         tool=account.tool.value,
-        **session,
+        **what,
     )
     if resume and account.identity != "":
         store.add_consent(resume.id, account)
@@ -185,6 +214,7 @@ def _review(
     store: Store,
     resume: Session | None,
     content: Label | None,
+    handoff: Handoff | None,
     seen: Seen,
 ) -> _Review:
     """Apply the policy. Only ALLOW passes silently and REFUSE is never asked."""
@@ -194,11 +224,16 @@ def _review(
     crossing = None
     if resume is not None or content is not None:
         moving = Label.UNKNOWN if content is None else content
-        consented = resume is not None and store.has_consent(resume.id, current)
-        decisions.append(decide_resume(moving, current.label, consented))
+        if handoff:
+            source = handoff.source.label
+            decisions.append(decide_handoff(moving, source, current.label))
+        else:
+            consented = resume is not None and store.has_consent(resume.id, current)
+            decisions.append(decide_resume(moving, current.label, consented))
         if decisions[-1] is not Decision.ALLOW:
             crossing = moving
-            lines = _crossing_lines(current, moving, resume)
+            if not (handoff and handoff.agreed):
+                lines = _crossing_lines(current, moving, resume)
     if pin:
         decisions.append(decide_start(current.label, pin.label))
         if decisions[-1] is not Decision.ALLOW:
@@ -215,31 +250,39 @@ def _approved(
     store: Store,
     resume: Session | None,
     content: Label | None,
+    handoff: Handoff | None,
     ask: Callable[[Sequence[str]], bool],
     seen: Seen,
     declined: Callable[[Label], object],
 ) -> bool:
-    """Ask at most once about the pin and the crossing together."""
+    """Ask at most once about the pin and the crossing together.
+
+    A crossing is only logged here, once nothing more can refuse the start.
+    """
     if resume is None and content is None and store.pin_for(folder) is None:
         return True  # nothing depends on who is signed in
-    review = _review(account, folder, store, resume, content, seen)
+    if handoff:
+        seen = {}  # the review can have been open for long
+    review = _review(account, folder, store, resume, content, handoff, seen)
+    if handoff and review.account != handoff.destination:
+        _report("Refused: the account or its login changed since the review.")
+        return False
     if review.refused:
         _report("Refused: these labels may not be mixed.")
         return False
-    if not review.lines:
-        return True
-    if not ask([*review.lines, "Start anyway?"]):
-        _report("Not started.")
-        if resume and review.crossing is not None:
-            declined(review.account.label)
-        return False
-    # The yes covers the logins it was asked about, and no others.
-    now = _look(account, folder, store, {}, quiet=True)
-    if now != (review.account, review.pin):
-        _report("Refused: the login changed while the question was open.")
-        return False
+    if review.lines:
+        if not ask([*review.lines, "Start anyway?"]):
+            _report("Not started.")
+            if resume and review.crossing is not None:
+                declined(review.account.label)
+            return False
+        # The yes covers the logins it was asked about, and no others.
+        now = _look(account, folder, store, {}, quiet=True)
+        if now != (review.account, review.pin):
+            _report("Refused: the login changed while the question was open.")
+            return False
     if review.crossing is not None:
-        _record_crossing(store, review.account, review.crossing, resume)
+        _record_crossing(store, review.account, review.crossing, resume, handoff)
     return True
 
 
@@ -286,6 +329,7 @@ def start(
     *,
     resume: Session | None = None,
     content: Label | None = None,
+    handoff: Handoff | None = None,
     seen: Seen = MappingProxyType({}),
     declined: Callable[[Label], object] = lambda label: None,
     exec_: Callable = os.execvpe,
@@ -295,23 +339,32 @@ def start(
 
     A login in seen is not read again before the question, only after a yes.
     declined is called after a no to the session, with the account's label now.
+    With a handoff its brief is the first prompt. Then the logins are always read
+    again, must be those of its review, and a crossing that was agreed to there
+    is not asked about again.
     Returns only if refused or the folder cannot be used (1), the program
     cannot be run (126) or it is missing (127). A stand-in exec_ that returns
-    gives 0. Raises ValueError for a session of another tool.
+    gives 0. Raises ValueError for a session of another tool, or with a handoff.
     """
+    if resume and handoff:
+        raise ValueError("cannot resume a session and start from a brief at once")
     if resume and resume.tool is not account.tool:
         raise ValueError(
             f"cannot resume a {resume.tool.value} session with {account.tool.value}"
         )
     adapter = adapter_for(account.tool)
     resumed = adapter.resume_args(resume.id) if resume else ()
-    command = build(account, (*resumed, *args), os.environ)
+    prompted = adapter.prompt_args(handoff.prompt) if handoff else ()
+    command = build(account, (*resumed, *args, *prompted), os.environ)
     try:
         program = find_program(adapter.binary, command.env)
     except ToolMissing as error:
         _report(str(error))
         return _MISSING
-    if not _approved(account, cwd, store, resume, content, ask, seen, declined):
+    content = handoff.content if handoff else content
+    if not _approved(
+        account, cwd, store, resume, content, handoff, ask, seen, declined
+    ):
         return _REFUSED
     if command.removed:
         _report(f"Removed inherited variables: {', '.join(command.removed)}")

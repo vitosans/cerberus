@@ -1,7 +1,8 @@
 import pytest
 
+from cerberus.adapters import adapter_for
 from cerberus.adapters.base import BRIEF_MARKER, FirstMessage, title_line
-from cerberus.models import Label
+from cerberus.models import Label, Tool
 from cerberus.output import clean
 
 WORK = "<!-- cerberus-brief id=b1 label=work -->"
@@ -71,3 +72,15 @@ def test_a_title_that_is_not_cut_or_has_no_address_stays():
     short = "ask jane@secret.example"
     assert title_line(short) == short
     assert title_line("a@b " + "x" * 90) == "a@b " + "x" * 76
+
+
+def test_the_first_prompt_is_one_argument_of_claude_and_codex():
+    for tool in (Tool.CLAUDE, Tool.CODEX):
+        assert adapter_for(tool).prompt_args("<!-- a -->\nb  c") == (
+            "<!-- a -->\nb  c",
+        )
+
+
+def test_agy_takes_no_first_prompt_yet():
+    with pytest.raises(NotImplementedError):
+        adapter_for(Tool.AGY).prompt_args("hello")

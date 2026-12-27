@@ -303,6 +303,9 @@ class AgyAdapter:
     def resume_args(self, session_id: str) -> tuple[str, ...]:
         return ("--conversation", check_session_id(session_id))
 
+    def prompt_args(self, prompt: str) -> tuple[str, ...]:
+        raise NotImplementedError("agy cannot be started with a prompt yet")
+
     def conversations(
         self, account: Account, cwd: Path | None
     ) -> dict[Path, Conversation]:
