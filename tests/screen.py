@@ -130,22 +130,26 @@ resource.setrlimit(resource.RLIMIT_CORE, (1, 1))  # the least: no core is made
 from cerberus import cli, picker, picker_command, terminal
 {setup}
 print("$ cerberus", flush=True)
-sys.exit(cli.main([]))
+sys.exit(cli.main({argv!r}))
 """
 
 
 class Running:
-    """`cerberus` without arguments, in a terminal of its own."""
+    """`cerberus`, without arguments unless given, in a terminal of its own."""
 
-    def __init__(self, folder, setup="", columns=80, lines=24, **env):
+    def __init__(self, folder, setup="", columns=80, lines=24, argv=(), **env):
         self.screen, self.output = Screen(columns, lines), b""
         self.master, self.slave = os.openpty()
         self._set_size(columns, lines)
         self.modes = termios.tcgetattr(self.slave)
         env = {**os.environ, "TERM": "xterm", "LC_ALL": "C.UTF-8", **env}
-        argv = [sys.executable, "-c", CHILD.format(setup=setup), str(self.slave)]
+        code = CHILD.format(setup=setup, argv=list(argv))
         self.process = subprocess.Popen(
-            argv, cwd=folder, env=env, pass_fds=(self.slave,), start_new_session=True
+            [sys.executable, "-c", code, str(self.slave)],
+            cwd=folder,
+            env=env,
+            pass_fds=(self.slave,),
+            start_new_session=True,
         )
 
     def _set_size(self, columns, lines):

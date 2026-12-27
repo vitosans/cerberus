@@ -354,7 +354,7 @@ later = {later!r}
 picker.time = types.SimpleNamespace(
     time=lambda: 5000 if os.path.exists(later) else 1000
 )
-picker._REDRAW_EVERY = 0.05
+picker.REDRAW_EVERY = 0.05
 def gather(accounts, store, children, report):
     first, last = Window("first", 10, None, 4000), Window("last", 20, None, 6000)
     report("claude-work", Usage((first, last), measured_at=1000))

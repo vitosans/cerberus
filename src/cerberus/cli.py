@@ -33,6 +33,7 @@ from cerberus.output import age_text, clean, say, warn
 from cerberus.picker_command import can_draw, choose
 from cerberus.pins import pin_question, unpin_question
 from cerberus.sessions import SessionIndex
+from cerberus.sessions_command import cannot_list, choose_session
 from cerberus.store import Store, StoreError
 from cerberus.usage import gather, table, unexpired
 from cerberus.usage_bars import EMPTY, FULL, LEAST_WIDTH, bars
@@ -95,19 +96,36 @@ def _name_older(
     )
 
 
-def _continue(args: argparse.Namespace, store: Store) -> int:
-    cwd = _here()
-    chosen, _ = resolve_account(store, args.account, cwd)
+def _wanted_first(listed: Sequence[Session], wanted: Session) -> Sequence[Session]:
+    """The wanted session as it is now, and those older than it."""
+    for number, session in enumerate(listed):
+        if (session.id, session.path) == (wanted.id, wanted.path):
+            return listed[number:]
+    raise CommandError("That session is no longer in this folder: try again")
+
+
+def _resume(
+    chosen: Account,
+    args: argparse.Namespace,
+    cwd: Path,
+    store: Store,
+    wanted: Session | None = None,
+) -> int:
+    """Resume the wanted session, or else the newest, or start a new one.
+
+    Everything is read again here, as the list that wanted was chosen from can
+    have been open for long.
+    """
     index = SessionIndex(store)
     try:
         listed, own_paths = index.list_with_files(chosen, cwd)
+        if wanted is not None:
+            listed = _wanted_first(listed, wanted)
         session, *older = listed or [None]
         since = session.updated if session else 0
         newer = index.latest_elsewhere(cwd, chosen, since, own_paths=own_paths)
     except OSError as error:
-        raise CommandError(
-            f"cannot list the sessions of {chosen.name}: {error}"
-        ) from error
+        raise cannot_list(chosen, error) from error
     if session is None:
         warn(f"No session of {chosen.name} in this folder. Starting a new one.")
     if newer:
@@ -130,6 +148,22 @@ def _continue(args: argparse.Namespace, store: Store) -> int:
 
     given = {"resume": session, "content": content, "declined": declined}
     return _start(account, args, cwd, store, seen, **given)
+
+
+def _continue(args: argparse.Namespace, store: Store) -> int:
+    cwd = _here()
+    chosen, _ = resolve_account(store, args.account, cwd)
+    return _resume(chosen, args, cwd, store)
+
+
+def _sessions(args: argparse.Namespace, store: Store) -> int:
+    cwd = _here()
+    account, _ = resolve_account(store, args.account, cwd)
+    wanted = choose_session(account, args.json, store, cwd)
+    if wanted is None:
+        return 0
+    # The account can have changed while the list was open.
+    return _resume(find_account(store, account.name), args, cwd, store, wanted)
 
 
 def _usage_json(account: Account, usage: Usage) -> dict:
@@ -340,6 +374,19 @@ def _add_doctor_command(commands: argparse._SubParsersAction) -> None:
     check.set_defaults(handler=doctor)
 
 
+def _add_sessions_command(commands: argparse._SubParsersAction) -> None:
+    about = "list this folder's sessions, to pick one to resume"
+    sessions = commands.add_parser(
+        "sessions",
+        help=about,
+        description=f"{about}. Without a terminal, or with --json, it only prints them",
+        allow_abbrev=False,
+    )
+    sessions.add_argument("account", metavar="ACCOUNT", nargs="?")
+    sessions.add_argument("--json", action="store_true", help="print them as JSON")
+    sessions.set_defaults(handler=_sessions)
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="cerberus",
@@ -362,6 +409,7 @@ def _parser() -> argparse.ArgumentParser:
         )
         command.add_argument("account", metavar="ACCOUNT", nargs="?")
         command.set_defaults(handler=handler, takes_rest=True)
+    _add_sessions_command(commands)
     usage = commands.add_parser(
         "usage", help="limits for every account", allow_abbrev=False
     )

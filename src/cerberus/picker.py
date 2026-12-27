@@ -22,8 +22,8 @@ from cerberus.usage_bars import CELLS, bar, tightest_first
 from cerberus.usage_table import columns, cut, limits_line, pad, text_width
 
 _HELP = "↑↓ choose  ⏎ start  c continue  p pin  d default  q quit"
-_POINTER, _NO_POINTER = " ▸ ", "   "
-_SELECTED, _PLAIN = "\x1b[1;36m", "\x1b[0m"
+POINTER, NO_POINTER = " ▸ ", "   "
+SELECTED, PLAIN = "\x1b[1;36m", "\x1b[0m"
 _GAP = "  "
 _FEWEST_ROWS = 3  # to show before anything around them
 _MOST_AROUND = 5  # header, help, message and two empty lines
@@ -33,7 +33,7 @@ _ROOM_BESIDE_LONG, _ROOM_BESIDE_SHORT = 44, 24
 _BARS_FROM = 97  # columns for a row, so that its text keeps about 75
 _CLOSE_WAIT = 1.0
 # Seconds, so that ages and limits that have reset are kept up to date.
-_REDRAW_EVERY = 60
+REDRAW_EVERY = 60
 
 Report = Callable[[str, Usage], None]
 
@@ -68,7 +68,7 @@ class State:
     asking_action: Action = Action.PIN_AGREED
 
 
-_MOVES = {"up": -1, "k": -1, "down": 1, "j": 1}
+MOVES = {"up": -1, "k": -1, "down": 1, "j": 1}
 _ACTIONS = {
     "enter": Action.START,
     "c": Action.CONTINUE,
@@ -86,8 +86,8 @@ def on_key(state: State, key: str) -> tuple[State, Action | None]:
         return state, Action.QUIT
     if not state.rows:
         return state, None
-    if key in _MOVES:
-        selected = (state.selected + _MOVES[key]) % len(state.rows)
+    if key in MOVES:
+        selected = (state.selected + MOVES[key]) % len(state.rows)
         return replace(state, selected=selected), None
     return state, _ACTIONS.get(key)
 
@@ -192,9 +192,25 @@ def _paint(line: str, usage: Usage | None, selected: bool, has_bars: bool) -> st
     parts = line.partition(bar(window, color=False)) if window else (line, "", "")
     before, found, after = parts
     if selected:
-        before = f"{_SELECTED}{before}{_PLAIN}"
-        after = f"{_SELECTED}{after}{_PLAIN}" if after else ""
+        before = f"{SELECTED}{before}{PLAIN}"
+        after = f"{SELECTED}{after}{PLAIN}" if after else ""
     return before + (bar(window, color=True) if found else "") + after
+
+
+def what_fits(
+    choices: Sequence[tuple[list[str], list[str]]], rows: int, height: int
+) -> tuple[list[str], list[str]] | None:
+    """The first choice of lines above and below that leaves room for some rows."""
+    fewest = min(rows, _FEWEST_ROWS)
+    for above, below in choices:
+        if height - len(above) - len(below) >= fewest:
+            return above, below
+    return None
+
+
+def first_shown(selected: int, rows: int, room: int) -> int:
+    """Where to scroll to, so that the selected row is in the room there is."""
+    return max(0, min(selected - room // 2, rows - room))
 
 
 def _around(state: State, height: int) -> tuple[list[str], list[str]]:
@@ -206,10 +222,8 @@ def _around(state: State, height: int) -> tuple[list[str], list[str]]:
         (header, [*message, f" {_HELP}"]),
         ([], message),
     )
-    fewest = min(len(state.rows), _FEWEST_ROWS)
-    for above, below in choices:
-        if height - len(above) - len(below) >= fewest:
-            return above, below
+    if fitting := what_fits(choices, len(state.rows), height):
+        return fitting
     # A confirmation question must never be hidden while waiting for y.
     if state.asking and message and height >= 1:
         return [], message
@@ -230,14 +244,14 @@ def render(
         height = len(state.rows) + _MOST_AROUND
     above, below = _around(state, height)
     room = max(0, height - len(above) - len(below))
-    first = max(0, min(state.selected - room // 2, len(state.rows) - room))
+    first = first_shown(state.selected, len(state.rows), room)
     lines, usages = [], _limits(state.rows, now)
     row_lines, has_bars = _row_lines(
-        state.rows, now, max(1, width - len(_POINTER)), allow_bars=allow_bars
+        state.rows, now, max(1, width - len(POINTER)), allow_bars=allow_bars
     )
     for index, line in list(enumerate(row_lines))[first : first + room]:
         selected = index == state.selected
-        line = cut((_POINTER if selected else _NO_POINTER) + line, width).rstrip()
+        line = cut((POINTER if selected else NO_POINTER) + line, width).rstrip()
         lines.append(_paint(line, usages[index], selected, has_bars) if color else line)
     return [
         *(cut(line, width) for line in above),
@@ -328,7 +342,7 @@ def _choose(
         )
         tty.draw(lines)
         refresh.start_once()
-        keys = tty.keys(_REDRAW_EVERY)
+        keys = tty.keys(REDRAW_EVERY)
         state = refresh.update(state)
         for key in keys:
             if key == "ctrl-c":
