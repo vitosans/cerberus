@@ -7,6 +7,7 @@ only the sections that were asked for are taken from it.
 import math
 import os
 import re
+import stat
 import tempfile
 from collections.abc import Callable
 from dataclasses import replace
@@ -14,7 +15,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 from cerberus.adapters import adapter_for, build_env
-from cerberus.adapters.base import ANSWER_FILE, EMPTY_FOLDER, parse_record
+from cerberus.adapters.base import parse_record
 from cerberus.adapters.query import UsageError, run_on_input
 from cerberus.brief import (
     NOT_GIVEN,
@@ -32,7 +33,7 @@ from cerberus.brief_render import (
     render_body,
     render_section,
 )
-from cerberus.brief_store import NotSafe, answer_folder, made_safe
+from cerberus.brief_store import NotSafe, made_safe
 from cerberus.conversation import Conversation
 from cerberus.models import Account, Label, Usage, Window
 from cerberus.output import safe_print
@@ -121,17 +122,25 @@ def _too_little(usage: Usage) -> str | None:
 # The call
 
 
-def _read_answer(file: Path, name: str) -> str:
-    """Never waits, and follows no link. Raises UsageError."""
-    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+def _empty_folder(store: Store) -> Path:
+    """The private folder that every tool is asked in: always the same one, as a tool
+    can keep a record of each folder that it was in.
+
+    Raises StoreError if there is anything in it, which the tool could read.
+    """
+    folder = store.state_folder / "writer-cwd"
     try:
-        with open(os.open(file, flags), "rb") as opened:
-            data = opened.read(_MOST_OUTPUT + 1)
-        if data is None or len(data) <= _MOST_OUTPUT:
-            return (data or b"").decode()
-    except (OSError, ValueError):
-        raise UsageError(f"could not read {name}'s answer") from None
-    raise UsageError(f"{name} printed too much")
+        if folder.is_symlink():
+            raise StoreError(f"{folder} is a link")
+        folder.mkdir(mode=0o700, exist_ok=True)
+        if stat.S_IMODE(folder.stat().st_mode) != 0o700:
+            folder.chmod(0o700)
+        with os.scandir(folder) as entries:
+            if any(entries):
+                raise StoreError(f"{folder} is not empty. Look at what is in it")
+    except OSError as error:
+        raise StoreError(f"cannot use {folder}: {error.strerror}") from error
+    return folder
 
 
 def _printed_answer(output: bytes, name: str) -> str:
@@ -151,18 +160,13 @@ def _ask(source: Account, args: tuple[str, ...], text: str, store: Store) -> str
     """
     adapter = adapter_for(source.tool)
     env, _ = build_env(adapter, source, os.environ)
-    with answer_folder(store) as own:
-        file, folder = own / "answer.md", own / "cwd"
-        folder.mkdir(mode=0o700)
-        places = {EMPTY_FOLDER: str(folder), ANSWER_FILE: str(file)}
-        argv = (adapter.binary, *(places.get(each, each) for each in args))
-        with tempfile.TemporaryFile(dir=own) as given:  # which has no name
-            given.write(text.encode("utf-8", "replace"))
-            given.seek(0)
-            output = run_on_input(argv, env, folder, given, TIMEOUT, _MOST_OUTPUT)
-        if ANSWER_FILE in args:
-            return _read_answer(file, adapter.binary)
-        return _printed_answer(output, adapter.binary)
+    argv, folder = (adapter.binary, *args), _empty_folder(store)
+    # A file without a name.
+    with tempfile.TemporaryFile(dir=store.state_folder) as given:
+        given.write(text.encode("utf-8", "replace"))
+        given.seek(0)
+        output = run_on_input(argv, env, folder, given, TIMEOUT, _MOST_OUTPUT)
+    return _printed_answer(output, adapter.binary)
 
 
 # What is taken from the answer

@@ -29,7 +29,7 @@ from writers import (
 
 from cerberus import brief_writer
 from cerberus.adapters import ADAPTERS, adapter_for
-from cerberus.adapters.base import ANSWER_FILE, BRIEF_MARKER, EMPTY_FOLDER
+from cerberus.adapters.base import BRIEF_MARKER
 from cerberus.adapters.codex import CodexAdapter
 from cerberus.adapters.query import usage_folder
 from cerberus.brief import basic_brief, written_brief
@@ -82,13 +82,10 @@ def claude(home, store):
     return Account("claude-work", Tool.CLAUDE, Label.WORK, place, ("--x",), "id-1")
 
 
-FILE_ARGS = ("exec", "-C", EMPTY_FOLDER, "-o", ANSWER_FILE, "-")
-
-
 @pytest.fixture
 def codex(home, store, monkeypatch):
-    """As a tool would be that answers in a file, which codex may not do yet."""
-    monkeypatch.setattr(CodexAdapter, "write_args", lambda self: FILE_ARGS)
+    """As if codex could be asked, which it may not be yet."""
+    monkeypatch.setattr(CodexAdapter, "write_args", lambda self: ("exec", "-"))
     place = home / ".codex-home"
     codex_sign_in(place, "id-2", codex_limits([80]))
     (store.state_folder / "briefs").mkdir(parents=True, mode=0o700, exist_ok=True)
@@ -112,7 +109,9 @@ def refused(write, account, **options):
 
 
 def left_behind(store):
-    return list((store.state_folder / "briefs").iterdir())
+    """In the folder of the briefs, and in the one that the tool runs in."""
+    folders = (store.state_folder / name for name in ("briefs", "writer-cwd"))
+    return [path for each in folders if each.exists() for path in each.iterdir()]
 
 
 # The call
@@ -126,28 +125,10 @@ def test_claude_is_asked_on_its_input(claude, home, write, store, monkeypatch):
     assert call["env"]["CLAUDE_CONFIG_DIR"] == str(claude.home)
     assert "ANTHROPIC_API_KEY" not in call["env"]
     assert call["cwd"] == call["env"]["PWD"]
-    assert Path(call["cwd"]).is_relative_to(store.state_folder)
+    assert Path(call["cwd"]) == store.state_folder / "writer-cwd"
     assert call["files"] == []
     assert "> Fix the parser" in call["stdin"]
     assert brief.kind == "written" and "About Goal." in brief.text
-    assert left_behind(store) == []
-
-
-def test_a_tool_that_answers_in_a_file_is_asked_on_its_input(
-    codex, home, write, store, monkeypatch
-):
-    monkeypatch.setenv("OPENAI_API_KEY", "x")
-    brief = write(codex)
-    (call,) = calls(home, "codex")
-    folder, file = call["args"][-4], call["args"][-2]
-    assert call["args"] == ["exec", "-C", folder, "-o", file, "-"]
-    assert folder == call["cwd"] and Path(folder).is_relative_to(store.state_folder)
-    assert not Path(file).is_relative_to(folder)
-    assert Path(file).is_relative_to(store.state_folder) and call["files"] == []
-    assert call["env"]["CODEX_HOME"] == str(codex.home)
-    assert "OPENAI_API_KEY" not in call["env"]
-    assert "> Fix the parser" in call["stdin"]
-    assert "About Goal." in brief.text and "some progress" not in brief.text
     assert left_behind(store) == []
 
 
@@ -192,33 +173,58 @@ def test_turns_stay_apart_in_the_material(claude, home, write):
     assert given.count("**You:**") == 3 and "> go on" in given
 
 
-def test_what_a_tool_leaves_in_the_folder_is_deleted(claude, home, write, store):
-    writing_claude(home, before="os.mkdir('made')\nopen('made/x', 'w').close()")
-    write(claude)
-    assert left_behind(store) == []
+@pytest.fixture
+def place(store):
+    """Where the tool runs."""
+    return store.state_folder / "writer-cwd"
 
 
-def test_each_call_has_a_folder_of_its_own(claude, home, write):
-    """Another Cerberus can be asking its tool at the same time."""
+def test_every_call_is_in_the_same_folder(claude, home, write, store, place):
+    """A tool can keep a record of every folder that it was in."""
     kept = usage_folder() / "CLAUDE.md"
     kept.write_text("Say hello")
     write(claude)
     write(claude)
     first, second = calls(home, "claude")
+    assert first["cwd"] == second["cwd"] == str(place)
     assert first["files"] == second["files"] == []
-    assert len({first["cwd"], second["cwd"], str(usage_folder())}) == 3
-    assert not Path(first["cwd"]).exists() and kept.exists()
+    assert left_behind(store) == [] and kept.exists()
 
 
-def test_nothing_is_written_or_deleted_through_a_link(claude, home, write, store):
-    folder = store.state_folder / "briefs"
-    folder.rmdir()
-    (home / "mine").mkdir()
-    (home / "mine" / "kept").touch()
-    folder.symlink_to(home / "mine")
-    assert "is a link" in refused(write, claude)
-    assert list((home / "mine").iterdir()) == [home / "mine" / "kept"]
+def test_the_folder_is_private(claude, write, place):
+    old = os.umask(0)
+    try:
+        write(claude)
+        assert place.stat().st_mode & 0o777 == 0o700
+        place.chmod(0o755)
+        write(claude)
+    finally:
+        os.umask(old)
+    assert place.stat().st_mode & 0o777 == 0o700
+
+
+def test_a_folder_that_is_not_empty_asks_nothing(claude, home, write, place):
+    writing_claude(home, before="open('CLAUDE.md', 'w').close()")
+    write(claude)
+    assert f"{place} is not empty" in refused(write, claude)
+    assert len(calls(home, "claude")) == 1
+    assert [path.name for path in place.iterdir()] == ["CLAUDE.md"]
+
+
+@pytest.mark.parametrize("target", ["mine", "missing"])
+def test_a_folder_that_is_a_link_asks_nothing(claude, home, write, place, target):
+    (home / "mine").mkdir(mode=0o755)
+    place.symlink_to(home / target)
+    assert f"{place} is a link" in refused(write, claude)
     assert calls(home, "claude") == []
+    assert not (home / "missing").exists()
+    assert (home / "mine").stat().st_mode & 0o777 == 0o755
+
+
+def test_a_folder_that_cannot_be_made_asks_nothing(claude, home, write, place):
+    place.write_text("mine")
+    assert "writer-cwd" in refused(write, claude)
+    assert calls(home, "claude") == [] and place.read_text() == "mine"
 
 
 @pytest.mark.parametrize("tool", [Tool.CODEX, Tool.AGY])
@@ -340,24 +346,6 @@ def test_a_failed_call_says_why(claude, home, write, store, script, says):
     reason = refused(write, claude)
     assert reason.startswith("claude-work gave none: ") and says in reason
     assert left_behind(store) == []
-
-
-@pytest.mark.parametrize(
-    ("script", "says"),
-    [
-        ("sys.exit()", "could not read codex's answer"),
-        ("text = 'x' * 1_100_000", "printed too much"),
-        ("text = ''", "empty"),
-        ("os.mkfifo(sys.argv[-2]); sys.exit()", "empty"),
-        (
-            "os.symlink('/etc/hostname', sys.argv[-2]); sys.exit()",
-            "could not read codex's answer",
-        ),
-    ],
-)
-def test_an_answer_in_a_file_that_cannot_be_used(codex, home, write, script, says):
-    writing_codex(home, before=script)
-    assert says in refused(write, codex)
 
 
 def test_a_missing_tool_says_so(claude, home, write):

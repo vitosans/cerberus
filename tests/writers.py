@@ -72,9 +72,7 @@ def writing_codex(home, text=None, before="", after=""):
         "if sys.argv[1:2] == ['exec']:\n"
         "    text = called()\n"
         f"{_indented(before)}"
-        "    with open(sys.argv[sys.argv.index('-o') + 1], 'w') as file:\n"
-        "        file.write(text)\n"
-        "    print('some progress', flush=True)\n"
+        "    print(json.dumps({'is_error': False, 'result': text}), flush=True)\n"
         f"{_indented(after)}"
         f"else:\n    {STARTED.strip()}\n"
     )

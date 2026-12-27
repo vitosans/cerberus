@@ -11,8 +11,6 @@ import shutil
 import stat
 import tempfile
 import time
-from collections.abc import Iterator
-from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -28,7 +26,8 @@ _SECONDS_PER_DAY = 86_400
 _MOST_TRIES = 5  # to find an ID that is not taken
 _MOST_PASSES = 5  # of made_safe
 
-_OWN_FOLDER = re.compile(r"(?:edit|answer)-[a-z0-9_]{8}")  # as tempfile names it
+# As tempfile names it. An earlier version made one for each answer of a model too.
+_OWN_FOLDER = re.compile(r"(?:edit|answer)-[a-z0-9_]{8}")
 _MENTION = re.compile(r"(?<![^\s\"'`(\[{<>|*,;:=])@+(?=[^\s@])")
 
 _INSTRUCTIONS = """\
@@ -83,25 +82,14 @@ def _checked_folder(store: Store) -> Path:
     return folder
 
 
-def _own_folder(store: Store, kind: str) -> Path:
+def _edit_folder(store: Store) -> Path:
     """A new private folder beside the briefs, which the caller deletes. Raises
     StoreError."""
     briefs = _checked_folder(store)
     try:
-        return Path(tempfile.mkdtemp(prefix=f"{kind}-", dir=briefs))
+        return Path(tempfile.mkdtemp(prefix="edit-", dir=briefs))
     except OSError as error:
         raise StoreError(f"cannot write in {briefs}: {error}") from error
-
-
-@contextmanager
-def answer_folder(store: Store) -> Iterator[Path]:
-    """A private folder for as long as a model is asked for a brief. Raises
-    StoreError."""
-    folder = _own_folder(store, "answer")
-    try:
-        yield folder
-    finally:
-        shutil.rmtree(folder, ignore_errors=True)
 
 
 def made_safe(text: str) -> tuple[str, int]:
@@ -211,7 +199,7 @@ def is_blank(text: str) -> bool:
 def edit_copy(store: Store, stored: Stored) -> Path:
     """A private copy of the brief for an editor. It has a folder of its own, for
     what an editor puts beside it, which the caller deletes. Raises StoreError."""
-    folder = _own_folder(store, "edit")
+    folder = _edit_folder(store)
     copy = folder / "brief.md"
     try:
         write_private_text(copy, stored.text)

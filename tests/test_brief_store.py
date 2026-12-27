@@ -16,7 +16,6 @@ from cerberus.brief import Brief
 from cerberus.brief_store import (
     KEPT_DAYS,
     PROMPT_BYTES,
-    answer_folder,
     clear_old,
     edit_copy,
     fits,
@@ -664,13 +663,12 @@ def test_keeping_a_brief_clears_old_ones(store, stored):
 
 
 def test_what_is_left_of_an_old_answer_is_deleted(store, folder):
-    """As when Cerberus was killed while a model wrote."""
+    """Earlier versions made such a folder for each call."""
     put(store)
-    with answer_folder(store) as own:
-        kept = own.with_name("answer-abcdefgh")
-        own.rename(kept)
+    kept = folder / "answer-abcdefgh"
+    (kept / "cwd").mkdir(parents=True)
     (kept / "answer.md").write_text("x")
-    assert mode(kept) == 0o700 and clear_old(store, time.time()) == 0
+    assert clear_old(store, time.time()) == 0
     old = time.time() - (KEPT_DAYS + 1) * DAY
     os.utime(kept, (old, old))
     assert clear_old(store, time.time()) == 1
