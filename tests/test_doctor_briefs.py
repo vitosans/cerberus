@@ -122,6 +122,17 @@ def test_a_linked_folder_is_not_followed(healthy):
     assert all(c.fix is None for c in found(healthy))
 
 
+def test_a_linked_state_folder_is_not_called_private(healthy):
+    kept(healthy).path.parent.chmod(0o755)
+    elsewhere = healthy.home / "linked-state"
+    healthy.state.rename(elsewhere)
+    healthy.state.symlink_to(elsewhere)
+    (warning,) = details(healthy, "warn")
+    assert "is a link, so it was not checked" in warning
+    assert not any("only you" in each for each in details(healthy, "ok"))
+    assert all(c.fix is None for c in found(healthy))
+
+
 @not_root
 def test_a_folder_that_cannot_be_read(healthy, locked):
     locked(kept(healthy).path.parent)

@@ -52,8 +52,9 @@ def _edits(kept: Kept) -> list[Check]:
 
 def briefs(store: Store) -> list[Check]:
     folder, records = briefs_folder(store), _records(store)
-    if folder.is_symlink():
-        detail = f"{one_line(short(folder))} is a link, so it was not checked"
+    linked = [each for each in (store.state_folder, folder) if each.is_symlink()]
+    if linked:
+        detail = f"{one_line(short(linked[0]))} is a link, so it was not checked"
         return [Check(_NAME, "warn", detail), records]
     if not folder.exists():
         unusable = [records] if records.status != "ok" else []
