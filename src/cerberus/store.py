@@ -38,8 +38,12 @@ class BriefIdTaken(StoreError):
     """Another brief was issued with this ID."""
 
 
+def valid_name(name: str) -> bool:
+    return bool(_NAME.fullmatch(name))
+
+
 def check_name(name: str) -> None:
-    if not _NAME.fullmatch(name):
+    if not valid_name(name):
         raise StoreError(
             f"invalid account name {name!r}: use a-z, 0-9 and '-', "
             "starting with a letter or digit"

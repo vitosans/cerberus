@@ -52,6 +52,29 @@ or, with pipx:
 pipx install git+https://github.com/vitosans/cerberus
 ```
 
+### Tab completion
+
+Cerberus prints its own completion script for bash and zsh. It completes the
+commands, their options and your account names.
+
+For zsh, in `~/.zshrc`, after `compinit`:
+
+```sh
+source <(cerberus completion zsh)
+```
+
+For bash, in `~/.bashrc`:
+
+```sh
+source <(cerberus completion bash)
+```
+
+To avoid starting Cerberus with every new shell, save the script instead: for
+zsh as `_cerberus` in a folder of your `fpath`, for bash as a file your
+`~/.bashrc` sources. Save it again after an update that adds commands.
+
+What follows `--` goes to the tool, so there the shell offers files as usual.
+
 ## Set up your accounts
 
 Each account is a tool, a label and the folder the tool keeps its login in.

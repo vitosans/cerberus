@@ -11,7 +11,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import TextIO
 
-from cerberus import account_commands
+from cerberus import account_commands, completion
 from cerberus.account_commands import (
     HOW_TO_ADD,
     CommandError,
@@ -374,6 +374,38 @@ def _open_picker(store: Store) -> int:
     return args.handler(args, store)
 
 
+def _named(argument: argparse.Action) -> None:
+    """Mark an argument that takes an account's name, for completion."""
+    argument.completes = completion.ACCOUNT
+
+
+def _completion(args: argparse.Namespace, store: Store) -> int:
+    if args.shell == completion.NAMES:
+        names = completion.account_names(store)
+        print("\n".join(names), end="\n" if names else "")
+    else:
+        print(completion.script(args.shell, _parser()), end="")
+    return 0
+
+
+def _add_completion_command(commands: argparse._SubParsersAction) -> None:
+    about = "print a completion script for bash or zsh"
+    command = commands.add_parser(
+        "completion",
+        help=about,
+        description=f"{about}. For bash, in ~/.bashrc: source <(cerberus completion "
+        "bash). For zsh, in ~/.zshrc after compinit: source <(cerberus completion "
+        "zsh). The scripts ask for the account names with: cerberus completion "
+        "accounts",
+        allow_abbrev=False,
+    )
+    shell = command.add_argument(
+        "shell", metavar="SHELL", choices=[*completion.SHELLS, completion.NAMES]
+    )
+    shell.completes = completion.choices(completion.SHELLS)
+    command.set_defaults(handler=_completion)
+
+
 def _add_account_commands(commands: argparse._SubParsersAction) -> None:
     group = commands.add_parser("account", help="manage accounts", allow_abbrev=False)
     actions = group.add_subparsers(required=True, metavar="COMMAND")
@@ -396,7 +428,8 @@ def _add_account_commands(commands: argparse._SubParsersAction) -> None:
     add.add_argument("name", metavar="NAME")
     add.add_argument("--tool", required=True, choices=[tool.value for tool in Tool])
     add.add_argument("--label", required=True, choices=labels)
-    add.add_argument("--home", metavar="PATH", help="the tool's own folder")
+    home = add.add_argument("--home", metavar="PATH", help="the tool's own folder")
+    home.completes = completion.FOLDER
     add.set_defaults(takes_rest=True)
     action("list", account_commands.show, "show every account and its login")
     for name, handler, about in (
@@ -407,7 +440,7 @@ def _add_account_commands(commands: argparse._SubParsersAction) -> None:
         ),
         ("remove", account_commands.remove, "forget an account, keeping its files"),
     ):
-        action(name, handler, about).add_argument("name", metavar="NAME")
+        _named(action(name, handler, about).add_argument("name", metavar="NAME"))
     label = action(
         "label",
         account_commands.set_label,
@@ -415,7 +448,7 @@ def _add_account_commands(commands: argparse._SubParsersAction) -> None:
         "cerberus account label NAME LABEL\n"
         "       cerberus account label --identity TOOL:ID LABEL",
     )
-    label.add_argument("name", metavar="NAME", nargs="?")
+    _named(label.add_argument("name", metavar="NAME", nargs="?"))
     label.add_argument("--identity", metavar="TOOL:ID")
     label.add_argument(
         "label", metavar="LABEL", choices=labels, help="work or personal"
@@ -467,7 +500,7 @@ def _add_sessions_command(commands: argparse._SubParsersAction) -> None:
         description=f"{about}. Without a terminal, or with --json, it only prints them",
         allow_abbrev=False,
     )
-    sessions.add_argument("account", metavar="ACCOUNT", nargs="?")
+    _named(sessions.add_argument("account", metavar="ACCOUNT", nargs="?"))
     sessions.add_argument("--json", action="store_true", help="print them as JSON")
     sessions.set_defaults(handler=_sessions)
 
@@ -484,12 +517,16 @@ def _add_handoff_command(commands: argparse._SubParsersAction) -> None:
         "[-- ARGS]",
         allow_abbrev=False,
     )
-    handoff.add_argument("account", metavar="ACCOUNT", help="the account to start")
-    handoff.add_argument(
-        "--from",
-        dest="source",
-        metavar="SOURCE",
-        help="the account whose session it is, if not the pinned or default one",
+    _named(
+        handoff.add_argument("account", metavar="ACCOUNT", help="the account to start")
+    )
+    _named(
+        handoff.add_argument(
+            "--from",
+            dest="source",
+            metavar="SOURCE",
+            help="the account whose session it is, if not the pinned or default one",
+        )
     )
     handoff.add_argument(
         "--session",
@@ -522,7 +559,7 @@ def _parser() -> argparse.ArgumentParser:
             usage=f"cerberus {name} [ACCOUNT] [-- ARGS]",
             allow_abbrev=False,
         )
-        command.add_argument("account", metavar="ACCOUNT", nargs="?")
+        _named(command.add_argument("account", metavar="ACCOUNT", nargs="?"))
         command.set_defaults(handler=handler, takes_rest=True)
     _add_sessions_command(commands)
     _add_handoff_command(commands)
@@ -535,12 +572,13 @@ def _parser() -> argparse.ArgumentParser:
         "pin", help="show or set the account for this folder", allow_abbrev=False
     )
     choice = pin.add_mutually_exclusive_group()
-    choice.add_argument("account", metavar="ACCOUNT", nargs="?")
+    _named(choice.add_argument("account", metavar="ACCOUNT", nargs="?"))
     choice.add_argument("--clear", action="store_true", help="remove this folder's pin")
     pin.set_defaults(handler=_pin)
     _add_doctor_command(commands)
     _add_account_commands(commands)
     _add_migrate_command(commands)
+    _add_completion_command(commands)
     return parser
 
 
