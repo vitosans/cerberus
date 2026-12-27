@@ -139,21 +139,21 @@ def label(account: Account, ask: Callable[[], Login], store: Store) -> Check:
     """Of the login, or without one that can be read, of the recorded one."""
     found = _signed_in(ask)
     login = (found and found.identity) or account.identity
+    # The identity check has said it already for a login that is not recorded.
+    said = login != account.identity
+    advice = "See identity" if said else label_advice(account, login, store)
     if account.label is Label.UNKNOWN:
-        detail = f"the account has no label. {label_advice(account, login, store)}"
+        detail = f"the account has no label. {advice}"
         return Check("label", "warn", detail)
     if login is None:
         whose = " for its folder" if account.tool is Tool.AGY else ""
         return Check("label", "ok", f"{account.label}{whose}")
     known = store.identity_label(account.tool, login)
     if known is Label.UNKNOWN:
-        detail = f"this login has no label. {label_advice(account, login, store)}"
+        detail = f"this login has no label. {advice}"
         return Check("label", "warn", detail)
     if known is not account.label:
-        detail = (
-            f"the account is {account.label}, but this login is not. "
-            f"{label_advice(account, login, store)}"
-        )
+        detail = f"the account is {account.label}, but this login is {known}. {advice}"
         return Check("label", "warn", detail)
     return Check("label", "ok", str(known))
 

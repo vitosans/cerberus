@@ -434,24 +434,20 @@ def test_the_identity_is_the_recorded_one(healthy):
 
 def test_another_login_is_a_warning(healthy, codex):
     codex_sign_in(codex.home, OTHER_ID)
-    for name in ("identity", "label"):
-        found = check(healthy, name, "codex")
-        assert found.status == "warn"
-        again = found.detail.index("cerberus run codex -- login")
-        relabel = found.detail.index("cerberus account label codex LABEL, with work or")
-        assert (
-            again < found.detail.index("Only if this login is the right one") < relabel
-        )
-        assert OTHER_ID not in found.detail
+    found = check(healthy, "identity", "codex")
+    assert found.status == "warn"
+    again = found.detail.index("cerberus run codex -- login")
+    relabel = found.detail.index("cerberus account label codex LABEL, with work or")
+    assert again < found.detail.index("Only if this login is the right one") < relabel
+    assert OTHER_ID not in found.detail
 
 
 def test_a_login_of_another_account_is_named(healthy):
     sign_in(healthy.personal.home, "w")
-    for name in ("identity", "label"):
-        detail = check(healthy, name, "claude-home").detail
-        assert "labelled work, and claude-work uses it" in detail
-        assert "changes claude-home and claude-work" in detail
-        assert "cerberus account label claude-home LABEL" in detail
+    detail = check(healthy, "identity", "claude-home").detail
+    assert "labelled work, and claude-work uses it" in detail
+    assert "changes claude-home and claude-work" in detail
+    assert "cerberus account label claude-home LABEL" in detail
 
 
 @pytest.mark.parametrize(
@@ -472,6 +468,24 @@ def test_when_the_label_is_filled_in(healthy, known, recorded, command):
     healthy.store.save_account(replace(healthy.personal, identity=identity))
     name = "label" if recorded else "identity"
     assert command in check(healthy, name, "claude-home").detail
+
+
+@pytest.mark.parametrize("recorded", [True, False])
+@pytest.mark.parametrize("known", [True, False])
+def test_the_advice_about_another_login_is_given_once(healthy, codex, recorded, known):
+    if not recorded:
+        healthy.store.save_account(replace(codex, identity=None))
+    other = Label.PERSONAL if codex.label is Label.WORK else Label.WORK
+    if known:
+        healthy.store.set_identity_label(Tool.CODEX, "another-login", other)
+    codex_sign_in(codex.home, "another-login")
+
+    identity = check(healthy, "identity", codex.name)
+    label = check(healthy, "label", codex.name)
+
+    assert identity.status == label.status == "warn"
+    assert "cerberus account label" in identity.detail
+    assert "cerberus" not in label.detail and "See identity" in label.detail
 
 
 def test_an_unreadable_login_is_a_warning(healthy):
