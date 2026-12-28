@@ -11,7 +11,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import TextIO
 
-from cerberus import account_commands, completion
+from cerberus import account_commands, banner, completion
 from cerberus.account_commands import (
     HOW_TO_ADD,
     CommandError,
@@ -367,6 +367,7 @@ def _pin(args: argparse.Namespace, store: Store) -> int:
 
 def _open_picker(store: Store) -> int:
     """Let an account be chosen, then do what `run` or `continue` does with it."""
+    banner.show(sys.stdout)
     choice = choose(store, _here())
     if choice is None:
         return 0
