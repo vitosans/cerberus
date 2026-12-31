@@ -17,6 +17,11 @@ class Label(StrEnum):
     UNKNOWN = "unknown"
 
 
+# The shells an account can name for its agent. Only names, never a path or
+# arguments, so nothing a user types reaches a command line.
+AGENT_SHELLS = ("bash", "zsh")
+
+
 @dataclass(frozen=True)
 class Account:
     name: str
@@ -25,6 +30,7 @@ class Account:
     home: Path
     extra_args: tuple[str, ...] = ()
     identity: str | None = None
+    shell: str | None = None  # one of AGENT_SHELLS. None leaves it to the tool
 
 
 @dataclass(frozen=True)

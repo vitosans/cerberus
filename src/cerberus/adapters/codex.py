@@ -331,6 +331,7 @@ class CodexAdapter:
     )
     slow_identity = True
     has_identity = True
+    shell_refusal = "Codex follows the login shell, and nothing can change that"
 
     def env(self, account: Account) -> dict[str, str]:
         if account.home == Path.home() / ".codex":

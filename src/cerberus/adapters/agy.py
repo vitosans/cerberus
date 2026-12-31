@@ -286,6 +286,7 @@ class AgyAdapter:
     binary = "agy"
     slow_identity = False
     has_identity = False
+    shell_refusal = "agy has no setting for its shell that Cerberus knows"
     scrub = ("GEMINI_API_KEY", "GOOGLE_API_KEY")
 
     def env(self, account: Account) -> dict[str, str]:

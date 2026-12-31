@@ -28,7 +28,7 @@ from cerberus.labels import label_now
 from cerberus.launch import Seen, ToolMissing, login_key, start
 from cerberus.marks import look_for
 from cerberus.migrate_command import migrate_claude
-from cerberus.models import Account, Label, Session, Tool, Usage
+from cerberus.models import AGENT_SHELLS, Account, Label, Session, Tool, Usage
 from cerberus.nearly_out import hints, is_nearly_out
 from cerberus.output import age_text, clean, say, warn
 from cerberus.picker_command import can_draw, choose
@@ -453,6 +453,20 @@ def _add_account_commands(commands: argparse._SubParsersAction) -> None:
     label.add_argument("--identity", metavar="TOOL:ID")
     label.add_argument(
         "label", metavar="LABEL", choices=labels, help="work or personal"
+    )
+    shell = action(
+        "shell",
+        account_commands.set_shell,
+        "show or set the shell that an account's agent runs commands in; "
+        "default leaves it to the tool",
+        "cerberus account shell NAME [bash|zsh|default]",
+    )
+    _named(shell.add_argument("name", metavar="NAME"))
+    shell.add_argument(
+        "shell",
+        metavar="SHELL",
+        nargs="?",
+        choices=[*AGENT_SHELLS, account_commands.DEFAULT_SHELL],
     )
 
 

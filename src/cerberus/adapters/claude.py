@@ -16,6 +16,7 @@ from cerberus.adapters.base import (
     after_options,
     build_env,
     check_session_id,
+    find_shell,
     folder_entries,
     is_dangling,
     is_typed,
@@ -458,11 +459,15 @@ def transcripts_by_id(account: Account) -> tuple[dict[str, list[Path]], bool]:
     return found, complete
 
 
+_HOME = "CLAUDE_CONFIG_DIR"
+
+
 class ClaudeAdapter:
     tool = Tool.CLAUDE
     binary = "claude"
     slow_identity = False
     has_identity = True
+    shell_refusal = None
     scrub = (
         "CLAUDE_CONFIG_DIR",
         "ANTHROPIC_API_KEY",
@@ -492,9 +497,11 @@ class ClaudeAdapter:
     )
 
     def env(self, account: Account) -> dict[str, str]:
-        if _is_default_home(account):
-            return {}
-        return {"CLAUDE_CONFIG_DIR": str(account.home)}
+        home = {} if _is_default_home(account) else {_HOME: str(account.home)}
+        if account.shell is None:
+            # An inherited CLAUDE_CODE_SHELL is left as it is: the user set it.
+            return home
+        return {**home, "CLAUDE_CODE_SHELL": find_shell(account)}
 
     def identity(self, account: Account) -> str | None:
         path = state_file(account)

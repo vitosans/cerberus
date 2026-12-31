@@ -17,7 +17,7 @@ from pathlib import Path
 
 from cerberus import past_use
 from cerberus.adapters.claude import History, prompt_history
-from cerberus.models import Account, Label, Session, Tool
+from cerberus.models import AGENT_SHELLS, Account, Label, Session, Tool
 from cerberus.past_use import PastUse
 
 _VERSION = 1
@@ -69,6 +69,10 @@ def _can_be_passed_on(text: str) -> bool:
         return False
 
 
+def _is_shell_or_none(value: object) -> bool:
+    return value is None or (isinstance(value, str) and value in AGENT_SHELLS)
+
+
 def _valid_entry(name: str, raw: object) -> bool:
     """Whether name and raw make an account, both on disk and before saving."""
     if not _NAME.fullmatch(name) or not isinstance(raw, dict):
@@ -85,6 +89,7 @@ def _valid_entry(name: str, raw: object) -> bool:
         and "identity" in raw
         and isinstance(raw["identity"], str | None)
         and raw["identity"] != ""
+        and _is_shell_or_none(raw.get("shell"))
     )
 
 
@@ -206,7 +211,7 @@ def write_private_text(path: Path, text: str) -> None:
 
 def _account_to_json(account: Account) -> dict:
     extra_args = account.extra_args
-    return {
+    entry = {
         "tool": str(account.tool),
         "label": str(account.label),
         "home": str(account.home),
@@ -214,6 +219,8 @@ def _account_to_json(account: Account) -> dict:
         "extra_args": list(extra_args) if isinstance(extra_args, tuple) else extra_args,
         "identity": account.identity,
     }
+    # Left out while it is not set, so the file stays as older versions wrote it.
+    return entry if account.shell is None else {**entry, "shell": account.shell}
 
 
 def _checked_entry(account: Account) -> dict:
@@ -223,7 +230,7 @@ def _checked_entry(account: Account) -> dict:
     if not _valid_entry(account.name, entry):
         raise StoreError(
             f"invalid account {account.name!r}: check its tool, label, "
-            "home (an absolute path), extra arguments and identity"
+            "home (an absolute path), extra arguments, identity and shell"
         )
     return entry
 
@@ -236,6 +243,7 @@ def _account_from_json(name: str, raw: dict) -> Account:
         home=Path(raw["home"]),
         extra_args=tuple(raw["extra_args"]),
         identity=raw["identity"],
+        shell=raw.get("shell"),
     )
 
 

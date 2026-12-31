@@ -103,6 +103,7 @@ def test_bash_keeps_what_starts_with_the_typed_part(tmp_path):
         ("handoff", "--basic", ""),
         ("account", "default", ""),
         ("account", "remove", ""),
+        ("account", "shell", ""),
     ],
 )
 def test_accounts_are_offered_where_one_is_meant(shell, tmp_path, words):
@@ -120,6 +121,7 @@ def test_accounts_are_offered_where_one_is_meant(shell, tmp_path, words):
         ("account", "label", "--identity", ""),
         ("usage", ""),
         ("account", "label", "claude-work", "work", ""),
+        ("account", "shell", "claude-work", "bash", ""),
     ],
 )
 def test_nothing_is_offered_where_nothing_is_known(shell, tmp_path, words):
@@ -129,7 +131,7 @@ def test_nothing_is_offered_where_nothing_is_known(shell, tmp_path, words):
 @BOTH
 def test_sub_commands_are_offered(shell, tmp_path):
     assert offered(shell, tmp_path, "account", "") == sorted(
-        ["add", "default", "label", "list", "remove"]
+        ["add", "default", "label", "list", "remove", "shell"]
     )
     assert offered(shell, tmp_path, "migrate", "") == ["claude"]
     assert offered(shell, tmp_path, "completion", "") == ["bash", "zsh"]
@@ -142,6 +144,15 @@ def test_values_of_an_option_are_offered(shell, tmp_path):
     assert offered(shell, tmp_path, *add, "--tool", "codex", "--label", "") == [
         "personal",
         "work",
+    ]
+
+
+@BOTH
+def test_a_shell_is_offered_after_the_account(shell, tmp_path):
+    assert offered(shell, tmp_path, "account", "shell", "claude-work", "") == [
+        "bash",
+        "default",
+        "zsh",
     ]
 
 

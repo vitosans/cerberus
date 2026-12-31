@@ -10,7 +10,8 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from types import MappingProxyType
 
-from cerberus.adapters import adapter_for, build_env
+from cerberus.adapters import adapter_for, session_env
+from cerberus.adapters.base import ShellMissing
 from cerberus.brief_marker import marker
 from cerberus.confirm import confirm
 from cerberus.models import Account, Label, Session, Tool
@@ -80,8 +81,9 @@ class _Review:
 
 
 def build(account: Account, args: Sequence[str], environ: Mapping[str, str]) -> Command:
+    """What a start runs. Raises ShellMissing."""
     adapter = adapter_for(account.tool)
-    env, removed = build_env(adapter, account, environ)
+    env, removed = session_env(adapter, account, environ)
     return Command((adapter.binary, *account.extra_args, *args), env, removed)
 
 
@@ -391,9 +393,9 @@ def start(
     its review, and a crossing that was agreed to there is not asked about again.
     After any question, or none, both logins are read again, the source's first,
     and last of all the label of the content.
-    Returns only if refused or the folder cannot be used (1), the program
-    cannot be run (126) or it is missing (127). A stand-in exec_ that returns
-    gives 0. Raises ValueError for a session of another tool, or with a handoff.
+    Returns only if refused, the account's shell cannot be found or the folder
+    cannot be used (1), the program cannot be run (126) or it is missing (127).
+    A stand-in exec_ that returns gives 0. Raises ValueError for a session of another tool, or with a handoff.
     """
     if resume and handoff:
         raise ValueError("cannot resume a session and start from a brief at once")
@@ -405,7 +407,11 @@ def start(
     resumed = adapter.resume_args(resume.id) if resume else ()
     before = (*account.extra_args, *args)
     prompted = adapter.prompt_args(handoff.prompt, before) if handoff else ()
-    command = build(account, (*resumed, *args, *prompted), os.environ)
+    try:
+        command = build(account, (*resumed, *args, *prompted), os.environ)
+    except ShellMissing as error:
+        _report(str(error))
+        return _REFUSED
     try:
         program = find_program(adapter.binary, command.env)
     except ToolMissing as error:

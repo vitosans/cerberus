@@ -5,8 +5,9 @@ Adapters never start a session themselves.
 
 import json
 import os
+import shutil
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from itertools import islice
 from pathlib import Path
@@ -14,7 +15,15 @@ from typing import Protocol
 
 from cerberus.adapters.query import USAGE_TIMEOUT, UsageError, run_tool
 from cerberus.brief_marker import BRIEF_MARKER
-from cerberus.models import Account, BriefMarker, Label, Session, Tool, Usage
+from cerberus.models import (
+    AGENT_SHELLS,
+    Account,
+    BriefMarker,
+    Label,
+    Session,
+    Tool,
+    Usage,
+)
 from cerberus.output import HIDDEN
 
 _SIGNED_IN_TIMEOUT = 10
@@ -255,9 +264,11 @@ class Adapter(Protocol):
     scrub: tuple[str, ...]  # inherited variables to remove
     slow_identity: bool  # whether identity() runs the tool, which takes seconds
     has_identity: bool  # whether the tool can report a login identity
+    # Why an account of the tool cannot name its agent's shell. None if it can.
+    shell_refusal: str | None
 
     def env(self, account: Account) -> dict[str, str]:
-        """Variables to set for this account."""
+        """Variables to set for this account. Raises ShellMissing."""
         ...
 
     def identity(self, account: Account) -> str | None:
@@ -316,13 +327,50 @@ class Adapter(Protocol):
         ...
 
 
-def build_env(
+class ShellMissing(Exception):
+    """The shell an account names cannot be found, in words to show."""
+
+
+def find_shell(account: Account) -> str:
+    """The absolute path of the account's shell, looked for now on PATH.
+
+    Only in folders given in full, and only a file that can be run and has the
+    shell's own name: the tool goes by that name. Raises ShellMissing.
+    """
+    name = account.shell
+    if name not in AGENT_SHELLS:
+        raise ShellMissing(f"Account {account.name} has a shell that is not known.")
+    folders = os.environ.get("PATH", os.defpath).split(os.pathsep)
+    found = shutil.which(name, path=os.pathsep.join(filter(os.path.isabs, folders)))
+    if found and os.path.basename(found) == name and os.path.isfile(found):
+        return found
+    raise ShellMissing(
+        f"Account {account.name} is set to use {name}, which is not on PATH. "
+        "Nothing was started. Install it, or leave the choice to the tool: "
+        f"cerberus account shell {account.name} default"
+    )
+
+
+def session_env(
     adapter: Adapter, account: Account, environ: Mapping[str, str]
 ) -> tuple[dict[str, str], tuple[str, ...]]:
-    """Return the environment for the account and the inherited names removed."""
+    """Return the environment for a session of the account, in which an agent
+    runs commands, and the inherited names removed. Raises ShellMissing."""
     removed = tuple(name for name in adapter.scrub if name in environ)
     kept = {k: v for k, v in environ.items() if k not in adapter.scrub}
     return {**kept, **adapter.env(account)}, removed
+
+
+def build_env(
+    adapter: Adapter, account: Account, environ: Mapping[str, str]
+) -> tuple[dict[str, str], tuple[str, ...]]:
+    """Return the environment to ask the tool something, and the inherited
+    names removed.
+
+    The account's shell is left out: nothing an agent runs comes of a question,
+    and its answer must not depend on a shell that is gone.
+    """
+    return session_env(adapter, replace(account, shell=None), environ)
 
 
 def usage_between_identities(

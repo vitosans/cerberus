@@ -551,3 +551,30 @@ def set_label(args: argparse.Namespace, store: Store) -> int:
     if args.name is not None:
         return _label_account(store, args.name, label)
     return _label_identity(store, args.identity, label)
+
+
+DEFAULT_SHELL = "default"  # in place of a shell: the tool decides
+
+
+def _say_shell(account: Account) -> None:
+    if account.shell is None:
+        say(f"{account.name} has no shell set: {account.tool} decides.")
+    else:
+        say(f"{account.name} uses {account.shell}.")
+
+
+def set_shell(args: argparse.Namespace, store: Store) -> int:
+    """Show the shell an account's agent uses, or set it for the starts to come."""
+    account = find_account(store, args.name)
+    if args.shell is None:
+        _say_shell(account)
+        return 0
+    shell = None if args.shell == DEFAULT_SHELL else args.shell
+    refusal = adapter_for(account.tool).shell_refusal
+    if shell is not None and refusal is not None:
+        raise CommandError(f"{refusal}. Nothing was changed.")
+    now = replace(account, shell=shell)
+    if not store.replace_account(account, now):
+        raise CommandError(f"Account {account.name} changed meanwhile: try again.")
+    _say_shell(now)
+    return 0
