@@ -127,6 +127,29 @@ another account with the same label has room, the mark gives the command to hand
 off to it, with `--from` where that is needed. An account with the other label is
 never suggested. Piped output has no such marks; the JSON has `nearly_out`.
 
+### The shell an agent uses
+
+Agents mostly write Bash, and their commands fail more often when a tool runs
+them in zsh. An account can name the shell its agent runs commands in:
+
+```sh
+cerberus account shell claude-work bash      # bash or zsh
+cerberus account shell claude-work           # show what is set
+cerberus account shell claude-work default   # leave the choice to the tool again
+```
+
+This works for Claude accounts only. Each start gives Claude the full path of
+the shell in `CLAUDE_CODE_SHELL`, a setting of Claude's own. If the shell is no
+longer on your `PATH`, Cerberus refuses to start and says how to clear the
+setting. Codex follows your login shell and nothing can change that, and agy has
+no setting that Cerberus knows, so a shell is refused for those accounts.
+
+With bash, Claude reads `~/.bashrc` and not `~/.zshrc`, so aliases and functions
+that you defined only for zsh are missing for the agent. Your login shell, your
+`SHELL` and your rc files are never changed. While an account has no shell set,
+Cerberus adds nothing, and a `CLAUDE_CODE_SHELL` that you set yourself stays as
+it is.
+
 ## Handing work off
 
 When an account runs out, or another tool suits the next step better, you can
